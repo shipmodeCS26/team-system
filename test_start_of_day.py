@@ -82,7 +82,7 @@ class CalculationTests(unittest.TestCase):
         tf = rows["TF"]
         self.assertEqual((tf["labels_since"], tf["real"], tf["status"]), (24, 976, "ok"))
         self.assertEqual(tf["labels_yesterday"], 7)
-        self.assertEqual(tf["ssk_difference"], 14)
+        self.assertEqual(tf["ssk_difference"], 64)  # 990 - (976 - 50 units on today's labels)
         self.assertEqual(rows["TS"]["status"], "waiting_on_count")
         self.assertIsNone(rows["TS"]["real"])
 
@@ -115,6 +115,65 @@ class CalculationTests(unittest.TestCase):
         self.assertEqual(S.earliest_day(FASCIAL, [], TODAY), date(2026, 11, 29))
 
 
+class ExplainTests(unittest.TestCase):
+    COUNT = S.Entry("fascial-labs", "TF", "count", 1000, date(2026, 11, 26), S.AFTER, "Orlando", 2)
+
+    def row(self, ssk, real=1000):
+        return {"key": "TF", "real": real, "ssk_on_hand": ssk, "status": "ok", "received_since": 0}
+
+    def po(self, name, status, day, qty, sku="FASCSUPPx2"):
+        return {"name": name, "status": status, "received_at": at(day), "lines": [(sku, qty)]}
+
+    def test_match_and_todays_labels_already_deducted(self):
+        row = self.row(990)
+        S.explain(row, self.COUNT, [], FASCIAL["units"], "TF", today_units=10)
+        self.assertEqual((row["check"]["status"], row["ssk_difference"]), ("match", 0))
+
+    def test_full_po_received_after_the_count_is_added(self):
+        row = self.row(1400)
+        S.explain(row, self.COUNT, [self.po("#PO-5", "received", date(2026, 11, 28), 200)], FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["check"]["status"], row["real"], row["received_since"], row["ssk_difference"]),
+                         ("po_added", 1400, 400, 0))
+
+    def test_po_received_before_an_after_labels_count_is_not_used(self):
+        row = self.row(1400)
+        S.explain(row, self.COUNT, [self.po("#PO-5", "received", date(2026, 11, 26), 200)], FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["check"]["status"], row["real"]), ("higher", 1000))
+
+    def test_partial_po_is_flagged_not_added(self):
+        row = self.row(1300)
+        S.explain(row, self.COUNT, [self.po("#PO-5", "partially-received", date(2026, 11, 28), 200)],
+                  FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["check"]["status"], row["real"]), ("po_partial", 1000))
+        self.assertIn("#PO-5", row["check"]["text"])
+
+    def test_placeholder_is_flagged_and_never_counted(self):
+        row = self.row(11000)
+        S.explain(row, self.COUNT, [self.po("#PO-5", "received", date(2026, 11, 28), 200)], FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["check"]["status"], row["real"], row["ssk_difference"]), ("higher", 1000, 10000))
+        self.assertIn("Orlando", row["check"]["text"])
+
+    def test_lower_means_a_receipt_may_be_missing(self):
+        row = self.row(600)
+        S.explain(row, self.COUNT, [], FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["check"]["status"], row["ssk_difference"]), ("lower", -400))
+
+    def test_a_po_can_fix_a_negative_number(self):
+        row = self.row(500, real=-100)
+        row["status"] = "negative"
+        S.explain(row, self.COUNT, [self.po("#PO-5", "received", date(2026, 11, 28), 300)], FASCIAL["units"], "TF", 0)
+        self.assertEqual((row["real"], row["status"]), (500, "ok"))
+
+    def test_muravai_kits_come_from_teflon_tape_lines(self):
+        muravai = next(e for e in S.CATALOG if e["store"] == "muravai")
+        count = S.Entry("muravai", "K", "count", 100, date(2026, 11, 26), S.AFTER, "Orlando", 2)
+        po = {"name": "#PO-29", "status": "received", "received_at": at(date(2026, 11, 28)),
+              "lines": [("shower hose", 51), ("shower connector", 50), ("Teflon Tape-360-USA", 50)]}
+        row = {"key": "K", "real": 100, "ssk_on_hand": 150, "status": "ok", "received_since": 0}
+        S.explain(row, count, [po], muravai["po_units"], "K", 0)
+        self.assertEqual((row["check"]["status"], row["real"]), ("po_added", 150))
+
+
 class StoreAndMessageTests(unittest.TestCase):
     def test_store_without_a_key_is_could_not_check(self):
         result = S.build_store(FASCIAL, [], TODAY, credential_for=lambda store: "")
@@ -124,6 +183,7 @@ class StoreAndMessageTests(unittest.TestCase):
         levels = [{"sku": "FASCSUPP-1", "on_hand": 900}, {"sku": "FASCSUPP-1", "on_hand": 5}]
         labels = [(at(date(2026, 11, 29)), False, [("FASCSUPPx2", 3)])]
         with patch("ssk_source.inventory_levels", return_value=(levels, False)), \
+                patch("ssk_source.purchase_orders", return_value=[]), \
                 patch("ssk_source.labels_since", return_value=(labels, False)) as since:
             result = S.build_store(FASCIAL, [S.Entry("fascial-labs", "TF", "count", 100, date(2026, 11, 28),
                                                      S.AFTER, "Orlando", 2)], TODAY,

@@ -26,7 +26,7 @@ import requests
 
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
-READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments"})
+READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments", "/purchase-orders"})
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 5,000 rows per store; more is reported as a warning, never silently dropped.
 CACHE_SECONDS = 55  # stock moves all day; the Inventory tab refreshes every minute
@@ -408,6 +408,30 @@ def labels_since(key, since_utc):
         if page == LABEL_MAX_PAGES:
             truncated = True
     return out, truncated
+
+
+def purchase_orders(key, max_pages=5):
+    """Recent purchase orders, newest first: name, status, the latest receipt time and the ordered
+    quantity per SKU. ShipSidekick does not return received quantities per line, so a partially
+    received PO's quantity is unknown. GET only."""
+    out = []
+    for page in range(1, max_pages + 1):
+        body = _get(key, "/purchase-orders", {"limit": PAGE_SIZE, "page": page, "sortOrder": "desc"})
+        for po in body["data"]:
+            receipts = [_parse_time(r.get("receivedDate") or r.get("createdAt"))
+                        for r in (po.get("purchaseOrderReceipts") or []) if isinstance(r, dict)]
+            receipts = [r for r in receipts if r]
+            received = max(receipts) if receipts else _parse_time(po.get("receivedDate"))
+            lines = []
+            for line in po.get("lineItems") or []:
+                sku = str(((line or {}).get("productVariant") or {}).get("sku") or "").strip()
+                lines.append((sku, _qty(line.get("requestedQuantity"))))
+            out.append({"name": str(po.get("name") or ""), "status": str(po.get("status") or ""),
+                        "received_at": received, "lines": lines})
+        more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
+        if not more:
+            break
+    return out
 
 
 def _parse_time(value):

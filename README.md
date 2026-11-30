@@ -330,6 +330,12 @@ Private settings:
 | Fascial Lab | TrueForm | Count | 27616 | 11/26/2026 | After labels | Orlando | closing count |
 | Fascial Lab | TrueSleep | Received | 4968 | 11/27/2026 | | Orlando | PO arrival |
 
+Every morning each product's ShipSidekick on hand is checked against the real number (after today's
+labels): a difference equal to fully received POs received after the count is that arrival and is
+added; a partly received PO, a higher number with no PO (arrival without a PO, placeholder or
+adjustment) or a lower number is flagged and never counted. Muravai kits are received as parts, so
+kits received = Teflon tape lines and ShipSidekick's tape on hand is the kit check.
+
 `Timing` (counts only): `After labels` = counted after that day's labels were packed; `Before
 labels` = counted before them. Rows without a name in `Confirmed by` are ignored and listed.
 

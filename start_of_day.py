@@ -49,13 +49,17 @@ CATALOG = [
      "units": {"VITAL-A3X05906-1X": {"VIT": 1}, "VITAL-A3X05906-2X": {"VIT": 2},
                "VITAL-A3X05906-3X": {"VIT": 3}, "VITAL-A3X05906-5X": {"VIT": 5}}},
     {"store": "muravai", "brand": "Muravai", "products": [
-        ("SH", "Showerheads", "showerhead"), ("K", "Kits", "hose and connector set"),
+        ("SH", "Showerheads", "showerhead"), ("K", "Kits", "Teflon Tape-360-USA"),
         ("F", "Filters", "3 filters"), ("HOSE", "Shower hoses", "shower hose"),
         ("CONN", "Shower connectors", "shower connector")],
      "units": {"3 filters": {"F": 1}, "1x hose and connector + 1x 3 pack filters": {"F": 1, "K": 1},
                "showerhead": {"SH": 1}, "showerhead + hose and connector set": {"SH": 1, "K": 1},
                "hose and connector set": {"K": 1}, "shower hose": {"HOSE": 1},
-               "shower connector": {"CONN": 1}}},
+               "shower connector": {"CONN": 1}},
+     # Kits are bought and received as parts (hose + connector + Teflon tape). Every kit has one tape and
+     # tape is used nowhere else, so kits received = tape received, and ShipSidekick's tape on hand is the
+     # kit check. Hoses and connectors on a PO also cover the kits, so they are not added on their own.
+     "po_units": {"3 filters": {"F": 1}, "showerhead": {"SH": 1}, "Teflon Tape-360-USA": {"K": 1}}},
     {"store": "onset", "brand": "Onset", "products": [
         ("URO", "Urolithin A", "OS-FOU-30"), ("M30", "Max 30 Day", "OS-MAX-30"),
         ("MAX", "Max 7 Day", "OS-MAX-7D"), ("SHK", "Shaker", "OS-SHK-01"),
@@ -200,9 +204,57 @@ def units_by_day(labels, units_map):
     return used, unmapped
 
 
-def product_rows(entry, entries, used, today, on_hand):
+def _after(moment_day, count):
+    return moment_day > count.day or (moment_day == count.day and count.timing == BEFORE)
+
+
+def explain(row, count, pos, po_units, key, today_units):
+    """Why ShipSidekick differs from the real number. A difference equal to the units of fully
+    received POs received after the count is that arrival and is added to the real number (the
+    count cannot include goods ShipSidekick received later and that it now holds on top of it).
+    Anything else is flagged, never counted."""
+    if row["real"] is None or row["ssk_on_hand"] is None:
+        return
+    expected_now = row["real"] - today_units  # ShipSidekick already deducts today's labels
+    diff = row["ssk_on_hand"] - expected_now
+    full = [po for po in pos if po["status"] == "received" and po["received_at"]
+            and _after(et_day(po["received_at"]), count)]
+    partial = [po for po in pos if po["status"] == "partially-received" and po["received_at"]
+               and _after(et_day(po["received_at"]), count)]
+    units = lambda po: sum(po_units.get(sku, {}).get(key, 0) * qty for sku, qty in po["lines"])
+    full = [po for po in full if units(po)]
+    partial = [po for po in partial if units(po)]
+    full_units = sum(units(po) for po in full)
+    if diff == 0:
+        row["check"] = {"status": "match"}
+    elif full and diff == full_units:
+        row["real"] += diff
+        row["received_since"] += diff
+        row["check"] = {"status": "po_added", "units": diff, "pos": [po["name"] for po in full],
+                        "text": f"Arrival added from {', '.join(po['name'] for po in full)} (received in ShipSidekick after the count)."}
+        diff = 0
+        row["status"] = "negative" if row["real"] < 0 else "ok"
+    elif diff > 0 and partial:
+        row["check"] = {"status": "po_partial", "units": diff, "pos": [po["name"] for po in partial],
+                        "text": f"ShipSidekick is {diff:,} higher. {', '.join(po['name'] for po in partial)} is partly "
+                                "received and ShipSidekick doesn't show how many: add the arrival to Warehouse Counts once confirmed."}
+    elif diff > 0:
+        row["check"] = {"status": "higher", "units": diff,
+                        "text": f"ShipSidekick is {diff:,} higher with no received PO: an arrival added without a PO, "
+                                "placeholder stock or an adjustment. If it's an arrival, add it to Warehouse Counts; "
+                                "otherwise confirm with Orlando. Not counted until then."}
+    else:
+        row["check"] = {"status": "lower", "units": diff,
+                        "text": f"ShipSidekick is {-diff:,} lower: an arrival may not be received in ShipSidekick yet, "
+                                "or the count is off."}
+    row["ssk_difference"] = diff
+    row["today_labels"] = today_units
+
+
+def product_rows(entry, entries, used, today, on_hand, pos=()):
     """One row per product. `used` = units_by_day output for the store."""
     yesterday = today - timedelta(days=1)
+    po_units = entry.get("po_units", entry["units"])
     rows = []
     for key, name, check_sku in entry["products"]:
         mine = [e for e in entries if e.store == entry["store"] and e.product == key]
@@ -223,8 +275,7 @@ def product_rows(entry, entries, used, today, on_hand):
             else:
                 row["real"] = count.units + received - labels
                 row["status"] = "negative" if row["real"] < 0 else "ok"
-            if row["real"] is not None and row["ssk_on_hand"] is not None:
-                row["ssk_difference"] = row["ssk_on_hand"] - row["real"]
+            explain(row, count, pos, po_units, key, used.get(today, {}).get(key, 0))
         rows.append(row)
     return rows
 
@@ -253,13 +304,14 @@ def build_store(entry, entries, today, credential_for=ssk_source.api_key):
         for level in levels:
             on_hand[level["sku"]] = on_hand.get(level["sku"], 0) + level["on_hand"]
         labels, truncated = ssk_source.labels_since(key, start_utc(earliest_day(entry, entries, today)))
+        pos = ssk_source.purchase_orders(key)
     except ssk_source.SourceError as error:
         return {"store": store, "brand": entry["brand"], "error": error.code,
                 "message": ssk_source.ERRORS.get(error.code, "Could not check.")}
     used, unmapped = units_by_day(labels, entry["units"])
     yesterday = today - timedelta(days=1)
     return {"store": store, "brand": entry["brand"], "truncated": truncated,
-            "products": product_rows(entry, entries, used, today, on_hand),
+            "products": product_rows(entry, entries, used, today, on_hand, pos),
             "labels_yesterday": sum(1 for created, voided, _ in labels
                                     if not voided and et_day(created) == yesterday),
             "unmapped_yesterday": unmapped.get(yesterday, {})}
