@@ -35,6 +35,7 @@ import daily_orders
 import order_check
 import ssk_check
 import ssk_source
+import start_of_day
 
 app = Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv("SECRET_KEY", secrets.token_hex(32)),
@@ -187,6 +188,30 @@ def compress(response):
 def home():
     session.setdefault("csrf", secrets.token_hex(24))
     return render_template("workspace.html", csrf=session["csrf"])
+
+
+KNOWLEDGEBASE = [
+    {"id": "CS-014", "slug": "claude-slack-ssk", "url": "/knowledgebase/claude-slack-ssk",
+     "title": "Answer client questions with Claude, Slack and ShipSidekick",
+     "summary": "Connect Slack and Google Drive to your own Claude account, check stock against ShipSidekick in this workspace, and use the prompt library and EOD report format.",
+     "keywords": "claude slack shipsidekick ssk inventory sheets client questions eod report setup orlando",
+     "updated": "Oct 30, 2026"},
+]
+
+
+@app.get("/knowledgebase")
+@protected
+def knowledgebase():
+    """Team guides. Static content only; reads no client data."""
+    return render_template("knowledgebase.html", guides=KNOWLEDGEBASE)
+
+
+@app.get("/knowledgebase/<slug>")
+@protected
+def knowledgebase_guide(slug):
+    if slug not in {guide["slug"] for guide in KNOWLEDGEBASE}:
+        return Response("Guide not found.", 404)
+    return render_template(f"kb/{slug}.html")
 
 
 @app.get("/api/health")
@@ -514,6 +539,15 @@ def ssk_shipment_fields():
         return jsonify(error=ssk_source.ERRORS[error.code]), 502
     app.logger.warning("ssk shipment fields client=%s %s", client_id, json.dumps(result, separators=(",", ":")))
     return dict(result, client_id=client_id, writes="disabled")
+
+
+@app.get("/api/start-of-day")
+@protected
+def start_of_day_view():
+    """Issue #46: real units left, yesterday's labels, from ShipSidekick and confirmed counts. Read-only."""
+    if not ssk_source.enabled():
+        return jsonify(error="ShipSidekick API is not connected."), 503
+    return jsonify(start_of_day.snapshot(force=request.args.get("refresh") == "1"))
 
 
 @app.get("/api/ssk/inventory")

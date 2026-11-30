@@ -28,7 +28,7 @@ shows, until the two match every day for two weeks (shadow mode).
 
 - `INVENTORY_LEDGER_ENABLED=true` — turns on the calculated panel (also needs the Sheets settings).
 - `SHOPIFY_ENABLED=true` + `SHOPIFY_STORES_JSON` — read-only Shopify connection (see `docs/SHOPIFY_SETUP.md`).
-- `SSK_API_ENABLED=true` + `SSK_API_KEY_<CLIENT>` per store — read-only ShipSidekick stock (see README).
+- `SSK_API_ENABLED=true` + the shared `SSK_API_KEY_ALL` (per-store keys only as a fallback) — read-only ShipSidekick stock (see README).
 - `INVENTORY_BASELINES_JSON` — approved counts for clients without a Manual Counts tab:
   `{"fascial-labs": {"FAS001": {"quantity": 10990, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Carlos"}}}`
 

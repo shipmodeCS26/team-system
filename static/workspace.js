@@ -31,7 +31,7 @@ function render(){
   state.page=Math.min(state.page,pages);
   const start=(state.page-1)*PAGE_SIZE, page=found.slice(start,start+PAGE_SIZE);
   $("queue-total").textContent=found.length;
-  $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?"All 6 clients":clientName(state.client)}`;
+  $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?"All 8 clients":clientName(state.client)}`;
   $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(statusNames[r.carrier_status]||r.carrier_status)}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(caseNames[r.case_status]||"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):`<tr><td colspan="7" class="empty-cell"><strong>No shipments match this view</strong>${rows.length?"Try another filter, search, or client store.":"Import this client's shipments after live tracking is configured."}</td></tr>`;
   $("showing").textContent=found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${found.length} shipments`:"0 shipments";
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
@@ -44,7 +44,7 @@ function renderInventory(){
   const labels=selected?["Products tracked","Units on hand","Need ordering","Out of stock"]:["Workbooks loaded","Products listed","Workbooks in review","Source errors"];
   ["products","remaining","reorder","out"].forEach((key,i)=>$("inventory-label-"+key).textContent=labels[i]);
   const values=selected?[selected.summary.products,selected.summary.on_hand,selected.summary.reorder,selected.summary.out]:[
-    `${loaded.length}/${sources.length||6}`,loaded.reduce((n,s)=>n+s.rows.length,0),
+    `${loaded.length}/${sources.length||8}`,loaded.reduce((n,s)=>n+s.rows.length,0),
     sources.filter(s=>s.report_status==="REVIEW"||s.warnings?.length).length,
     sources.filter(s=>s.error).length];
   ["products","remaining","reorder","out"].forEach((key,i)=>$("inventory-"+key).textContent=state.inventorySources?String(values[i]??"—"):"—");
@@ -272,16 +272,41 @@ async function loadInventory(){
 }
 function section(name){
   state.section=name;
-  const title={movement:"No Movement",inventory:"Inventory",invoices:"Invoices"}[name];
+  const title={movement:"No Movement",startofday:"Start of day",inventory:"Inventory",invoices:"Invoices"}[name];
   document.querySelectorAll("[data-section]").forEach(el=>{el.classList.toggle("active",el.dataset.section===name);el.setAttribute("aria-current",el.dataset.section===name?"page":"false")});
-  for(const key of ["movement","inventory","invoices"])$(key+"-section").hidden=key!==name;
+  for(const key of ["movement","startofday","inventory","invoices"])$(key+"-section").hidden=key!==name;
   $("mode-notice").hidden=name!=="movement";
   $("movement-actions").hidden=name!=="movement";$("crumb").textContent=title;
   $("title").innerHTML=esc(title)+'<span class="title-dot"></span>';
   $("eyebrow").textContent=name==="movement"?"SHIPMENT EXCEPTIONS":"CLIENT OPERATIONS";
-  $("subtitle").textContent={movement:"Catch stalled shipments before your customers do.",inventory:"Stock visibility, organized by client.",invoices:"Client billing, in one place."}[name];
+  $("subtitle").textContent={movement:"Catch stalled shipments before your customers do.",startofday:"Real units left and yesterday's labels, for the warehouse each morning.",inventory:"Stock visibility, organized by client.",invoices:"Client billing, in one place."}[name];
   render();
   if(name==="inventory")loadInventory();
+  if(name==="startofday")loadStartOfDay();
+}
+const sodCheckNames={match:"Matches",po_added:"PO added",po_partial:"Check PO",higher:"Higher",lower:"Lower"};
+function sodCheck(p){const c=p.check;if(!c)return "—";const d=p.ssk_difference||0;return `<span class="badge">${esc(sodCheckNames[c.status]||c.status)}${d?` ${d>0?"+":""}${Number(d).toLocaleString()}`:""}</span>${c.text?`<small class="${c.status==="po_added"?"":"finding"}">${esc(c.text)}</small>`:""}${p.today_labels?`<small>${Number(p.today_labels).toLocaleString()} on today's labels already deducted</small>`:""}`}
+const sodStatusNames={ok:"",waiting_on_count:"Waiting on count",count_too_old:"Count older than 45 days: enter a new count",negative:"Below zero: needs a recount"};
+function renderStartOfDay(){
+  const d=state.sod, n=v=>v==null?"—":Number(v).toLocaleString();
+  $("sod-error").hidden=!state.sodError;$("sod-error").textContent=state.sodError||"";
+  if(!d){$("sod-status").textContent=state.sodError?"Not loaded":"Loading…";$("sod-stores").innerHTML="";$("sod-copy").disabled=true;return}
+  if(d.loading){$("sod-status").textContent="Reading ShipSidekick… this takes a minute the first time.";$("sod-stores").innerHTML="";$("sod-copy").disabled=true;setTimeout(()=>{if(state.section==="startofday")loadStartOfDay()},15000);return}
+  $("sod-status").textContent=`For ${d.for_day} · labels on ${d.labels_day} (Eastern) · built ${d.built_at.replace("T"," ")}${d.refreshing?" · updating…":""}`;
+  $("sod-copy").disabled=false;
+  $("sod-problems").innerHTML=(d.count_problems||[]).map(p=>`<div class="eod-card"><small class="finding">${esc(p)}</small></div>`).join("");
+  const stores=d.stores.filter(s=>state.client==="all"||s.store===state.client);
+  $("sod-stores").innerHTML=stores.map(s=>s.error?`<div class="queue-card"><div class="queue-heading"><div><h2>${esc(s.brand)}</h2><p class="finding">Could not check: ${esc(s.message)}</p></div></div></div>`:
+    `<div class="queue-card"><div class="queue-heading"><div><h2>${esc(s.brand)} <span class="counter">${n(s.labels_yesterday)} labels yesterday</span></h2>${s.truncated?'<p class="finding">More labels than the app reads: numbers may be incomplete.</p>':""}</div></div><div class="table-scroll"><table><thead><tr><th>Product</th><th>Real units left</th><th>Last confirmed count</th><th>Received since</th><th>Labels since</th><th>Labels yesterday</th><th>ShipSidekick on hand</th><th>ShipSidekick check</th></tr></thead><tbody>${s.products.map(p=>`<tr><td><strong>${esc(p.product)}</strong></td><td>${p.status==="ok"?`<strong>${n(p.real)}</strong>`:`<span class="badge">${esc(sodStatusNames[p.status]||p.status)}</span>${p.real!=null?` <small>${n(p.real)}</small>`:""}`}</td><td>${p.count?`${n(p.count.units)}<small>${esc(p.count.day)} · ${esc(p.count.timing)} labels · ${esc(p.count.confirmed_by)}</small>`:"—"}</td><td>${p.count?n(p.received_since):"—"}</td><td>${p.count?n(p.labels_since):"—"}</td><td>${n(p.labels_yesterday)}</td><td>${n(p.ssk_on_hand)}</td><td>${sodCheck(p)}</td></tr>`).join("")}</tbody></table></div>${Object.keys(s.unmapped_yesterday||{}).length?`<div class="eod-card">${Object.entries(s.unmapped_yesterday).map(([k,v])=>`<small class="finding">Not mapped, not counted: ${esc(k)} × ${n(v)} yesterday</small>`).join("")}</div>`:""}</div>`).join("");
+}
+async function loadStartOfDay(force=false){
+  try{state.sod=await api("/api/start-of-day"+(force?"?refresh=1":""));state.sodError=null}
+  catch(error){state.sod=null;state.sodError=error.message}
+  renderStartOfDay();
+}
+async function copyStartOfDay(){
+  if(!state.sod?.orlando_text)return;
+  try{await navigator.clipboard.writeText(state.sod.orlando_text);toast("Copied. Check it, then paste it into #inventory-updates.")}catch{toast("Copy failed. Select the text manually.")}
 }
 function trackingUrl(row){
   if(state.data.mode==="demo")return null;
@@ -361,7 +386,7 @@ function exportQueue(){
 }
 document.querySelectorAll("[data-section]").forEach(el=>el.addEventListener("click",()=>section(el.dataset.section)));
 document.querySelectorAll("[data-tier],[data-filter]").forEach(el=>el.addEventListener("click",()=>{state.filter=el.dataset.tier||el.dataset.filter;state.page=1;render()}));
-$("client-select").addEventListener("change",e=>{if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory")loadInventory()});
+$("client-select").addEventListener("change",e=>{if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory")loadInventory();if(state.section==="startofday")renderStartOfDay()});
 $("search").addEventListener("input",e=>{state.search=e.target.value;state.page=1;render()});
 $("carrier-filter").addEventListener("change",e=>{state.carrier=e.target.value;state.page=1;render()});
 $("previous").addEventListener("click",()=>{state.page--;render()});$("next").addEventListener("click",()=>{state.page++;render()});
@@ -371,6 +396,7 @@ document.querySelectorAll(".close-dialog").forEach(el=>el.addEventListener("clic
 $("detail-dialog").addEventListener("close",()=>{state.orderRequest++;const panel=$("order-panel");if(panel)panel.innerHTML=""});  // customer address leaves the page
 $("export-button").addEventListener("click",exportQueue);
 $("inventory-refresh").addEventListener("click",loadInventory);
+$("sod-refresh").addEventListener("click",()=>loadStartOfDay(true));$("sod-copy").addEventListener("click",copyStartOfDay);
 {// The comparison day is US Eastern, whatever the browser's time zone.
 const eastern=d=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
 const today=eastern(new Date()),yesterday=new Date(Date.parse(today+"T12:00:00Z")-864e5).toISOString().slice(0,10);

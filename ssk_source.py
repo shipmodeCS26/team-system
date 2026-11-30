@@ -6,7 +6,9 @@ to the API, it only issues GET requests, only to the fixed `READ_PATHS`, and
 only to ShipSidekick's own production or test host. Anything else raises
 `ReadOnlyViolation` before a request is sent.
 
-One API key per store, from private settings `SSK_API_KEY_<CLIENT>`. Keys never
+Keys come from private settings. The shared `SSK_API_KEY_ALL` is the standard: when it is set it
+is used for every store, naming the store on each request with the `X-SSK-Client` header. A
+store's own `SSK_API_KEY_<CLIENT>` is only a fallback when the shared key is not set. Keys never
 appear in logs or responses.
 """
 from __future__ import annotations
@@ -24,7 +26,7 @@ import requests
 
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
-READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments"})
+READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments", "/purchase-orders"})
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 5,000 rows per store; more is reported as a warning, never silently dropped.
 CACHE_SECONDS = 55  # stock moves all day; the Inventory tab refreshes every minute
@@ -44,7 +46,7 @@ ERRORS = {
     "read_failed": "The ShipSidekick data could not be read.",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
-QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock")
+QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock", "on_hand")
 
 
 class SourceError(ValueError):
@@ -72,9 +74,38 @@ def base_url():
 KEY_ALIASES = {"nuerosmile": ("NEUROSMILE",)}
 
 
+# The store name ShipSidekick expects in X-SSK-Client when the shared key is used.
+STORE_SLUGS = {"nuerosmile": "neurosmile"}
+STORE_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+class Credential(str):
+    """An API key plus the store it is for. `store` is set only for the shared key, which needs
+    the X-SSK-Client header; a fallback per-store key is sent without it."""
+    store = None
+
+    def __new__(cls, value, store=None):
+        item = super().__new__(cls, value)
+        item.store = store
+        return item
+
+    def __repr__(self):
+        return "Credential(<hidden>)"
+
+
+def store_slug(client_id):
+    return STORE_SLUGS.get(client_id, client_id)
+
+
 def api_key(client_id):
+    """The shared key first (the standard for every store); a per-store key only if it is not set."""
+    shared = os.getenv("SSK_API_KEY_ALL", "").strip()
+    slug = store_slug(client_id)
+    if shared and STORE_SLUG.fullmatch(slug):
+        return Credential(shared, slug)
     names = (client_id.upper().replace("-", "_"),) + KEY_ALIASES.get(client_id, ())
-    return next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
+    own = next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
+    return Credential(own) if own else ""
 
 
 def _status_error(status):
@@ -89,9 +120,12 @@ def _get(key, path, params=None, method="GET"):
     """The single path to the ShipSidekick API. Reads only."""
     if method != "GET" or path not in READ_PATHS:
         raise ReadOnlyViolation("Only allowlisted ShipSidekick GET requests may be sent.")
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    store = getattr(key, "store", None)
+    if store:
+        headers["X-SSK-Client"] = store
     try:
-        response = requests.get(base_url() + path, params=params or {}, timeout=20,
-                                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+        response = requests.get(base_url() + path, params=params or {}, timeout=20, headers=headers)
     except requests.RequestException:
         raise SourceError("unavailable")
     if response.status_code != 200:
@@ -144,6 +178,7 @@ def inventory_levels(key):
         item["damaged"] += _qty(row.get("damagedQuantity"))
         item["quality_control"] += _qty(row.get("qualityControlQuantity"))
         item["safety_stock"] += _qty(row.get("safetyStockQuantity"))
+        item["on_hand"] += _qty(row.get("onHandQuantity"))
         item["locations"] += 1
     return list(variants.values()), truncated
 
@@ -257,7 +292,7 @@ def read_shipments(client_id, days):
     key = api_key(client_id)
     if not key:
         raise SourceError("not_configured")
-    cache_key = (client_id, days, hashlib.sha256(key.encode()).hexdigest())
+    cache_key = (client_id, days, getattr(key, "store", None), hashlib.sha256(key.encode()).hexdigest())
     with _lock:
         cached = _shipment_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < SHIPMENT_CACHE_SECONDS:
@@ -278,7 +313,7 @@ def read_shipments(client_id, days):
 
 def read_shipment_stores(client_ids, days):
     """Each store with its own key; one failure never hides another store. Missing keys are not logged."""
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(client_ids)))) as pool:
         futures = {cid: pool.submit(read_shipments, cid, days) for cid in client_ids}
         out = []
         for cid in client_ids:
@@ -343,11 +378,74 @@ def queue_snapshot(client_ids, days):
     return out
 
 
+LABEL_MAX_PAGES = 600  # 60,000 labels: weeks of Fascial volume. More is reported, never silently cut.
+
+
+def labels_since(key, since_utc):
+    """Every shipment created at or after `since_utc`, newest first, as (created_at, voided, items).
+    `items` is [(sku, quantity)]. GET only; stops at the first older shipment."""
+    out, truncated = [], False
+    for page in range(1, LABEL_MAX_PAGES + 1):
+        body = _get(key, "/shipments", {"limit": PAGE_SIZE, "page": page, "sortOrder": "desc"})
+        older = False
+        for row in body["data"]:
+            created = _parse_time((row or {}).get("createdAt"))
+            if created is None:
+                continue
+            if created < since_utc:
+                older = True
+                break
+            items = []
+            for package in row.get("packages") or []:
+                for line in (package or {}).get("lineItems") or []:
+                    variant = (line or {}).get("productVariant") or {}
+                    sku = str(variant.get("sku") or line.get("sku") or "").strip()
+                    items.append((sku, _qty(line.get("quantity"))))
+            out.append((created, bool(row.get("voidStatus")), items))
+        more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
+        if older or not more:
+            break
+        if page == LABEL_MAX_PAGES:
+            truncated = True
+    return out, truncated
+
+
+def purchase_orders(key, max_pages=5):
+    """Recent purchase orders, newest first: name, status, the latest receipt time and the ordered
+    quantity per SKU. ShipSidekick does not return received quantities per line, so a partially
+    received PO's quantity is unknown. GET only."""
+    out = []
+    for page in range(1, max_pages + 1):
+        body = _get(key, "/purchase-orders", {"limit": PAGE_SIZE, "page": page, "sortOrder": "desc"})
+        for po in body["data"]:
+            receipts = [_parse_time(r.get("receivedDate") or r.get("createdAt"))
+                        for r in (po.get("purchaseOrderReceipts") or []) if isinstance(r, dict)]
+            receipts = [r for r in receipts if r]
+            received = max(receipts) if receipts else _parse_time(po.get("receivedDate"))
+            lines = []
+            for line in po.get("lineItems") or []:
+                sku = str(((line or {}).get("productVariant") or {}).get("sku") or "").strip()
+                lines.append((sku, _qty(line.get("requestedQuantity"))))
+            out.append({"name": str(po.get("name") or ""), "status": str(po.get("status") or ""),
+                        "received_at": received, "lines": lines})
+        more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
+        if not more:
+            break
+    return out
+
+
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+
+
 def read_store(client_id):
     key = api_key(client_id)
     if not key:
         raise SourceError("not_configured")
-    cache_key = (client_id, hashlib.sha256(key.encode()).hexdigest())
+    cache_key = (client_id, getattr(key, "store", None), hashlib.sha256(key.encode()).hexdigest())
     with _lock:
         cached = _cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
@@ -368,7 +466,7 @@ def failure(client_id, code, status=None):
 
 def read_stores(client_ids):
     """Each store is read with its own key; one failure never hides another store."""
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(client_ids)))) as pool:
         futures = {cid: pool.submit(read_store, cid) for cid in client_ids}
         out = []
         for cid in client_ids:
