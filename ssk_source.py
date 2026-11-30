@@ -6,9 +6,10 @@ to the API, it only issues GET requests, only to the fixed `READ_PATHS`, and
 only to ShipSidekick's own production or test host. Anything else raises
 `ReadOnlyViolation` before a request is sent.
 
-Keys come from private settings: a store's own `SSK_API_KEY_<CLIENT>` if set, otherwise the
-shared `SSK_API_KEY_ALL`, which names the store on every request with the `X-SSK-Client`
-header. Keys never appear in logs or responses.
+Keys come from private settings. The shared `SSK_API_KEY_ALL` is the standard: when it is set it
+is used for every store, naming the store on each request with the `X-SSK-Client` header. A
+store's own `SSK_API_KEY_<CLIENT>` is only a fallback when the shared key is not set. Keys never
+appear in logs or responses.
 """
 from __future__ import annotations
 
@@ -80,7 +81,7 @@ STORE_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 class Credential(str):
     """An API key plus the store it is for. `store` is set only for the shared key, which needs
-    the X-SSK-Client header; a store's own key is sent exactly as before."""
+    the X-SSK-Client header; a fallback per-store key is sent without it."""
     store = None
 
     def __new__(cls, value, store=None):
@@ -97,15 +98,14 @@ def store_slug(client_id):
 
 
 def api_key(client_id):
-    names = (client_id.upper().replace("-", "_"),) + KEY_ALIASES.get(client_id, ())
-    own = next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
-    if own:
-        return Credential(own)
+    """The shared key first (the standard for every store); a per-store key only if it is not set."""
     shared = os.getenv("SSK_API_KEY_ALL", "").strip()
     slug = store_slug(client_id)
     if shared and STORE_SLUG.fullmatch(slug):
         return Credential(shared, slug)
-    return ""
+    names = (client_id.upper().replace("-", "_"),) + KEY_ALIASES.get(client_id, ())
+    own = next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
+    return Credential(own) if own else ""
 
 
 def _status_error(status):

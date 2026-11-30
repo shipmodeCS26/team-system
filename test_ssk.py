@@ -108,35 +108,39 @@ class SourceTests(SskTestCase):
         with patch.dict("os.environ", {"SSK_API_KEY_NEUROSMILE": "k-123"}, clear=True):
             self.assertEqual(ssk_source.api_key("onset"), "")
 
-    def test_shared_key_names_each_store_and_own_key_wins(self):
+    def test_shared_key_is_used_for_every_store_even_with_a_store_key(self):
         shared = "ssk_secret_shared"
-        rows = {"muravai": "MV-SH", "nuerosmile": "NEURO-120", "vitalia": "VITAL-1X", "cedar-labs": "CEDAR-NMN"}
+        skus = {"muravai": "MV-SH", "neurosmile": "NEURO-120", "vitalia": "VITAL-1X", "cedar-labs": "CEDAR-NMN",
+                "onset": "OS-FOU-30"}
 
         class ByStore(FakeSsk):
             def get(self, url, params=None, headers=None, timeout=None):
                 self.calls.append({"url": url, "params": params, "headers": headers})
-                key = headers["Authorization"].removeprefix("Bearer ")
-                if key == shared:
-                    store = headers.get("X-SSK-Client")
-                    sku = {"muravai": "MV-SH", "neurosmile": "NEURO-120", "vitalia": "VITAL-1X",
-                           "cedar-labs": "CEDAR-NMN"}.get(store)
-                    if not sku:
-                        return FakeResponse(403)
-                    return FakeResponse(200, {"data": [level(sku, store, 7)] if params["page"] == 1 else []})
-                if "X-SSK-Client" in headers:  # a store's own key is sent exactly as before
-                    return FakeResponse(400)
-                return FakeResponse(200, {"data": [level("OWN", "own key", 3)] if params["page"] == 1 else []})
+                if headers["Authorization"].removeprefix("Bearer ") != shared:
+                    return FakeResponse(401)  # a per-store key must not be used while the shared key is set
+                sku = skus.get(headers.get("X-SSK-Client"))
+                if not sku:
+                    return FakeResponse(403)
+                return FakeResponse(200, {"data": [level(sku, sku, 7)] if params["page"] == 1 else []})
 
         fake = ByStore({})
         env = {"SSK_API_KEY_ALL": shared, "SSK_API_KEY_ONSET": "ssk_secret_onset"}
         result = self.read(fake, ["muravai", "nuerosmile", "vitalia", "cedar-labs", "onset"], env=env)
-        for cid, sku in rows.items():
-            self.assertEqual(result[cid]["levels"][0]["sku"], sku, cid)
-        self.assertEqual(result["onset"]["levels"][0]["sku"], "OWN")
-        sent = {c["headers"].get("X-SSK-Client") for c in fake.calls}
-        self.assertEqual(sent, {"muravai", "neurosmile", "vitalia", "cedar-labs", None})
-        for text in [json.dumps(result)]:
-            self.assertNotIn(shared, text)
+        for cid, slug in (("muravai", "muravai"), ("nuerosmile", "neurosmile"), ("vitalia", "vitalia"),
+                          ("cedar-labs", "cedar-labs"), ("onset", "onset")):
+            self.assertEqual(result[cid]["levels"][0]["sku"], skus[slug], cid)
+        self.assertEqual({c["headers"].get("X-SSK-Client") for c in fake.calls},
+                         {"muravai", "neurosmile", "vitalia", "cedar-labs", "onset"})
+        self.assertNotIn(shared, json.dumps(result))
+
+    def test_store_key_is_only_a_fallback_without_the_shared_key(self):
+        with patch.dict("os.environ", {"SSK_API_KEY_ONSET": "ssk_secret_onset"}, clear=True):
+            key = ssk_source.api_key("onset")
+            self.assertEqual((key, key.store), ("ssk_secret_onset", None))
+        fake = FakeSsk({"ssk_secret_onset": [[level("OS-FOU-30", "Urolithin", 4)]]})
+        result = self.read(fake, ["onset"], env={"SSK_API_KEY_ONSET": "ssk_secret_onset"})
+        self.assertEqual(result["onset"]["levels"][0]["available"], 4)
+        self.assertNotIn("X-SSK-Client", fake.calls[0]["headers"])
 
     def test_shared_key_is_hidden_and_absent_key_is_not_configured(self):
         with patch.dict("os.environ", {"SSK_API_KEY_ALL": "ssk_secret_shared"}, clear=True):
