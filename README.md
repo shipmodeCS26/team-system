@@ -308,3 +308,30 @@ Entry points:
 ## Calculated inventory (shadow check)
 
 See `docs/V1_PLAN.md`. Off by default; set `INVENTORY_LEDGER_ENABLED=true` in the private Render settings after the Sheets connection works. Approved counts for clients without a Manual Counts tab go in `INVENTORY_BASELINES_JSON` (format in the plan). Only nine ShipSidekick columns are read; customer names and addresses are never requested.
+
+## Start of day (#46, read-only)
+
+The "Start of day" page shows, per product: real units left, the last confirmed count, units
+received since, units on ShipSidekick labels since, units on yesterday's labels, and ShipSidekick
+on hand for comparison. "Copy message for Orlando" copies the morning message in his format.
+
+Real units left = last confirmed count + received since − labels since (Eastern dates, voided
+labels excluded, bundles counted as units). A product without a confirmed count shows "waiting on
+count"; a result below zero shows "needs a recount". A shipped SKU that is not in the unit map in
+`start_of_day.py` is listed as "not mapped, not counted".
+
+Private settings:
+- `SSK_API_ENABLED=true` and `SSK_API_KEY_ALL` (see above)
+- `WAREHOUSE_COUNTS_SHEET_ID`: a ShipMode Google Sheet with a tab named `Warehouse Counts`,
+  shared with the service account as Viewer. Columns:
+
+| Store | Product | Type | Units | Date | Timing | Confirmed by | Note |
+|---|---|---|---|---|---|---|---|
+| Fascial Lab | TrueForm | Count | 27616 | 11/26/2026 | After labels | Orlando | closing count |
+| Fascial Lab | TrueSleep | Received | 4968 | 11/27/2026 | | Orlando | PO arrival |
+
+`Timing` (counts only): `After labels` = counted after that day's labels were packed; `Before
+labels` = counted before them. Rows without a name in `Confirmed by` are ignored and listed.
+
+The page reads ShipSidekick in the background (about a minute the first time) and refreshes every
+10 minutes and when the Eastern day changes.

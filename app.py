@@ -35,6 +35,7 @@ import daily_orders
 import order_check
 import ssk_check
 import ssk_source
+import start_of_day
 
 app = Flask(__name__)
 app.config.update(SECRET_KEY=os.getenv("SECRET_KEY", secrets.token_hex(32)),
@@ -538,6 +539,15 @@ def ssk_shipment_fields():
         return jsonify(error=ssk_source.ERRORS[error.code]), 502
     app.logger.warning("ssk shipment fields client=%s %s", client_id, json.dumps(result, separators=(",", ":")))
     return dict(result, client_id=client_id, writes="disabled")
+
+
+@app.get("/api/start-of-day")
+@protected
+def start_of_day_view():
+    """Issue #46: real units left, yesterday's labels, from ShipSidekick and confirmed counts. Read-only."""
+    if not ssk_source.enabled():
+        return jsonify(error="ShipSidekick API is not connected."), 503
+    return jsonify(start_of_day.snapshot(force=request.args.get("refresh") == "1"))
 
 
 @app.get("/api/ssk/inventory")

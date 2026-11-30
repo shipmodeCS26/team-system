@@ -46,7 +46,7 @@ ERRORS = {
     "read_failed": "The ShipSidekick data could not be read.",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
-QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock")
+QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock", "on_hand")
 
 
 class SourceError(ValueError):
@@ -178,6 +178,7 @@ def inventory_levels(key):
         item["damaged"] += _qty(row.get("damagedQuantity"))
         item["quality_control"] += _qty(row.get("qualityControlQuantity"))
         item["safety_stock"] += _qty(row.get("safetyStockQuantity"))
+        item["on_hand"] += _qty(row.get("onHandQuantity"))
         item["locations"] += 1
     return list(variants.values()), truncated
 
@@ -375,6 +376,45 @@ def queue_snapshot(client_ids, days):
             snap = _snapshots.get((cid, days))
             out.append(snap[1] if snap else {"id": cid, "loading": True})
     return out
+
+
+LABEL_MAX_PAGES = 600  # 60,000 labels: weeks of Fascial volume. More is reported, never silently cut.
+
+
+def labels_since(key, since_utc):
+    """Every shipment created at or after `since_utc`, newest first, as (created_at, voided, items).
+    `items` is [(sku, quantity)]. GET only; stops at the first older shipment."""
+    out, truncated = [], False
+    for page in range(1, LABEL_MAX_PAGES + 1):
+        body = _get(key, "/shipments", {"limit": PAGE_SIZE, "page": page, "sortOrder": "desc"})
+        older = False
+        for row in body["data"]:
+            created = _parse_time((row or {}).get("createdAt"))
+            if created is None:
+                continue
+            if created < since_utc:
+                older = True
+                break
+            items = []
+            for package in row.get("packages") or []:
+                for line in (package or {}).get("lineItems") or []:
+                    variant = (line or {}).get("productVariant") or {}
+                    sku = str(variant.get("sku") or line.get("sku") or "").strip()
+                    items.append((sku, _qty(line.get("quantity"))))
+            out.append((created, bool(row.get("voidStatus")), items))
+        more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
+        if older or not more:
+            break
+        if page == LABEL_MAX_PAGES:
+            truncated = True
+    return out, truncated
+
+
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
 
 
 def read_store(client_id):
