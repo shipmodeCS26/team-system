@@ -10,6 +10,8 @@ CLIENTS = [
     {"id": "nuerosmile", "name": "NeuroSmile", "initials": "NS"},
     {"id": "puravita", "name": "PuraVita", "initials": "PV"},
     {"id": "onset", "name": "Onset", "initials": "ON"},
+    {"id": "vitalia", "name": "Vitalia", "initials": "VI"},
+    {"id": "cedar-labs", "name": "Cedar Labs", "initials": "CL"},
 ]
 MOVEMENT = {"in_transit", "out_for_delivery", "available_for_pickup", "delivered", "return_to_sender"}
 STATUS = MOVEMENT | {"pre_transit", "unknown", "failure", "cancelled"}
