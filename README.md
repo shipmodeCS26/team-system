@@ -198,8 +198,11 @@ never writes to ShipSidekick: only GET requests to an allowlist of read paths on
 ShipSidekick's own hosts can be sent. Private Render settings:
 
 - `SSK_API_ENABLED=true` (also makes the whole workspace require sign-in)
-- `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
-  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`
+- `SSK_API_KEY_ALL`: the one shared ShipSidekick key, the standard for every store. Each
+  request names its store with the `X-SSK-Client` header (claritymd, fascial-labs, muravai,
+  neurosmile, puravita, onset, vitalia, cedar-labs).
+- Per-store keys (`SSK_API_KEY_MURAVAI` and so on) are only a fallback, used when
+  `SSK_API_KEY_ALL` is not set. Once the shared key is set they can be removed.
 - optional `SSK_API_BASE=https://test.shipsidekick.com/api/v1` to read the test environment
 
 A store without a key shows "not configured"; the others still load. Which
@@ -305,3 +308,30 @@ Entry points:
 ## Calculated inventory (shadow check)
 
 See `docs/V1_PLAN.md`. Off by default; set `INVENTORY_LEDGER_ENABLED=true` in the private Render settings after the Sheets connection works. Approved counts for clients without a Manual Counts tab go in `INVENTORY_BASELINES_JSON` (format in the plan). Only nine ShipSidekick columns are read; customer names and addresses are never requested.
+
+## Start of day (#46, read-only)
+
+The "Start of day" page shows, per product: real units left, the last confirmed count, units
+received since, units on ShipSidekick labels since, units on yesterday's labels, and ShipSidekick
+on hand for comparison. "Copy message for Orlando" copies the morning message in his format.
+
+Real units left = last confirmed count + received since − labels since (Eastern dates, voided
+labels excluded, bundles counted as units). A product without a confirmed count shows "waiting on
+count"; a result below zero shows "needs a recount". A shipped SKU that is not in the unit map in
+`start_of_day.py` is listed as "not mapped, not counted".
+
+Private settings:
+- `SSK_API_ENABLED=true` and `SSK_API_KEY_ALL` (see above)
+- `WAREHOUSE_COUNTS_SHEET_ID`: a ShipMode Google Sheet with a tab named `Warehouse Counts`,
+  shared with the service account as Viewer. Columns:
+
+| Store | Product | Type | Units | Date | Timing | Confirmed by | Note |
+|---|---|---|---|---|---|---|---|
+| Fascial Lab | TrueForm | Count | 27616 | 11/26/2026 | After labels | Orlando | closing count |
+| Fascial Lab | TrueSleep | Received | 4968 | 11/27/2026 | | Orlando | PO arrival |
+
+`Timing` (counts only): `After labels` = counted after that day's labels were packed; `Before
+labels` = counted before them. Rows without a name in `Confirmed by` are ignored and listed.
+
+The page reads ShipSidekick in the background (about a minute the first time) and refreshes every
+10 minutes and when the Eastern day changes.
