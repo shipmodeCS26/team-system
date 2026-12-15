@@ -31,6 +31,7 @@ from ledger_sources import calculate_clients
 import shopify_source
 import sku_check
 import client_rules
+import clarifications
 import daily_orders
 import order_check
 import ssk_check
@@ -187,6 +188,55 @@ def compress(response):
 def home():
     session.setdefault("csrf", secrets.token_hex(24))
     return render_template("workspace.html", csrf=session["csrf"])
+
+
+def clarifications_signed_in():
+    """The clarifications page always needs the workspace sign-in, even in sample mode: it shows real
+    client questions. Fails closed when sign-in is not configured."""
+    if not all(os.getenv(k) for k in ("WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY")):
+        return jsonify(error="Sign-in is not configured. Clarifications are not shown."), 503
+    auth = request.authorization
+    if not auth or auth.username != os.getenv("WORKSPACE_USER") or not check_password_hash(
+            os.getenv("WORKSPACE_PASSWORD_HASH", ""), auth.password or ""):
+        return Response("Sign in to your Shipmode workspace.", 401,
+                        {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
+    return None
+
+
+@app.get("/clarifications")
+def clarifications_page():
+    """Issue #54: the warehouse's list of open questions. Read-only."""
+    denied = clarifications_signed_in()
+    if denied:
+        return denied
+    return render_template("clarifications.html")
+
+
+@app.get("/api/clarifications")
+def clarifications_data():
+    denied = clarifications_signed_in()
+    if denied:
+        return denied
+    now = datetime.now(ZoneInfo("America/New_York"))
+    result = clarifications.read(now.date(), fresh=request.args.get("fresh") == "1")
+    if "error_code" in result:
+        return jsonify(error_code=result["error_code"], error=result["error"]), 503
+    auto_note = None
+    if inventory_enabled():
+        try:
+            sources = read_incoming([client["id"] for client in CLIENTS], now.date())
+            result = clarifications.with_auto(result, sources)
+            failed = [s["id"] for s in sources if "error_code" in s]
+            if failed:
+                auto_note = "Automatic checks could not read: " + ", ".join(failed)
+        except (ValueError, KeyError, json.JSONDecodeError):
+            auto_note = "Automatic checks are not configured."
+    else:
+        auto_note = "Automatic checks from the Incoming Stocks tabs are off."
+    checked = now.strftime("%a %b %-d, %-I:%M %p ET")
+    payload = {key: value for key, value in result.items() if key != "items"}  # never mutate the cached read
+    return {**payload, "checked": checked, "auto_note": auto_note,
+            "slack_text": clarifications.slack_text(payload, checked), "writes": "disabled"}
 
 
 @app.get("/api/health")
