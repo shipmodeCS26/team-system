@@ -56,11 +56,11 @@ def ledger_enabled():
 
 
 def ready():
-    return all(os.getenv(k) for k in ("DATABASE_URL", "WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY"))
+    return (all(os.getenv(k) for k in ("DATABASE_URL",)) and signin_configured())
 
 
 def inventory_ready():
-    return all(os.getenv(k) for k in ("INVENTORY_SHEETS_JSON", "INVENTORY_SERVICE_ACCOUNT_JSON", "WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY"))
+    return (all(os.getenv(k) for k in ("INVENTORY_SHEETS_JSON", "INVENTORY_SERVICE_ACCOUNT_JSON",)) and signin_configured())
 
 
 def shopify_order_clients():
@@ -94,11 +94,11 @@ def daily_order_clients():
 
 
 def shopify_ready():
-    return all(os.getenv(k) for k in ("SHOPIFY_STORES_JSON", "WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY"))
+    return (all(os.getenv(k) for k in ("SHOPIFY_STORES_JSON",)) and signin_configured())
 
 
 def ssk_ready():
-    return all(os.getenv(k) for k in ("WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY"))
+    return signin_configured()
 
 
 def db():
@@ -121,15 +121,56 @@ def init_db():
     print("Workspace tables ready.")
 
 
+def signin_configured():
+    return bool(os.getenv("WORKSPACE_USER", "").strip() and os.getenv("SECRET_KEY")
+                and (os.getenv("WORKSPACE_PASSWORD", "").strip() or os.getenv("WORKSPACE_PASSWORD_HASH", "").strip()))
+
+
+def user_ok(username):
+    expected = os.getenv("WORKSPACE_USER", "").strip()
+    return bool(expected) and hmac.compare_digest(expected.encode(), (username or "").strip().encode())
+
+
 def password_ok(password):
-    """Check the sign-in password. A hash pasted with stray spaces or quotes still works, and a
+    """Check the sign-in password. A plain WORKSPACE_PASSWORD (private Render setting) is simplest;
+    otherwise WORKSPACE_PASSWORD_HASH. A hash pasted with stray spaces or quotes still works, and a
     malformed hash refuses sign-in (401) instead of crashing every page with a 500."""
+    plain = os.getenv("WORKSPACE_PASSWORD", "").strip()
+    if plain:
+        return hmac.compare_digest(plain.encode(), (password or "").encode())
     stored = os.getenv("WORKSPACE_PASSWORD_HASH", "").strip().strip("\"'").strip()
     try:
         return bool(stored) and check_password_hash(stored, password or "")
     except ValueError:
         app.logger.warning("WORKSPACE_PASSWORD_HASH is not a valid password hash")
         return False
+
+
+def signed_in(auth):
+    if not auth:
+        return False
+    good_user, good_password = user_ok(auth.username), password_ok(auth.password)
+    if not (good_user and good_password):
+        # Which part failed, never the values: shown in the Render logs to fix a setting.
+        app.logger.warning("sign-in refused: username %s, password %s",
+                           "ok" if good_user else "does not match WORKSPACE_USER",
+                           "ok" if good_password else "does not match")
+    return good_user and good_password
+
+
+def signin_settings():
+    """Which sign-in settings exist (yes/no only, never values), for fixing a deployment."""
+    stored = os.getenv("WORKSPACE_PASSWORD_HASH", "").strip().strip("\"'").strip()
+    try:
+        check_password_hash(stored, "") if stored else None
+        hash_valid = bool(stored) and stored.count("$") == 2
+    except ValueError:
+        hash_valid = False
+    raw_user = os.getenv("WORKSPACE_USER", "")
+    return {"username_set": bool(raw_user.strip()), "username_had_spaces": raw_user != raw_user.strip(),
+            "plain_password_set": bool(os.getenv("WORKSPACE_PASSWORD", "").strip()),
+            "password_hash_set": bool(stored), "password_hash_valid": hash_valid,
+            "secret_key_set": bool(os.getenv("SECRET_KEY")), "signin_ready": signin_configured()}
 
 
 def protected(fn):
@@ -145,7 +186,7 @@ def protected(fn):
             if ssk_source.enabled() and not ssk_ready():
                 return jsonify(error="ShipSidekick access is not configured."), 503
             auth = request.authorization
-            if not auth or auth.username != os.getenv("WORKSPACE_USER") or not password_ok(auth.password):
+            if not signed_in(auth):
                 return Response("Sign in to your Shipmode workspace.", 401, {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
         return fn(*args, **kwargs)
     return wrapper
@@ -194,6 +235,12 @@ def compress(response):
     return response
 
 
+@app.get("/signin-check")
+def signin_check():
+    """Public yes/no list of which sign-in settings are present. Contains no values."""
+    return signin_settings()
+
+
 @app.get("/")
 @protected
 def home():
@@ -204,10 +251,10 @@ def home():
 def clarifications_signed_in():
     """The clarifications page always needs the workspace sign-in, even in sample mode: it shows real
     client questions. Fails closed when sign-in is not configured."""
-    if not all(os.getenv(k) for k in ("WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY")):
+    if not signin_configured():
         return jsonify(error="Sign-in is not configured. Clarifications are not shown."), 503
     auth = request.authorization
-    if not auth or auth.username != os.getenv("WORKSPACE_USER") or not password_ok(auth.password):
+    if not signed_in(auth):
         return Response("Sign in to your Shipmode workspace.", 401,
                         {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
     return None
