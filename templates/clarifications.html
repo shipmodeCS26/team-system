@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Everything Shipmode needs from the warehouse, per client, in one list.">
+  <title>Shipmode • Warehouse questions</title>
+  <link rel="icon" type="image/png" href="/static/shipmode-logo.png">
+  <link rel="stylesheet" href="/static/brand.css">
+  <link rel="stylesheet" href="/static/clarifications.css">
+  <script src="/static/clarifications.js" defer></script>
+</head>
+<body>
+  <header class="cl-top">
+    <a class="cl-brand" href="/"><img src="/static/shipmode-logo.png" alt="" width="36" height="34"><span>Shipmode</span></a>
+    <nav class="cl-nav"><a href="/">← Workspace</a></nav>
+  </header>
+  <main id="main" class="cl-main">
+    <div class="cl-heading">
+      <div>
+        <div class="cl-eyebrow">WAREHOUSE</div>
+        <h1>What we need from the warehouse</h1>
+        <p>One list for every client. Start at the top: <strong>red = urgent</strong>, then the oldest questions. Answers go in the clarifications Sheet or in #inventory-updates.</p>
+      </div>
+      <div class="cl-actions">
+        <button id="refresh" class="cl-button secondary" type="button">Refresh</button>
+        <button id="copy" class="cl-button secondary" type="button" disabled>Copy for Slack</button>
+        <button id="print" class="cl-button primary" type="button">Print</button>
+      </div>
+    </div>
+    <p id="checked" class="cl-checked">Loading…</p>
+    <div id="error" class="cl-error" role="alert" hidden></div>
+    <section id="summary" class="cl-summary" aria-label="Summary" hidden></section>
+    <section class="cl-legend" aria-label="Colour key">
+      <span class="key received">Received: count confirmed by the warehouse</span>
+      <span class="key needs_answer">Needs your answer</span>
+      <span class="key not_arrived">Not arrived yet</span>
+      <span class="key done">Done</span>
+    </section>
+    <div id="clients"></div>
+    <section id="problems" class="cl-problems" hidden></section>
+    <section id="done" class="cl-done" hidden></section>
+    <p id="note" class="cl-note"></p>
+  </main>
+  <div id="toast" class="cl-toast" role="status" hidden></div>
+</body>
+</html>
