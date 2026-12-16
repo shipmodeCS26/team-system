@@ -207,8 +207,7 @@ def clarifications_signed_in():
     if not all(os.getenv(k) for k in ("WORKSPACE_USER", "WORKSPACE_PASSWORD_HASH", "SECRET_KEY")):
         return jsonify(error="Sign-in is not configured. Clarifications are not shown."), 503
     auth = request.authorization
-    if not auth or auth.username != os.getenv("WORKSPACE_USER") or not check_password_hash(
-            os.getenv("WORKSPACE_PASSWORD_HASH", ""), auth.password or ""):
+    if not auth or auth.username != os.getenv("WORKSPACE_USER") or not password_ok(auth.password):
         return Response("Sign in to your Shipmode workspace.", 401,
                         {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
     return None
@@ -248,6 +247,30 @@ def clarifications_data():
     payload = {key: value for key, value in result.items() if key != "items"}  # never mutate the cached read
     return {**payload, "checked": checked, "auto_note": auto_note,
             "slack_text": clarifications.slack_text(payload, checked), "writes": "disabled"}
+
+
+KNOWLEDGEBASE = [
+    {"id": "CS-014", "slug": "claude-slack-ssk", "url": "/knowledgebase/claude-slack-ssk",
+     "title": "Answer client questions with Claude, Slack and ShipSidekick",
+     "summary": "Connect Slack and Google Drive to your own Claude account, check stock against ShipSidekick in this workspace, and use the prompt library and EOD report format.",
+     "keywords": "claude slack shipsidekick ssk inventory sheets client questions eod report setup orlando",
+     "updated": "Oct 30, 2026"},
+]
+
+
+@app.get("/knowledgebase")
+@protected
+def knowledgebase():
+    """Team guides. Static content only; reads no client data."""
+    return render_template("knowledgebase.html", guides=KNOWLEDGEBASE)
+
+
+@app.get("/knowledgebase/<slug>")
+@protected
+def knowledgebase_guide(slug):
+    if slug not in {guide["slug"] for guide in KNOWLEDGEBASE}:
+        return Response("Guide not found.", 404)
+    return render_template(f"kb/{slug}.html")
 
 
 @app.get("/api/health")
