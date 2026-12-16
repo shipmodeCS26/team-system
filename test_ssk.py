@@ -108,6 +108,16 @@ class SourceTests(SskTestCase):
         with patch.dict("os.environ", {"SSK_API_KEY_NEUROSMILE": "k-123"}, clear=True):
             self.assertEqual(ssk_source.api_key("onset"), "")
 
+    def test_password_hash_with_stray_spaces_or_quotes_still_signs_in(self):
+        import app as app_module
+        good = generate_password_hash("pw")
+        for stored, expected in ((" " + good + "\n", True), ('"' + good + '"', True), ("scrypt", False), ("", False)):
+            with patch.dict("os.environ", {"WORKSPACE_PASSWORD_HASH": stored}, clear=True):
+                self.assertEqual(app_module.password_ok("pw"), expected, repr(stored[:8]))
+                self.assertFalse(app_module.password_ok("wrong"))
+        with patch.dict("os.environ", {"WORKSPACE_PASSWORD_HASH": "bad:1$x$y"}, clear=True):
+            self.assertFalse(app_module.password_ok("pw"))  # malformed hash: refused, not a crash
+
     def test_shared_key_covers_every_store_with_its_slug(self):
         with patch.dict("os.environ", {"SSK_API_KEY_ALL": "org-key"}, clear=True):
             for cid, slug in (("muravai", "muravai"), ("fascial-labs", "fascial-labs"),

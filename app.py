@@ -120,6 +120,17 @@ def init_db():
     print("Workspace tables ready.")
 
 
+def password_ok(password):
+    """Check the sign-in password. A hash pasted with stray spaces or quotes still works, and a
+    malformed hash refuses sign-in (401) instead of crashing every page with a 500."""
+    stored = os.getenv("WORKSPACE_PASSWORD_HASH", "").strip().strip("\"'").strip()
+    try:
+        return bool(stored) and check_password_hash(stored, password or "")
+    except ValueError:
+        app.logger.warning("WORKSPACE_PASSWORD_HASH is not a valid password hash")
+        return False
+
+
 def protected(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -133,7 +144,7 @@ def protected(fn):
             if ssk_source.enabled() and not ssk_ready():
                 return jsonify(error="ShipSidekick access is not configured."), 503
             auth = request.authorization
-            if not auth or auth.username != os.getenv("WORKSPACE_USER") or not check_password_hash(os.getenv("WORKSPACE_PASSWORD_HASH", ""), auth.password or ""):
+            if not auth or auth.username != os.getenv("WORKSPACE_USER") or not password_ok(auth.password):
                 return Response("Sign in to your Shipmode workspace.", 401, {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
         return fn(*args, **kwargs)
     return wrapper
