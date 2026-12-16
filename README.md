@@ -198,8 +198,11 @@ never writes to ShipSidekick: only GET requests to an allowlist of read paths on
 ShipSidekick's own hosts can be sent. Private Render settings:
 
 - `SSK_API_ENABLED=true` (also makes the whole workspace require sign-in)
-- `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
-  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`
+- either one shared organisation key `SSK_API_KEY_ALL` (Issue #56; each request
+  names its store with an `X-SSK-Client` header, NeuroSmile as `neurosmile`), or
+  per-store keys `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
+  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`.
+  A per-store key wins over the shared key for that store.
 - optional `SSK_API_BASE=https://test.shipsidekick.com/api/v1` to read the test environment
 
 A store without a key shows "not configured"; the others still load. Which
@@ -305,3 +308,21 @@ Entry points:
 ## Calculated inventory (shadow check)
 
 See `docs/V1_PLAN.md`. Off by default; set `INVENTORY_LEDGER_ENABLED=true` in the private Render settings after the Sheets connection works. Approved counts for clients without a Manual Counts tab go in `INVENTORY_BASELINES_JSON` (format in the plan). Only nine ShipSidekick columns are read; customer names and addresses are never requested.
+
+## Warehouse questions page (Issue #54)
+
+`/clarifications` shows the warehouse one list of everything we need, per client: Needs your answer,
+Not arrived yet, Received, and Done. It is read-only, always requires the workspace sign-in, and shows
+no questions (never sample ones) when its Sheet is not configured.
+
+- `CLARIFICATIONS_SHEET_ID` = ID of the private "Warehouse Clarifications" Sheet. Share it with the
+  inventory service account as Viewer. Keep the ID in Render settings only; never commit it.
+- Tab `Clarifications`, header row (case-insensitive; the first four marked * are required):
+  Client*, Group*, PO / Shipment, Question*, What we need, Tracking numbers, Carrier says, Carrier date,
+  Opened (MM/DD/YYYY), Urgency (`Today` = urgent), Status* (Open / Answered / Closed), Answer,
+  Answered by, Answered date.
+- Group is one of Received, Needs your answer, Not arrived. Unknown clients, groups or statuses are listed
+  as rows to fix, never guessed.
+- When inventory is configured, shipments flagged in the Incoming Stocks tabs (missing boxes, receipt not
+  recorded, past expected) are added automatically unless the Sheet already has a row for that PO.
+- "Copy for Slack" copies the open list for #inventory-updates. The app sends nothing.
