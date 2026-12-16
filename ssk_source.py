@@ -6,8 +6,10 @@ to the API, it only issues GET requests, only to the fixed `READ_PATHS`, and
 only to ShipSidekick's own production or test host. Anything else raises
 `ReadOnlyViolation` before a request is sent.
 
-One API key per store, from private settings `SSK_API_KEY_<CLIENT>`. Keys never
-appear in logs or responses.
+One API key per store, from private settings `SSK_API_KEY_<CLIENT>`, or one shared
+organisation key `SSK_API_KEY_ALL` for every store (Issue #56). The shared key is sent
+with an `X-SSK-Client: <store slug>` header so ShipSidekick knows which store is meant.
+Keys never appear in logs or responses.
 """
 from __future__ import annotations
 
@@ -72,9 +74,39 @@ def base_url():
 KEY_ALIASES = {"nuerosmile": ("NEUROSMILE",)}
 
 
+# ShipSidekick store slugs for the shared key; every other store's slug is its app ID.
+STORE_SLUGS = {"nuerosmile": "neurosmile"}
+
+
+class StoreKey(str):
+    """The shared organisation key, remembering which store it is being used for."""
+    store = ""
+
+
+def store_slug(client_id):
+    return STORE_SLUGS.get(client_id, client_id)
+
+
 def api_key(client_id):
+    """The store's own key if set, else the shared key tagged with the store's slug, else ""."""
     names = (client_id.upper().replace("-", "_"),) + KEY_ALIASES.get(client_id, ())
-    return next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
+    own = next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
+    if own:
+        return own
+    shared = os.getenv("SSK_API_KEY_ALL", "").strip()
+    if not shared:
+        return ""
+    key = StoreKey(shared)
+    key.store = store_slug(client_id)
+    return key
+
+
+def _headers(key):
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    store = getattr(key, "store", "")
+    if store:
+        headers["X-SSK-Client"] = store
+    return headers
 
 
 def _status_error(status):
@@ -91,7 +123,7 @@ def _get(key, path, params=None, method="GET"):
         raise ReadOnlyViolation("Only allowlisted ShipSidekick GET requests may be sent.")
     try:
         response = requests.get(base_url() + path, params=params or {}, timeout=20,
-                                headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+                                headers=_headers(key))
     except requests.RequestException:
         raise SourceError("unavailable")
     if response.status_code != 200:

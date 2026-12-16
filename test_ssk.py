@@ -108,6 +108,40 @@ class SourceTests(SskTestCase):
         with patch.dict("os.environ", {"SSK_API_KEY_NEUROSMILE": "k-123"}, clear=True):
             self.assertEqual(ssk_source.api_key("onset"), "")
 
+    def test_shared_key_covers_every_store_with_its_slug(self):
+        with patch.dict("os.environ", {"SSK_API_KEY_ALL": "org-key"}, clear=True):
+            for cid, slug in (("muravai", "muravai"), ("fascial-labs", "fascial-labs"),
+                              ("nuerosmile", "neurosmile"), ("onset", "onset")):
+                key = ssk_source.api_key(cid)
+                self.assertEqual(key, "org-key")
+                self.assertEqual(ssk_source._headers(key)["X-SSK-Client"], slug)
+
+    def test_store_key_wins_over_shared_key_and_sends_no_store_header(self):
+        with patch.dict("os.environ", {"SSK_API_KEY_ALL": "org-key", "SSK_API_KEY_MURAVAI": "own"}, clear=True):
+            key = ssk_source.api_key("muravai")
+            self.assertEqual(key, "own")
+            self.assertNotIn("X-SSK-Client", ssk_source._headers(key))
+            self.assertEqual(ssk_source._headers(ssk_source.api_key("onset"))["X-SSK-Client"], "onset")
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(ssk_source.api_key("muravai"), "")
+
+    def test_shared_key_reads_each_store_separately(self):
+        seen = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            seen.append(headers.get("X-SSK-Client"))
+            self.assertEqual(headers["Authorization"], "Bearer org-key")
+            stock = {"muravai": 5, "onset": 9}[headers["X-SSK-Client"]]
+            return FakeResponse(200, {"object": "list", "data": [level("SKU", "Item", stock)], "hasMore": False})
+
+        with patch.dict("os.environ", {"SSK_API_KEY_ALL": "org-key"}, clear=True), \
+                patch("ssk_source.requests.get", side_effect=get):
+            stores = {s["id"]: s for s in ssk_source.read_stores(["muravai", "onset"])}
+        self.assertEqual(sorted(seen), ["muravai", "onset"])
+        self.assertEqual(stores["muravai"]["levels"][0]["available"], 5)
+        self.assertEqual(stores["onset"]["levels"][0]["available"], 9)
+        self.assertNotIn("org-key", json.dumps(stores))
+
     def test_each_store_uses_its_own_key_and_fails_alone(self):
         fake = FakeSsk({"ssk_secret_muravai": [[level("MV-SH", "Filtered Showerhead", 5)]],
                         "ssk_secret_fascial": 401, "ssk_secret_puravita": requests.Timeout("slow"),
