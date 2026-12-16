@@ -198,8 +198,11 @@ never writes to ShipSidekick: only GET requests to an allowlist of read paths on
 ShipSidekick's own hosts can be sent. Private Render settings:
 
 - `SSK_API_ENABLED=true` (also makes the whole workspace require sign-in)
-- `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
-  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`
+- either one shared organisation key `SSK_API_KEY_ALL` (Issue #56; each request
+  names its store with an `X-SSK-Client` header, NeuroSmile as `neurosmile`), or
+  per-store keys `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
+  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`.
+  A per-store key wins over the shared key for that store.
 - optional `SSK_API_BASE=https://test.shipsidekick.com/api/v1` to read the test environment
 
 A store without a key shows "not configured"; the others still load. Which
