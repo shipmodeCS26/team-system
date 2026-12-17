@@ -17,7 +17,7 @@ Each flow says **who** does each step, **what source** proves it, and **what Cla
 | Real time, not on request | When receiving info changes, the client sheet is updated in the same hour and Gly gets an SSK alert. Nobody should have to ask. |
 | Drafts for clients | Client messages are drafts. Gly sends. Internal warehouse follow-ups can be sent automatically. |
 | Only promise what we can do | We cannot cancel or reroute an order once it has a label, pull a package, contact carriers for photos, or change a label address. Offer what we can: facts + a reship. |
-| No guessed business rules | Anything not yet approved by Carlos stays listed in section 10 as an open decision. |
+| No guessed business rules | Anything not yet approved by Carlos stays listed in section 11 as an open decision. |
 
 ### Roles
 
@@ -32,20 +32,44 @@ Each flow says **who** does each step, **what source** proves it, and **what Cla
 
 ## 1. The full picture
 
+Every request or event lands in one of six branches. Each branch has its own flow below.
+
 ```mermaid
-flowchart LR
-    A[Client announces<br/>incoming shipment] --> B[1. Expected shipment<br/>logged in sheet + SSK PO]
-    B --> C[2. Boxes arrive<br/>warehouse scans + counts]
-    C --> D[3. Sheet updated<br/>same hour]
-    D --> E[4. SSK alert to Gly<br/>receive PO / adjust]
-    E --> F[5. Daily client report]
-    G[Customer order issue<br/>from client CS] --> H[6. Request intake<br/>+ SSK check]
-    H --> I[7. Reship flow]
-    H --> J[Answer draft<br/>for Gly]
-    C -.questions.-> K[8. Warehouse follow-ups<br/>3x per workday]
-    I -.go-ahead.-> K
-    J --> L[9. Accuracy gate<br/>before any client message]
-    F --> L
+flowchart TD
+    OPS((ShipMode daily ops))
+    OPS --> INV[INVENTORY]
+    OPS --> ORD[ORDER REQUESTS]
+    OPS --> RES[RESHIPMENTS]
+    OPS --> NOM[NO MOVEMENT]
+    OPS --> WH[WAREHOUSE FOLLOW-UPS]
+    OPS --> MSG[CLIENT MESSAGES]
+
+    INV --> INV1[2. Expected shipment<br/>sheet row + SSK PO / SKU]
+    INV --> INV2[3. Receiving<br/>scan, count, sheet same hour]
+    INV --> INV3[4. SSK alert<br/>receive PO / create PO / adjust]
+    INV --> INV4[5. Daily client report]
+
+    ORD --> ORD1[Cancel]
+    ORD --> ORD2[Address change]
+    ORD --> ORD3[Delivery question / POD]
+    ORD1 & ORD2 & ORD3 --> ORD4[6. Request intake<br/>duplicate check + SSK lookup]
+
+    RES --> RES1[7. Reship flow<br/>ready list -> Gly creates -DUPL<br/>-> warehouse go-ahead -> first scan]
+
+    NOM --> NOM1[8. No-movement watch<br/>label no scan / stalled /<br/>returned / delivered not received]
+    NOM1 -- reship due --> RES1
+
+    WH --> WH1[9. Follow-ups 8:37 / 12:37 / 4:37<br/>open POs, stuck orders, go-aheads]
+
+    MSG --> MSG1[10. Accuracy gate<br/>-> draft -> Gly sends]
+    ORD4 --> MSG1
+    INV4 --> MSG1
+    RES1 --> MSG1
+    NOM1 --> MSG1
+    ORD4 -- reship needed --> RES1
+    INV2 -.open questions.-> WH1
+    RES1 -.go-ahead / stuck.-> WH1
+    NOM1 -.still in warehouse?.-> WH1
 ```
 
 ---
@@ -137,7 +161,7 @@ flowchart TD
     A[Every morning 7:22 AM ET] --> B[Pull SSK on hand / available<br/>+ yesterday's shipped units]
     B --> C[Pull yesterday's receipts<br/>from the client sheet]
     C --> D[Build short report:<br/>arrived today, on hand, open items]
-    D --> E[Accuracy gate, section 9]
+    D --> E[Accuracy gate, section 10]
     E --> F[Draft in client channel]
     F --> G[Gly sends]
 ```
@@ -206,7 +230,33 @@ Claude watches every open -DUPL until it has a carrier scan, and lists the stuck
 
 ---
 
-## 8. Warehouse follow-ups (every workday)
+## 8. No-movement watch (stuck packages)
+
+Every order and reship with a label is watched until it is delivered. Claude checks SSK tracking twice a day and acts on these rules without being asked.
+
+```mermaid
+flowchart TD
+    A[Order or reship has a label] --> B{Carrier status}
+    B -- label created,<br/>no scan 2+ days --> C[Warehouse follow-up:<br/>picked up or still on the shelf?]
+    C -- still here --> C1[Warehouse ships it today<br/>-> back to watch]
+    C -- picked up --> D
+    B -- in transit --> D{Last scan older<br/>than 5 days?}
+    D -- no --> E[Keep watching]
+    D -- yes --> F[REPLACEMENT DUE:<br/>alert Gly with order, items,<br/>address, last scan + date]
+    B -- returned to sender /<br/>delivery exception --> G[Alert Gly: address problem?<br/>confirm address with client]
+    G --> F
+    B -- delivered --> H{Client says<br/>not received?}
+    H -- no --> I[Done, stop watching]
+    H -- yes --> J[Draft POD reply: carrier + tracking,<br/>status + date, delivery address,<br/>ask if they want a reship]
+    F --> K[Section 7: reship flow]
+    J -- client wants reship --> K
+```
+
+The same 2-day / 5-day rules apply to every carrier (USPS, UPS, FedEx, DHL, GOFO). Dates only, never delivery times.
+
+---
+
+## 9. Warehouse follow-ups (every workday)
 
 | Time (ET) | What |
 |---|---|
@@ -218,7 +268,7 @@ Every run re-checks SSK, drops what is resolved and adds "(open X days)" to what
 
 ---
 
-## 9. Accuracy gate (before ANY client message)
+## 10. Accuracy gate (before ANY client message)
 
 ```mermaid
 flowchart TD
@@ -241,7 +291,7 @@ Sensitive answers (missing inventory, counts, anything a client escalated) go to
 
 ---
 
-## 10. Open business decisions (Carlos to confirm)
+## 11. Open business decisions (Carlos to confirm)
 
 | # | Question | Why it matters |
 |---|---|---|
@@ -253,13 +303,13 @@ Sensitive answers (missing inventory, counts, anything a client escalated) go to
 
 ---
 
-## 11. Automation map
+## 12. Automation map
 
 | When | What runs | Writes |
 |---|---|---|
 | Daily 7:22 AM ET | Arrivals check + daily client report drafts | Drafts only |
 | Hourly 8 AM–7 PM ET | Receiving sync: Slack reports + SSK PO status -> client sheets, SSK alerts | Client sheets |
 | Workdays 8:37 / 12:37 / 4:37 ET | Warehouse follow-ups | Internal channel posts |
-| Twice daily | Watched orders (stuck labels, reships) | Alerts to Gly |
+| Twice daily | No-movement watch (section 8): stuck labels, stalled tracking, reships | Alerts to Gly |
 
-Every run follows sections 0 and 9. A run that changes nothing stays silent.
+Every run follows sections 0 and 10. A run that changes nothing stays silent.
