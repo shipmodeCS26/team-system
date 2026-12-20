@@ -113,7 +113,9 @@ Ask with the exact action, target and count, and how it would be undone. A yes t
 or from an earlier day, does not count. If a safety check blocks you, stop and tell Gly. Never go around it.
 
 - Sending anything to a client, Orlando, Carlos or a Slack channel (prefer a draft Gly sends).
-- Writing to a client Sheet, or changing its layout.
+- Writing to a client Sheet, or changing its layout. One standing exception (Gly, 2026-12-20): the ops
+  assistant writes Muravai receiving updates directly to the Muravai sheet, always reading the target row
+  before writing and reading it back after. Layout changes still need her yes.
 - Creating, changing, pausing or deleting a scheduled task.
 - Merging to `staging` or `main`, changing Render settings, or anything that changes the live site.
 - Turning on any write flag (`APP_EXTERNAL_WRITES_ENABLED`, live webhooks, inventory writes).
