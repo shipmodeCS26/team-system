@@ -154,7 +154,7 @@ def compare(client_id, levels, sheet, truncated=False):
     duplicates = sorted({v["sku"] for v in levels if v["sku"] and sku_counts[v["sku"].upper()] > 1})
     return {
         "client_id": client_id,
-        "rule_status": rules.status if rules else "NONE",
+        "rule_status": client_rules.approval_status(rules),
         "skus": out,
         "unmatched_ssk": [{"sku": v["sku"], "title": v["title"], "product": v["product"],
                            "available": v["available"], "committed": v["committed"]} for v in unmatched],

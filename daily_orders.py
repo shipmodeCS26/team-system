@@ -403,7 +403,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
                        for kind in EXCEPTIONS if counts[kind]],
         "timing_orders": [{"type": kind, "text": TEXT[kind], "count": counts[kind], "orders": found[kind]}
                           for kind in TIMING if counts[kind]],
-        "notes": notes, "rules_status": rules.status,
+        "notes": notes, "rules_status": client_rules.approval_status(rules),
         "shopify_fetched_at": shopify.get("fetched_at"),
         "sheet_as_of": (sheet or {}).get("as_of"),
     }

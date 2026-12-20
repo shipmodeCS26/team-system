@@ -14,7 +14,9 @@ WRITE_METHODS = {"post", "put", "patch", "delete"}
 HTTP_CLIENTS = {"requests", "session", "http", "httpx", "urllib3"}
 # Slack post name is split so test_eod_report's "no Slack send anywhere" scan stays strict.
 WRITE_APIS = {"batchUpdate", "chat_" + "postMessage", "chat_update", "files_upload", "send_message"}
-GUARDS = {"external_writes_enabled", "send_simulation_only"}
+# Only the exact opt-in check guards a write. send_simulation_only() is True by default, so it
+# can never be the condition that lets a write run.
+WRITE_GUARD = "external_writes_enabled"
 # Known calls that use POST but only read, each with the reason.
 READ_ONLY_POSTS = {
     ("shopify_source.py", "_access_token"): "OAuth token exchange; grants no write scope (write scopes are refused)",
@@ -22,13 +24,21 @@ READ_ONLY_POSTS = {
 }
 
 
-def _calls_guard(node):
-    return any(isinstance(n, ast.Call) and (getattr(n.func, "attr", None) or getattr(n.func, "id", None)) in GUARDS
-               for n in ast.walk(node))
+def _is_guard_call(node):
+    return isinstance(node, ast.Call) and not node.args and not node.keywords and \
+        (getattr(node.func, "attr", None) or getattr(node.func, "id", None)) == WRITE_GUARD
+
+
+def _enables(test):
+    """True when the test can only be true if writes are enabled: the guard call itself, or an
+    `and` chain that includes it. `or`, comparisons and anything else are not accepted."""
+    if _is_guard_call(test):
+        return True
+    return isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and any(_is_guard_call(v) for v in test.values)
 
 
 def _is_negated_guard(test):
-    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _calls_guard(test.operand)
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _is_guard_call(test.operand)
 
 
 def _exits(body):
@@ -41,8 +51,7 @@ def _controlled(call, func, parents):
     placed before the write at the top level of the function."""
     child, node = call, parents.get(call)
     while node is not None and node is not func:
-        if isinstance(node, ast.If) and child in node.body and _calls_guard(node.test) \
-                and not _is_negated_guard(node.test):
+        if isinstance(node, ast.If) and child in node.body and _enables(node.test):
             return True
         child, node = node, parents.get(node)
     top = child  # the top-level statement of the function that contains the write
@@ -113,11 +122,22 @@ class WriteCallScanTests(unittest.TestCase):
             pathlib.Path(tmp, "elsebranch.py").write_text(
                 "import requests, safety\ndef push():\n    if safety.external_writes_enabled():\n        pass\n"
                 "    else:\n        requests.post('https://example.invalid')\n")
+            pathlib.Path(tmp, "simulation.py").write_text(
+                "import requests, safety\ndef push():\n    if safety.send_simulation_only():\n"
+                "        requests.post('https://example.invalid')\n")
+            pathlib.Path(tmp, "ortrue.py").write_text(
+                "import requests, safety\ndef push():\n    if safety.external_writes_enabled() or True:\n"
+                "        requests.post('https://example.invalid')\n")
+            pathlib.Path(tmp, "andok.py").write_text(
+                "import requests, safety\ndef push(x):\n    if x and safety.external_writes_enabled():\n"
+                "        requests.post('https://example.invalid')\n")
             self.assertEqual(unguarded_write_calls(pathlib.Path(tmp)), [
                 "after.py:3 push() calls requests.post",
                 "bad.py:3 push() calls requests.post",
                 "elsebranch.py:6 push() calls requests.post",
                 "ignored.py:4 push() calls requests.post",
+                "ortrue.py:4 push() calls requests.post",
+                "simulation.py:4 push() calls requests.post",
             ])
 
     def test_read_only_allowlist_still_exists(self):

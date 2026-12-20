@@ -12,6 +12,7 @@ import client_rules
 import eod
 import ledger
 import ledger_sources
+import rule_approvals
 from app import app
 
 
@@ -56,11 +57,24 @@ class ClientRuleTests(unittest.TestCase):
 
 
 class _Approved:
+    client_id = "test-client"
     skus = ("A1",)
     labels = {"A1": "Product A"}
     status = "APPROVED"
-    approval = {"approver_role": "Business approver", "date": "2026-09-01", "version": "v1",
-                "evidence_ref": "decision sheet item (test)"}
+    version = "v1"
+
+
+RECORD = {"approver_role": "Business approver", "date": "2026-09-01", "version": "v1",
+          "evidence_ref": "decision sheet item (test)"}
+_approvals = patch.dict(rule_approvals.APPROVALS, {"test-client": RECORD})
+
+
+def setUpModule():
+    _approvals.start()
+
+
+def tearDownModule():
+    _approvals.stop()
 
 
 def reports(day_usage, review=False):
@@ -220,22 +234,38 @@ class ApprovalRecordTests(unittest.TestCase):
 
     def test_missing_record_is_review(self):
         class NoRecord(_Approved):
-            approval = None
+            client_id = "no-record"
         result = self.calc(NoRecord())
         self.assertEqual(result["rules_status"], "APPROVAL_RECORD_MISSING")
         self.assertEqual(result["skus"][0].status, "REVIEW")
         self.assertIn("no approval record", " ".join(result["skus"][0].reasons))
 
-    def test_partial_record_is_review(self):
-        class Partial(_Approved):
-            approval = {"approver_role": "Business approver", "date": "2026-09-01", "version": "", "evidence_ref": " "}
-        self.assertEqual(self.calc(Partial())["skus"][0].status, "REVIEW")
+    def test_partial_or_null_record_is_review(self):
+        for bad in (dict(RECORD, version="", evidence_ref=" "), dict.fromkeys(client_rules.APPROVAL_FIELDS, None)):
+            with patch.dict(rule_approvals.APPROVALS, {"test-client": bad}):
+                self.assertEqual(client_rules.approval_status(_Approved()), "APPROVAL_RECORD_MISSING", bad)
+                self.assertEqual(self.calc(_Approved())["skus"][0].status, "REVIEW")
 
-    def test_null_record_values_are_review(self):
-        class Nulls(_Approved):
-            approval = dict.fromkeys(client_rules.APPROVAL_FIELDS, None)
-        self.assertEqual(client_rules.approval_status(Nulls()), "APPROVAL_RECORD_MISSING")
-        self.assertEqual(self.calc(Nulls())["skus"][0].status, "REVIEW")
+    def test_changed_rules_need_a_new_approval(self):
+        class Changed(_Approved):
+            version = "v2"  # the package changed; the record still names v1
+        self.assertEqual(client_rules.approval_status(Changed()), "APPROVAL_RECORD_MISSING")
+        self.assertEqual(self.calc(Changed())["skus"][0].status, "REVIEW")
+
+    def test_alias_package_version_follows_its_rules(self):
+        first = client_rules.AliasRules("c", "C", {"A": "S1"}, {"S1": "One"}, "APPROVED", "src")
+        same = client_rules.AliasRules("c", "C", {"A": "S1"}, {"S1": "One"}, "APPROVED", "src")
+        changed = client_rules.AliasRules("c", "C", {"A": "S2"}, {"S2": "One"}, "APPROVED", "src")
+        self.assertEqual(first.version, same.version)
+        self.assertNotEqual(first.version, changed.version)
+
+    def test_every_panel_publishes_the_same_rule_status(self):
+        """No module may publish a package's raw status; all go through approval_status."""
+        import pathlib, re
+        raw = re.compile(r"""["']rules?_status["']\s*:\s*(?:getattr\()?rules\b|["']rules["']\s*:\s*getattr\(rules""")
+        here = pathlib.Path(__file__).resolve().parent
+        offenders = [p.name for p in here.glob("*.py") if not p.name.startswith("test_") and raw.search(p.read_text())]
+        self.assertEqual(offenders, [])
 
     def test_muravai_has_no_record_yet(self):
         self.assertEqual(client_rules.approval_status(client_rules.package("muravai")), "APPROVAL_RECORD_MISSING")

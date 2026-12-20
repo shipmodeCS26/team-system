@@ -7,6 +7,8 @@ is a separate, approval-gated step (FACTORY_WORKFLOW.md, section 8).
 """
 from __future__ import annotations
 
+import hashlib
+import pathlib
 import re
 from collections import Counter
 
@@ -132,16 +134,18 @@ def decompose_stock(matched: dict, components: list) -> dict:
     }
 
 
+VERSION = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()[:12]
+
+
 class _Rules:
     client_id = "muravai"
     organization = ORGANIZATION
     skus = SKUS
     labels = LABELS
     status = "APPROVED"
-    # Approval record (Issue #70, blueprint C10/D7). Not on file yet, so the ledger treats these
-    # rules as unverified. Fill all four fields, with no private content, once the approval is
-    # confirmed: {"approver_role": ..., "date": "YYYY-MM-DD", "version": ..., "evidence_ref": ...}
-    approval = None
+    # Hash of this module: any change to the Muravai rules needs a new approval record in
+    # rule_approvals.py (Issue #70, blueprint C10/D7).
+    version = VERSION
     source = "docs/clients/muravai/RULES.md"
     order_usage = staticmethod(lambda items: order_usage(items))
     shopify_match = staticmethod(lambda variant: shopify_match(variant))

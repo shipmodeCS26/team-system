@@ -39,7 +39,7 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
     rules = client_rules.package(client_id)
     report_date = parse_as_of(source.get("as_of", ""))
     result = {"status": INCOMPLETE, "report_date": report_date.isoformat() if report_date else "",
-              "csv": csv_name, "rules": getattr(rules, "status", "none"), "checks": [], "reasons": [],
+              "csv": csv_name, "rules": client_rules.approval_status(rules), "checks": [], "reasons": [],
               "orders": 0}
     if rules is None:
         result["reasons"].append("No rule package exists for this client.")
