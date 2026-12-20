@@ -15,10 +15,31 @@ no chat history is required to know where work stands.
 
 The builder never reviews its own work and never merges to `main`.
 
-**Gly's decision (2026-12-20):** a clean Codex review stands in for Gly's approvals up to `staging`.
-The builder posts the plan on the Issue and starts without waiting. Once Codex finishes with no open
-findings and the full test suite passes, the builder merges the PR into `staging`. Only Gly releases
-`staging` to `main` (live). A business rule that needs Gly's decision still waits for her answer.
+### Delegated technical approvals (Gly, 2026-12-20; recorded in #67 and #78)
+
+Gly no longer comments "Approved" on each technical Issue. Two separate Codex verdicts replace it:
+
+1. **Plan verdict (before building).** Claude posts a scoped plan on the Issue (acceptance criteria,
+   tests, affected flows, rollback, open decisions). Codex comments `TECHNICAL PLAN APPROVED` or
+   `BLOCKED`, naming the scope and date. Only an approved plan may be built, and only within its scope.
+   A material scope change goes back to plan review.
+2. **Exact-head verdict (before merging to `staging`).** Claude posts a checkpoint with the PR head SHA
+   and the observed test evidence (command and result). Codex reviews that exact commit and comments
+   `SHIP`, `SHIP WITH NOTES` or `BLOCKED`, naming the SHA. **Any new commit voids the earlier verdict**;
+   the new tip needs its own. Claude may merge to `staging` only a tip with a `SHIP` or `SHIP WITH NOTES`
+   verdict on that SHA and an observed passing full suite. Never an unreviewed or `BLOCKED` tip.
+
+The connected GitHub account owns Claude's PRs, and GitHub rejects formal approve/request-changes reviews
+from the PR's own account. The exact-SHA review comment is therefore the auditable verdict until a separate
+reviewer account exists. Never claim a formal GitHub approval happened.
+
+Still outside this delegation:
+- **Carlos** approves client and SKU rules, rates and service terms. Missing evidence stays UNKNOWN/REVIEW.
+- **Gly** decides business, privacy and cost questions, any external write, anything a client sees or
+  receives, and sending. Client messages stay drafts Gly reviews; no AI writes as her.
+- **Promotion to `main`** needs observed staging behavior, source coverage, a rollback path and no
+  unresolved blocker. Codex may coordinate routine technical staging acceptance under Gly's delegation.
+  Never infer "live" from a merge.
 
 ## The shared record
 
@@ -46,8 +67,9 @@ When starting a task:
    - Acceptance criteria (checkable statements)
    - Tests to write
    - Open business rules (link the decision sheet item; never guess)
-5. Post the plan on the Issue and build it (Gly's decision 2026-12-20, see Roles). Stop and ask Gly only
-   when the plan contains a business decision or touches the live site, client data or sending.
+5. Stop. **A draft is not approval.** Build only after Codex comments `TECHNICAL PLAN APPROVED` on the
+   Issue (see "Delegated technical approvals"). A plan with a business, privacy, cost, external-write,
+   client-visible or sending decision also waits for Carlos or Gly on that decision.
 
 ## 2. Build
 
@@ -100,9 +122,10 @@ Findings go on the PR. Blocking findings send the Issue back to In progress.
 
 ## 7. Accept
 
-1. Codex review clean and full suite passing → the builder merges to `staging` → **Built**.
-2. Gly tests on the staging site → **Checked**.
-3. Gly merges to `main` → live → **Done**.
+1. Codex `SHIP` or `SHIP WITH NOTES` on the exact head SHA, plus an observed passing full suite →
+   the builder merges to `staging` → **Built**. A new commit needs a new verdict first.
+2. Staging behavior observed (Gly, or Codex for routine technical checks under her delegation) → **Checked**.
+3. Promotion to `main` with observed staging behavior, source coverage, rollback and no open blocker → live → **Done**.
 
 A phase is complete only when Gly accepts its last Issue.
 
