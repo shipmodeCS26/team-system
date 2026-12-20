@@ -31,3 +31,9 @@ What happened: a real username and password were about to go into a test and a p
 Root cause: test values were copied from the live setup.
 Guard now in place: tests and Issues use dummy values only (`shipmode-builder` skill, top of file).
 Check before: search the diff for keys, passwords and usernames before every push.
+
+4. Routes and tests uploaded without their page files (2026-10-29, found 2026-12-20)
+What happened: a web upload added the `/knowledgebase` routes and tests but not the templates or the sidebar link. Both pages returned a 500 for signed-in users, and 3 tests failed on `main` for weeks.
+Root cause: files were added through the GitHub web upload, outside the PR, test and review flow.
+Guard now in place: templates added with a "guide not added yet" state (#70). The full suite must pass before any PR (builder skill §5).
+Check before: run the full test suite on the branch base and record what already fails.

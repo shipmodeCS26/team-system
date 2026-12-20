@@ -81,7 +81,7 @@ def check(client_id: str, variants: list[dict]) -> dict:
                     + sum(r["state"] != "found" for r in rule_rows))
     return {
         "client_id": client_id,
-        "rule_status": rules.status if rules else "NONE",
+        "rule_status": client_rules.approval_status(rules),
         "rule_source": rules.source if rules else "",
         "variants": rows,
         "rules": rule_rows,

@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date
 
+from client_rules import approval_status
+
 AFTER = "after_processing"    # e.g. a closing count: that day's orders are already reflected
 BEFORE = "before_processing"  # e.g. an opening count: that day's orders still need subtracting
 
@@ -59,6 +61,7 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
               movements: list[Movement], source_errors: list[str] | None = None) -> dict:
     """Per-SKU balances for ONE client. Every input must already belong to this client."""
     source_errors = source_errors or []
+    rule_status = approval_status(rules)
     skus = list(dict.fromkeys([*rules.skus, *baselines]))
     results = []
     for sku in skus:
@@ -96,7 +99,10 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
         if review_days:
             row.reasons.append("EOD audit needs review on " +
                                ", ".join(d.strftime("%m/%d") for d in review_days[-5:]) + ".")
-        if rules.status != "APPROVED":
+        if rule_status == "APPROVAL_RECORD_MISSING":
+            row.reasons.append("Client rules are marked approved, but no approval record "
+                               "(approver, date, version) is on file.")
+        elif rule_status != "APPROVED":
             row.reasons.append("Client rules are proposed, not yet approved by ShipMode.")
         row.status = "REVIEW" if (row.reasons or source_errors) else "VERIFIED"
         results.append(row)
@@ -104,7 +110,7 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
     days = sorted(eod_reports)
     return {
         "client_id": client_id,
-        "rules_status": rules.status,
+        "rules_status": rule_status,
         "data_through": days[-1].isoformat() if days else None,
         "source_errors": source_errors,
         "skus": results,

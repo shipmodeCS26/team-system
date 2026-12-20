@@ -9,12 +9,27 @@ from unittest.mock import patch
 
 from werkzeug.security import generate_password_hash
 
+import client_rules
+import rule_approvals
 import slack_draft
 from app import app
 from dashboard_image import render_png
 from eod_check import INCOMPLETE, REVIEW, VERIFIED, check
 from eod_report import SECTIONS, build_report
 from inventory import parse_dashboard
+
+# Issue #72: unapproved rules hold every report. The fixtures test the shipment checks, so they run as
+# if each client's rules were approved and recorded; RuleApprovalHoldTests uses the real status.
+REAL_APPROVAL_STATUS = client_rules.approval_status
+_approved = patch("client_rules.approval_status", return_value="APPROVED")
+
+
+def setUpModule():
+    _approved.start()
+
+
+def tearDownModule():
+    _approved.stop()
 
 TEMPLATE_HEADERS = ["Product", "Initial Stock", "Today's Orders", "Remaining stocks", "daily demand",
                     "Projected Stocks", "Status", "Covered Days", "Order By", "Suggested Order Qty"]
@@ -87,6 +102,40 @@ def report_for(client, rows="default", **kwargs):
     source = parse_dashboard(SHEETS[client])
     result = check(client, source, csv_for(client) if rows == "default" else rows, csv_name="export.csv", **kwargs)
     return build_report(client, NAMES[client], source, result), source
+
+
+class RuleApprovalHoldTests(unittest.TestCase):
+    """Issue #72: a report built with unapproved client rules is never ready to send."""
+    def real_status(self):
+        return patch("client_rules.approval_status", side_effect=REAL_APPROVAL_STATUS)
+
+    def test_proposed_rules_with_a_perfect_match_are_held(self):
+        for client in ("puravita", "fascial-labs", "nuerosmile"):
+            with self.real_status():
+                self.assertEqual(REAL_APPROVAL_STATUS(client_rules.package(client)), "PROPOSED", client)
+                report, _ = report_for(client)
+            self.assertEqual(report["status"], REVIEW, client)
+            self.assertFalse(report["ready_to_send"], client)
+            self.assertIn("SKU rules for this client are PROPOSED; ShipMode must approve them before a report can be sent.",
+                          report["hold_reasons"], client)
+
+    def test_muravai_without_its_record_is_held(self):
+        with self.real_status():
+            report, _ = report_for("muravai")
+        self.assertEqual(report["status"], REVIEW)
+        self.assertFalse(report["ready_to_send"])
+        self.assertIn("SKU rules for this client are missing an approval record; ShipMode must approve them "
+                      "before a report can be sent.", report["hold_reasons"])
+
+    def test_approved_rules_with_a_record_stay_ready(self):
+        rules = client_rules.package("puravita")
+        record = {"approver_role": "ops lead", "date": "2026-12-20", "version": rules.version, "evidence_ref": "test"}
+        with self.real_status(), patch.object(rules, "status", "APPROVED"), \
+                patch.dict(rule_approvals.APPROVALS, {"puravita": record}):
+            self.assertEqual(REAL_APPROVAL_STATUS(rules), "APPROVED")
+            report, _ = report_for("puravita")
+        self.assertEqual(report["status"], VERIFIED, report["hold_reasons"])
+        self.assertTrue(report["ready_to_send"])
 
 
 class StructureTests(unittest.TestCase):

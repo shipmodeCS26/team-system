@@ -39,11 +39,17 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
     rules = client_rules.package(client_id)
     report_date = parse_as_of(source.get("as_of", ""))
     result = {"status": INCOMPLETE, "report_date": report_date.isoformat() if report_date else "",
-              "csv": csv_name, "rules": getattr(rules, "status", "none"), "checks": [], "reasons": [],
+              "csv": csv_name, "rules": client_rules.approval_status(rules), "checks": [], "reasons": [],
               "orders": 0}
     if rules is None:
         result["reasons"].append("No rule package exists for this client.")
         return result
+    if result["rules"] != "APPROVED":
+        # Issue #72: same single definition as the ledger. Unapproved rules can never give a sendable report.
+        why = "are PROPOSED" if result["rules"] == "PROPOSED" else (
+            "are missing an approval record" if result["rules"] == "APPROVAL_RECORD_MISSING"
+            else f"are {result['rules']}")
+        result["reasons"].append(f"SKU rules for this client {why}; ShipMode must approve them before a report can be sent.")
     if report_date is None:
         result["reasons"].append("The Dashboard as-of date is blank or unreadable.")
         return result

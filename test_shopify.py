@@ -10,6 +10,7 @@ from werkzeug.security import generate_password_hash
 from app import app
 import shopify_source
 import sku_check
+import client_rules
 
 SHOPS = {"claritymd": "clarity-test.myshopify.com", "fascial-labs": "fascial-test.myshopify.com",
          "muravai": "muravai-test.myshopify.com", "puravita": "puravita-test.myshopify.com"}
@@ -349,7 +350,9 @@ class SkuCheckTests(unittest.TestCase):
         self.assertGreaterEqual(result["summary"]["needs_review"], 2)
         self.assertEqual({r["internal_sku"]: r["state"] for r in result["rules"]},
                          {"MUR001": "found", "MUR002": "found", "MUR003": "found", "MUR004": "found", "MUR005": "found"})
-        self.assertEqual(result["rule_status"], "APPROVED")
+        # Issue #70: same status as every other panel (no approval record on file yet).
+        self.assertEqual(result["rule_status"], client_rules.approval_status(client_rules.package("muravai")))
+        self.assertEqual(result["rule_status"], "APPROVAL_RECORD_MISSING")
 
     def test_shopify_bundle_flag_wins_over_name(self):
         bundle = dict(variant("Premium Shower Hose", "PSH"), bundle=True)
