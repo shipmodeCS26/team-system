@@ -61,7 +61,10 @@ without Gly's review.
   architecture decision (v1 s.1).
 - **Tests:** `python -B -m unittest discover -p 'test_*.py'`. On `main` @ 8709eae: 386 run, 3 failing
   (`test_knowledgebase.py`: 2 errors, 1 failure). This is build-sequence item 0.
-- **Client rules:** Muravai is listed as APPROVED in `docs/V1_PLAN.md` (approval record not public, see C10). Fascial Labs, PuraVita and NeuroSmile PROPOSED. ClarityMD and Onset have none
+- **Client rules:** Muravai is listed as APPROVED in `docs/V1_PLAN.md` (approval record not public, see C10).
+  **Live code mismatch:** `muravai_rules.py:140` hard-codes `status = "APPROVED"` and `ledger.py:99` lets a Muravai
+  balance reach VERIFIED on that status. The code still trusts an approval this blueprint cannot verify. This is
+  not a hold: it stays live until build-sequence item 0 reconciles it. Fascial Labs, PuraVita and NeuroSmile PROPOSED. ClarityMD and Onset have none
   (`docs/V1_PLAN.md`, client status table).
 - **Daily ops today** run as scheduled Claude tasks in a separate chat (drafts, sheet syncs, catch net,
   follow-ups, watches, EOD drafts, forecast). They are outside this repo and are not yet watched by the app.
@@ -471,7 +474,9 @@ acceptance and Gly's merge (`FACTORY_WORKFLOW.md`).
                        7 Multi-client shadow/UAT, security and isolation review, release, monitoring
 ```
 
-0. **Repair current blockers:** wire and verify the write and send safety flags (C9), false VERIFIED EOD remaining balance, proposed rules producing send-ready reports,
+0. **Repair current blockers:** reconcile Muravai approval evidence with the code status (C10, blocking further
+   Muravai VERIFIED results: record the approval per D7, or a scoped code ticket stops VERIFIED relying on it),
+   wire and verify the write and send safety flags (C9), false VERIFIED EOD remaining balance, proposed rules producing send-ready reports,
    malformed receipt handling, missing source completeness, the failing tests, immutable report reproduction.
 1. Client, SKU and source registry with backend authorization, migration, compatibility and recovery plan.
 2. Source envelopes, incremental ingestion, dedup, coverage monitoring, persistent exception and commitment queue.
@@ -526,7 +531,7 @@ checks. It touches no external system and needs no business decision to start.
   no extra subscriptions. Recommendation: price the smallest option per need, then decide.
 - **D5 Client channels:** which client-facing channels and recipients are in scope, and who may approve and send?
 - **D6 Client name:** "Fascial. Labs" or "Facial Labs" as the canonical name.
-- **D7 Muravai approval record:** add public-safe approval metadata (approver role, date, rule version, private evidence reference) to the Muravai rule file. Until then, treat its approval as unverified wherever it gates VERIFIED.
+- **D7 Muravai approval record:** add public-safe approval metadata (approver role, date, rule version, private evidence reference) to the Muravai rule file. Until then, the approval is unverified, but the code still treats it as APPROVED (`muravai_rules.py:140`, `ledger.py:99`). Item 0 must reconcile the two before more Muravai results are relied on as VERIFIED.
 
 ## 16. Candidate inventory rules and golden examples `[PROPOSED]` (from v1, unchanged)
 
