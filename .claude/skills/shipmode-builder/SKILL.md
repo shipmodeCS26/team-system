@@ -73,6 +73,8 @@ Before you create or change a scheduled task:
    (A task created after its slot did not run for weeks.)
 3. Write the prompt so it points to rules (Section 3) and only holds what is unique to the task.
 4. Say what the task sends or writes. Anything that reaches a client stays a draft for Gly.
+5. Keep it efficient: read only records changed since a saved cursor, start with a cheap "anything new?" check
+   that stops in one line when nothing changed, and leave math to deterministic code, not the AI.
 
 After the change, prove it (all four, with evidence):
 1. The task exists with the right schedule. 2. It is switched on. 3. It has run at its next slot.
@@ -87,16 +89,20 @@ Never say done, fixed, sent, updated or live without having seen it. Report two 
 
 | You changed | Prove it by |
 |---|---|
-| An app page or route | Opening it on the real address, signed in and signed out, and reading the values on screen |
+| An app page or route | Opening it on the real address, as an allowed role and a denied role (and signed out), and reading the values on screen |
 | A calculation | Comparing with the one official calculation and a known day, for example Muravai's verified Sep 1 EOD |
 | A test | Breaking the code on purpose, watching the test fail, then restoring it |
 | A Sheet write | Reading the target row (PO name and row) before writing, and reading it back after |
 | A scheduled task | The four checks in Section 4 |
 | A draft | Opening it in Slack or Gmail and confirming it is the only live draft on that topic |
-| The live site | Saying which is true: written, tested, merged to staging, merged to main, live, seen working live. Also say which Render settings are still missing |
+| The live site | Saying which is true: written, tested, merged to staging, merged to main, live, seen working live. Name the exact commit checked, find the new content in what the site serves, check staging and production separately, and say which Render settings are still missing |
 
 Tests: `python -B -m unittest discover -p 'test_*.py'` from the repo root. Before your change, run them once
 and write down what already fails, so you never blame or hide a failure that was there before.
+
+Anything a client will see: before writing code, show Gly the exact recipient-visible example (layout, status
+labels, as-of time, what shows when data is missing, who approves, how a correction is sent). Screens also need
+their loading, empty, error, review, blocked and saved states, checked on a phone.
 
 ## 6. Sent means final (Gly, 2026-12-20)
 
@@ -140,7 +146,7 @@ Never adjust a number, hide an error or skip a test to make it look fixed. After
 |---|---|
 | Ops mistakes Gly corrected | private `LESSONS.md` (read it in full before ops work) |
 | Code and build mistakes | `docs/ERROR_LOG.md` in this repo, template D of the pack |
-| One note per automation or tool | private watcher notes: what it does, how it can fail silently, the exact health check, warning signs, what to do |
+| One note per automation or tool | private watcher notes: what it does, expected schedule, last success, failure threshold, owner, how it can fail silently, the exact health check, recovery or backfill steps, proof of output |
 | Build progress and handoff | `CHECKPOINT` comments on the GitHub Issue (`FACTORY_WORKFLOW.md` section 3) |
 
 A mistake that happens twice becomes an automatic check: a test, a catch-net check or a hook.

@@ -1,113 +1,559 @@
-# ShipMode Operations Platform — Claude build blueprint
+# ShipMode Operations Platform: master blueprint v2
 
-**Status: build brief, not approved production rules.** This document combines the owner's current requests, the existing `team-system` code, and a provisional architecture pack. Business rules in the pack are candidates until ShipMode supplies source examples and records approval. Build one reviewable slice at a time. Do not interpret this blueprint as permission to deploy or mutate live inventory.
+**Status: planning document, not approved production rules.** Version 2, 2026-12-20, from Issue #67.
+It replaces the v1 build brief. The v1 content that is still valid is kept below and tagged.
+Nothing here approves a business rule, a production write, a deployment or a paid service.
+This repo is public: no IDs, credentials, client exports, customer data or private messages belong here.
 
-## 1. Mission and near-term outcome
+## 0. How to read this document
 
-Build a ShipMode branded operations workspace for a 3PL team. The immediate goal is a usable site with separate **No Movement** and **Inventory** tabs for six current clients. Inventory must show values from each client's Google Sheet and reflect Sheet updates on refresh. No Movement will eventually show real shipments with carrier evidence, but currently uses clearly labeled sample records. Invoices is only a placeholder until its source and requirements are provided.
+### 0.1 Status tags
 
-The longer-term goal is a control tower that answers: what is physically sellable on hand; what went out; what is incoming; how quickly stock is consumed; how much cover remains; what requires replenishment; and which shipment or inventory exceptions need a person. Automation may triage and draft work, while deterministic code, approvals, and audit trails govern inventory changes and client reports.
+Every section, step and rule carries exactly one tag.
 
-Use the supplied ShipMode logo already at `static/shipmode-logo.png`. Continue the existing Flask application and Render/GitHub deployment path for the near-term workspace. Do not replace the stack just because the provisional long-term roadmap mentioned TypeScript. A future stack or data-model migration requires a separate architecture decision.
+| Tag | Meaning |
+|---|---|
+| `[CURRENT]` | Exists on `main` today (code or process), checked on 2026-12-20 |
+| `[APPROVED]` | A business rule with recorded approval (Carlos's decision sheet or an approved client rule file) |
+| `[PROPOSED]` | Design direction. Needs its own scoped Issue, plan approval and review before any build |
+| `[OPEN]` | An unresolved decision. Code keeps it unset ("not set", UNKNOWN or REVIEW), never a guessed value |
 
-## 2. Repository and current reality
+### 0.2 Authority map: who owns what
 
-- GitHub: `shipmodeCS26/team-system`. Current working branch and draft PR: `codex/inventory-tab-and-branding`, PR #1.
-- Production URL: `https://team-system.onrender.com/`. Do not claim that PR #1 or live Sheets are deployed there until verified.
-- App: Flask, Python, HTML/CSS/JS; `app.py`, `tracking.py`, `inventory.py`, `templates/workspace.html`, `static/workspace.js`, `static/workspace.css`.
-- No Movement, Inventory, and an Invoices placeholder exist in the draft PR. Inventory is a server-side, read-only Google Sheets adapter. No Movement is in demo mode unless its separate live prerequisites are enabled.
-- Existing tests: `python -B -m unittest -v test_tracking test_inventory`. The last reported local run passed 28 tests. Run them again after changes.
-- The repository README and `BUILD_WORKFLOW.md` describe current setup. `CLAUDE.md` contains a short entry point.
-- A broader provisional spec pack is in the parent workspace's `docs/` directory locally. It is **not** automatically part of this GitHub repository or Claude worktree. The authoritative status in that pack is `docs/SOURCE-REGISTER.md`: all specifications and ADRs remain proposed, with no business approval recorded. Ask for relevant source documents rather than assuming access to the parent folder when running elsewhere.
+The blueprint links to these owners. It never copies their rules.
 
-## 3. Clients and boundaries
+| Subject | Owner (the one place it is defined) | Status |
+|---|---|---|
+| Build, review and release process | `FACTORY_WORKFLOW.md` | `[CURRENT]` |
+| How Claude plans, proves and ships a change | `.claude/skills/shipmode-builder/SKILL.md` | `[CURRENT]` |
+| What V1 builds now, client rule status | `docs/V1_PLAN.md` | `[CURRENT]` |
+| Brand, logo, colours, fonts | `BRAND.md`, `static/workspace.css` | `[CURRENT]` |
+| Muravai inventory and EOD rules | `docs/clients/muravai/RULES.md`, `muravai_rules.py` | `[OPEN]` Listed as APPROVED in `docs/V1_PLAN.md`, but no public approver, date or version record exists (C10, D7) |
+| Other client rule packages | `client_rules.py` (each package states APPROVED or PROPOSED) | per package |
+| Balance and report states | `ledger.py` | `[CURRENT]` |
+| Business decisions | Carlos's decision sheet (private) | `[CURRENT]` |
+| Source register | `[OPEN]`: v1 cited `docs/SOURCE-REGISTER.md`, which is not in this repo (decision D2) | `[OPEN]` |
+| Ops reply rules, lessons, commitments | private ops memory, outside this repo | `[CURRENT]` |
+| Code and build mistakes | `docs/ERROR_LOG.md` | `[CURRENT]` |
+| Reference only, never authority | `docs/reference/BUILD_RULES_PACK.md` | `[CURRENT]` |
 
-The current site lists ClarityMD, Fascial. Labs, Muravai, Neurosmile, PuraVita, and Onset. The original provisional blueprint says **Facial Labs** and proposes it as the first future inventory-ledger pilot; the live workbook/app say **Fascial. Labs**. Confirm the canonical business name before using it in contracts, rules, or client-facing reports. The app's existing internal key `nuerosmile` is misspelled; preserve compatibility until a migration plan exists.
+## 1. Mission `[PROPOSED]`
 
-Every data record, integration, rule, query, permission, and report must be scoped to a client. Resolve client identity before loading any client/SKU rule. Generic code must not silently absorb Muravai bundle rules or another client's exceptions. Cross-client reads, writes, imports, and rule execution must be rejected by backend authorization and tested.
+Make the ShipMode platform the shared, evidence-based daily workspace for onboarding, fulfillment,
+receiving, inventory, exceptions, forecasting, client reporting, follow-up and continuous improvement
+across all clients. It must answer, per client: what is physically sellable on hand, what went out,
+what is incoming, how fast stock is used, how much cover remains, what needs replenishment, and which
+exceptions need a person. AI triages, investigates and drafts. Deterministic code, approvals and audit
+trails govern balances and client reports. No AI output changes a balance or reaches a client
+without Gly's review.
 
-## 4. First deliverable: read-only Inventory tab
+## 2. Current reality (checked 2026-12-20) `[CURRENT]`
 
-Connect the six active client inventory workbooks to the current app. Read each workbook's `Dashboard` tab through a private Google Cloud service account with Google Sheets read-only scope. Share only the intended six workbooks with the service account as Viewer. Keep spreadsheet IDs, service-account JSON, workspace credentials, and other secrets only in private deployment settings; never commit them or paste them into chat. The current adapter reads bounded `Dashboard!A1:S39` formatted values and caches successful reads for up to 45 seconds. The browser polls about every 60 seconds while Inventory is open and offers manual Refresh. Preserve source-displayed values; do not recalculate official balances in this view.
+- **Repo:** `shipmodeCS26/team-system` (public). `staging` receives reviewed PRs. `main` is live.
+- **Live site:** `https://team-system.onrender.com/` (Render, deploys `main`). The live state of each feature is
+  verified only by opening it. Merged is not the same as live.
+- **App:** Flask (`app.py`) with No Movement (demo mode unless live prerequisites are enabled), Inventory
+  (read-only Sheet `Dashboard` values plus incoming shipments), a daily update draft, a warehouse
+  clarifications page, and a calculated shadow panel behind `INVENTORY_LEDGER_ENABLED`. Invoices is a placeholder.
+- **Sources read today:** client Google Sheets (read-only service account), ShipSidekick (GET only, `ssk_source.py`),
+  Shopify (read-only, `shopify_source.py`). Settings names are in `README.md` and `docs/V1_PLAN.md`.
+- **Stack:** keep Flask on Render for the near-term workspace. A stack or data-model migration needs its own
+  architecture decision (v1 s.1).
+- **Tests:** `python -B -m unittest discover -p 'test_*.py'`. On `main` @ 8709eae: 386 run, 3 failing
+  (`test_knowledgebase.py`: 2 errors, 1 failure). This is build-sequence item 0.
+- **Client rules:** Muravai is listed as APPROVED in `docs/V1_PLAN.md` (approval record not public, see C10).
+  **Live code mismatch:** `muravai_rules.py:140` hard-codes `status = "APPROVED"` and `ledger.py:99` lets a Muravai
+  balance reach VERIFIED on that status. The code still trusts an approval this blueprint cannot verify. This is
+  not a hold: it stays live until build-sequence item 0 reconciles it. Fascial Labs, PuraVita and NeuroSmile PROPOSED. ClarityMD and Onset have none
+  (`docs/V1_PLAN.md`, client status table).
+- **Daily ops today** run as scheduled Claude tasks in a separate chat (drafts, sheet syncs, catch net,
+  follow-ups, watches, EOD drafts, forecast). They are outside this repo and are not yet watched by the app.
+- **Plans not on `main`:** `docs/OPS_PROCESS_FLOWS.md` (Issue #63, branch `issue-63-ops-process-flows`) and
+  `docs/OPS_ACCURACY_PLAN.md` (Issue #33, draft PR #32). This blueprint links to their Issues and does not copy them.
 
-The Inventory view must show client, product/SKU, starting stock, units shipped/sold, remaining stock, daily demand, days of cover, reorder status, source as-of date, report status, fetch time, and a link to the source Sheet where authorized. Keep `PENDING`, formula errors, negative values, summary mismatches, and `REVIEW` states visible as warnings. A sheet access or layout failure must be explicit per client. Never substitute made-up or stale numbers. If one client fails, the other clients can still display, with the failure clearly shown.
+## 3. Clients and isolation
 
-Current private deployment configuration names are `INVENTORY_SHEETS_ENABLED`, `INVENTORY_SERVICE_ACCOUNT_JSON`, `INVENTORY_SHEETS_JSON`, `WORKSPACE_USER`, `WORKSPACE_PASSWORD_HASH`, and `SECRET_KEY`. The connection must fail closed if authentication or the required mapping is absent. The live app has **not** yet been verified against all six Sheets. Google Cloud account verification, service-account access, Render settings, a private test deployment, and end-to-end verification are open work.
+- `[CURRENT]` Six client views: ClarityMD, Fascial. Labs, Muravai, Neurosmile, PuraVita, Onset. The internal key
+  `nuerosmile` is misspelled. Keep it until a migration plan exists.
+- `[OPEN]` Canonical name: "Fascial. Labs" (workbook and app) or "Facial Labs" (v1 pilot text). Confirm before
+  contracts, rules or client reports (decision D6).
+- `[CURRENT]` One rule package per client. Unknown clients get no rules. SKUs are never shared (`client_rules.py`, tested).
+- `[PROPOSED]` Every record, integration, rule, query, permission and report is client-scoped. Resolve the client
+  before loading any rule. Backend authorization rejects and tests cross-client reads, writes, imports and rule runs.
 
-Acceptance criteria for this milestone:
+## 4. Target architecture `[PROPOSED]`
 
-1. An unauthenticated browser cannot read client inventory when Sheets mode is enabled.
-2. Every configured client returns the correct workbook, as-of date, and formatted Dashboard values after an authorized Sheet edit and refresh.
-3. One revoked or broken workbook yields a per-client error; no invented inventory values appear.
-4. `REVIEW`, formula errors, pending cells, and source inconsistencies remain visible.
-5. No Google credentials, private IDs, or client inventory exports enter GitHub or browser storage.
-6. Automated tests and a private test deployment pass before production release.
+```
+Upstream sources (ShipSidekick, stores, carrier data, warehouse records, Sheets during transition,
+Slack, WhatsApp only after decision D1)
+  -> source envelope (provenance + checksum)
+  -> client and object resolution
+  -> validated proposals + exception queue
+  -> authorized approval
+  -> deterministic event ledger + client-scoped projections
+  -> independent reconciliation
+  -> forecast runs
+  -> frozen report package
+  -> Gly-reviewed communication
+  -> delivery receipt + follow-up
+  -> incident and regression-test loop
+```
 
-## 5. No Movement tab
+**Source envelope fields:** client, source system, source record ID, source event time and timezone,
+ingestion time, actor or sender where known, original reference, payload checksum, parser version,
+trust level, redaction policy.
 
-Keep shipment tracking separate from Inventory. The queue is based on the latest **physical carrier movement**, not an order fulfillment update or webhook receipt time. Where no physical scan exists, `pre_transit` may use shipped date, then label-created date, with the fallback named in the UI. Other in-transit or unknown records without physical scan timestamps go to Missing Data, not a guessed age. Carrier-confirmed delivered and cancelled labels do not enter the active exception queue. A human follow-up status does not clear a carrier exception.
+**Rules of the pipeline:**
+- Import is idempotent. The same source record imported twice changes nothing. Corrections append new evidence.
+- An unknown client, SKU, quantity, carton size, status or effective date stays UNKNOWN and goes to review.
+- Message text is a claim, not a physical receipt and not inventory authority.
+- Approval freezes exactly what was approved (numbers, rule versions, source snapshot). See `FACTORY_WORKFLOW.md` s.8.
+- Balances come from accepted immutable events. Corrections use compensating events. History is never deleted.
 
-Current aging tiers are complete 24-hour days: 5–6 Watch, 7–9 Urgent, 10+ Critical. A shipment remains visible after day 10. The detail view shows source, timestamps, event history, and case status. Client switching, search, filters, pagination, detail, and CSV export should remain functional. Clearly label demo shipments `DEMO-*`; do not imply the public site currently has a live carrier feed.
+## 5. Operating map
 
-Live shipment import/webhook code exists but is not activated. Before enabling it, provide persistent PostgreSQL, authentication, verified ShipSidekick webhook payloads and organization mapping, per-client secrets, a complete open-shipment backfill, duplicate and out-of-order tests, missed-webhook reconciliation, and staging tests. Imported records must not treat a label-created date as a physical scan. Webhooks must be authenticated, idempotent, client-scoped, and unable to regress newer carrier evidence. No Movement does not itself deduct inventory unless a later approved inventory-event workflow explicitly establishes that boundary.
+Each step lists the same fields. **Owner roles:** Ops lead (Gly), Business approver (Carlos),
+Warehouse lead, Ops assistant (AI, drafts only), App (deterministic code), Reviewer (Codex).
 
-## 6. Target inventory system after the read-only phase
+### S1. Contract and service scope `[OPEN]`
+- **Trigger:** new client signed, or a contract change.
+- **Inputs / source of truth:** signed agreement; Business approver's decision record.
+- **Owner role:** Ops lead, with the Business approver.
+- **Output:** client record listing warehouses, channels, products, services, report cadence, owners, recipients, approvals, escalations.
+- **Evidence:** link to the approved agreement or decision entry.
+- **Validation:** every field present or marked "not set".
+- **Failure route:** missing field becomes an onboarding blocker in the exception queue.
+- **Client-visible effect:** none until onboarding completes.
+- **Issues:** none yet. New scoped Issue needed.
 
-The Google Sheets view is a bridge, not an authoritative new inventory ledger. Future inventory truth should come from verified immutable events and deterministic projections in PostgreSQL. AI may extract, classify, explain, and propose events, but may not directly alter balances, invent missing facts, bypass validation, or delete history. A proposed event needs source evidence, client, SKU, unit, event/effective time, ingestion time, actor, rule version, and stable idempotency key. Acceptance and projection must be transactional or safely replayable. Corrections use compensating events.
+### S2. Tenant onboarding `[PROPOSED]`
+- **Trigger:** S1 complete.
+- **Inputs / source of truth:** S1 client record.
+- **Owner role:** Ops lead.
+- **Output:** isolated client identity, roles, integration and channel mappings, retention settings.
+- **Evidence:** audit record of creation and the approver.
+- **Validation:** cross-client access tests pass for the new client.
+- **Failure route:** isolation test failure blocks the client from going live.
+- **Client-visible effect:** none.
+- **Issues:** #27 (Phase 1 master product list, Google sign-in).
 
-Candidate global rules to validate with ShipMode:
+### S3. SKU onboarding `[PROPOSED]`
+- **Trigger:** S2 complete, or a new product.
+- **Inputs / source of truth:** client catalog, ShipSidekick codes, store SKUs, warehouse names; Business approver.
+- **Owner role:** Business approver approves. Ops lead prepares.
+- **Output:** approved SKU aliases, units, bundles, components, pack sizes, locations, channel ownership. No inherited defaults.
+- **Evidence:** approved rule package version in `client_rules.py` and `docs/clients/<client>/RULES.md`.
+- **Validation:** rule package tests on real (sanitized) shipment rows and the full catalog.
+- **Failure route:** unmapped product becomes `UNKNOWN_SKU` and is never guessed.
+- **Client-visible effect:** none directly. Reports for unmapped SKUs are held.
+- **Issues:** #33 (plan B rule packages), #27, #11 and #26 (alias tables).
 
-- On-hand means physical sellable units for one client/SKU/location. Incoming is separate and never increases on-hand before verified receipt.
-- Good accepted receipt increases on-hand; arrival damage does not. Partial receipt tracks a remaining expectation. Warehouse damage reduces sellable on-hand.
-- Recovered returns increase on-hand only after physical confirmation. Transfer-out and transfer-in affect their respective scoped balances.
-- Possible reships have no inventory effect. Confirmed reships reduce stock exactly once and must not also be deducted through ordinary EOD fulfillment.
-- A physical count sets the observed balance and records before, after, delta, reason, actor, source, and approval. It is not an amount to add.
-- Reject negative event quantities, damage greater than received quantity, a SKU belonging to another client, duplicate source identities, and writes with missing required evidence.
+### S4. Source setup `[PROPOSED]`
+- **Trigger:** S2 complete, or a new integration.
+- **Inputs / source of truth:** source contract (fields, freshness, limits), least-privilege credential in private settings.
+- **Owner role:** Ops lead.
+- **Output:** a configured read-only connection with a durable cursor, freshness threshold, error handling and backfill procedure.
+- **Evidence:** a successful read with its as-of time. A failing read shows its error code (see `README.md` error codes).
+- **Validation:** missing or broken source fails closed for that client only.
+- **Failure route:** source marked FAILED or STALE. Never treated as zero or "nothing new".
+- **Client-visible effect:** reports depending on it are held.
+- **Issues:** #28 (watchdog), #26, #11.
 
-These are **proposed** until approved. Do not implement inventory-changing paths from them yet. Resolve shipment deduction timing, cancellation behavior, receipt units and damage accounting, effective-time ordering, concurrent physical counts, transfer locations, event identity, and bundle conversion before migrations or writes.
+### S5. Opening baseline `[OPEN]`
+- **Trigger:** S3 and S4 complete.
+- **Inputs / source of truth:** physical count with timing (before or after the day's processing); ShipSidekick and Sheet values.
+- **Owner role:** Business approver approves the count. Warehouse lead counts.
+- **Output:** approved baseline per client, SKU and location.
+- **Evidence:** count record with before, after, delta, actor, source and approval (`ledger.py` count timing).
+- **Validation:** reconciled with ShipSidekick and the Sheet. Differences explained.
+- **Failure route:** no approved count means the balance is INCOMPLETE (`ledger.py`, `[CURRENT]`).
+- **Client-visible effect:** none until VERIFIED.
+- **Issues:** #27 (needed to start, item 5), `docs/V1_PLAN.md` next step 3. Count timing per client is decision D3.
 
-Candidate schema entities: clients, SKUs, client/SKU rule versions, source records, event proposals, accepted inventory events, projections, incoming shipments, receipts, physical counts, reconciliations, report snapshots, forecast profiles/runs, and audit log. Choose keys, units, tenant boundaries, migrations, retention, and rollback with evidence before creating a production schema.
+### S6. Shadow cutover `[PROPOSED]`
+- **Trigger:** S5 approved.
+- **Inputs / source of truth:** calculated balance vs current Sheet and manual process.
+- **Owner role:** Ops lead.
+- **Output:** daily comparison with every variance explained.
+- **Evidence:** daily shadow result, kept.
+- **Validation:** matching for an agreed period. `docs/V1_PLAN.md` and #27 both state two weeks.
+- **Failure route:** unexplained variance resets the period and opens a case.
+- **Client-visible effect:** none. The Sheet stays the client record until cutover.
+- **Issues:** #27 Phase 5, `docs/V1_PLAN.md` V1 goal.
 
-Candidate golden examples, all requiring business sign-off: start 1,000 plus 120 received including 1 damaged yields 1,119 good on-hand; incoming 10,000 without receipt leaves on-hand unchanged; a confirmed one-unit reship from 1,000 yields 999 once; a verified count of 854 from 927 produces balance 854 and adjustment -73; a partial receipt of 4,000 including 15 damaged from 10,000 expected adds 3,985 good units and leaves 6,000 expected, subject to approved receipt semantics.
+### S7. Daily intake `[PROPOSED]`
+- **Trigger:** schedule, or a source change.
+- **Inputs / source of truth:** new orders, shipment events, receipts, counts, PO changes, returns, messages, attachments.
+- **Owner role:** App.
+- **Output:** source envelopes for changed records only.
+- **Evidence:** cursor position, heartbeat, last success time per source.
+- **Validation:** idempotent re-run test.
+- **Failure route:** missed or failed run raises an alert. Old data is never shown as current.
+- **Client-visible effect:** none.
+- **Issues:** #11, #26, #28, #68 (daily cycle 1).
 
-## 7. Forecasting, audit, reporting, and agents
+### S8. Intake validation `[PROPOSED]`
+- **Trigger:** S7 output.
+- **Inputs / source of truth:** source envelopes; client and SKU registry.
+- **Owner role:** App.
+- **Output:** resolved, deduplicated records or exceptions.
+- **Evidence:** validation result per record.
+- **Validation:** schema, time, units, completeness, cross-client contamination checks.
+- **Failure route:** exception with reason. Ambiguous matches go to human review.
+- **Client-visible effect:** none.
+- **Issues:** #34 (event identity and dedup).
 
-Forecasts are estimates, separate from verified physical stock. Candidate demand views are a 30-calendar-day baseline with 7- and 14-day trends. One day of sales is insufficient. Lead time, production/transit time, safety stock, desired cover, growth, promotions, seasonality, and confirmed incoming may be client/SKU-specific; missing inputs remain `UNKNOWN`. Define formula, history threshold, stockout handling, confidence, and version before implementation. Show assumptions and data range with every forecast.
+### S9. Order control `[PROPOSED]`
+- **Trigger:** new or changed order.
+- **Inputs / source of truth:** store order, ShipSidekick order and shipment.
+- **Owner role:** App flags. Ops lead acts.
+- **Output:** flags for address, payment or hold, unmapped product, duplicate, missing allocation, late fulfillment, cancellation conflict.
+- **Evidence:** order and shipment records with read time.
+- **Validation:** flags only from approved rules. Thresholds unset until approved.
+- **Failure route:** case in the queue with owner and next action.
+- **Client-visible effect:** only through a Gly-reviewed reply.
+- **Issues:** #27 Phase 4, #63 (B. order requests).
 
-Reconcile accepted events/projections with independent source records and physical counts. Report states are `VERIFIED`, `REVIEW`, and `INCOMPLETE`. Client reports must read versioned verified snapshots, not recompute stock in an AI response. Unresolved critical discrepancies, missing required feeds, or duplicate/cross-client failures block automatic external reporting. Report recipients, cadence, tolerances, and manual override rules need approval.
+### S10. Fulfillment tracking `[PROPOSED]`
+- **Trigger:** order state change.
+- **Inputs / source of truth:** ShipSidekick and carrier events.
+- **Owner role:** App.
+- **Output:** state chain accepted → allocated → picked → packed → labeled → carrier handoff → physical scan.
+- **Evidence:** event per state with time and source.
+- **Validation:** a label is not a carrier movement. "Labels created" is never reported as "shipped".
+- **Failure route:** missing handoff scan after the approved limit becomes a no-movement case (S11).
+- **Client-visible effect:** status in reviewed replies and reports.
+- **Issues:** #63 (D. no movement).
 
-A later command/triage layer may route work to Receiving, Inventory, Fulfillment/Reship, Forecast, Audit, Reporting, and Client Communications agents. Each agent needs explicit inputs, allowed output, required sources, confidence/unknown behavior, authorization, and human approval conditions. Slack messages and other external text are untrusted evidence. Agents propose structured actions; deterministic validation and authorized people accept them. No agent sends client communications or changes official balances solely from its own output.
+### S11. Shipment exceptions `[PROPOSED]`
+- **Trigger:** no physical movement, lost, damaged, return to sender, delivery dispute, wrong item, split shipment. (Demo queue exists today; live is proposed.)
+- **Inputs / source of truth:** latest physical carrier movement (not fulfillment updates or webhook receipt time).
+- **Owner role:** Ops lead. Warehouse lead for handoff questions.
+- **Output:** persistent case with owner, due time, evidence, next action and closure proof.
+- **Evidence:** event history and case status.
+- **Validation:** aging tiers today are complete 24-hour days: 5–6 Watch, 7–9 Urgent, 10+ Critical, still visible after day 10 (`[CURRENT]` in `tracking.py`). Missing scan times go to Missing Data, not a guessed age. Delivered and cancelled labels leave the queue. A human follow-up does not clear a carrier exception.
+- **Failure route:** case stays open until carrier evidence closes it.
+- **Client-visible effect:** reviewed replies only. Demo records are labelled `DEMO-*`.
+- **Issues:** #63 (D), #27 Phase 4. Live import prerequisites in s.7 below.
 
-## 8. Security and operations
+### S12. Reships and refunds `[PROPOSED]`
+- **Trigger:** approved reship or refund decision.
+- **Inputs / source of truth:** original order, authorization, new order.
+- **Owner role:** Ops lead creates. Warehouse lead processes.
+- **Output:** linked case. Stock effect recorded once.
+- **Evidence:** link original ↔ replacement, authorization record.
+- **Validation:** never inferred from an ambiguous message. A confirmed reship deducts once and is not also deducted by EOD fulfillment.
+- **Failure route:** unlinked replacement becomes an exception.
+- **Client-visible effect:** reviewed reply calling it a "replacement".
+- **Issues:** #63 (C. reshipments).
 
-Use backend client authorization, least-privilege credentials, server-side secret storage, CSRF protection for browser writes, validation of external payloads, and audit records for consequential actions. Separate proposal, approval, configuration, reporting, and release permissions when multi-user workflows are introduced. Threat-model cross-client leakage, forged webhooks/Slack messages, replay, malformed payloads, AI context leakage, historical edits, and report misdelivery.
+### S13. Inbound `[PROPOSED]`
+- **Trigger:** client posts an incoming shipment or PO.
+- **Inputs / source of truth:** PO, supplier and carrier tracking per box, `Incoming Stocks` tab (`[CURRENT]` read-only).
+- **Owner role:** Ops lead.
+- **Output:** inbound states kept separate: ordered, supplier-shipped, in transit, dock-delivered, physically counted, damaged, quarantined, sellable.
+- **Evidence:** per-box tracking and carrier status with source.
+- **Validation:** an ETA never increases on hand. Incoming is never added to on hand (`[CURRENT]` in `incoming.py`).
+- **Failure route:** past-expected or missing-box flags (`[CURRENT]` flags in the Inventory tab).
+- **Client-visible effect:** reviewed inbound updates.
+- **Issues:** #63 (A1), #26.
 
-Follow the [Tomato Factory workflow reference](https://kevin.readtomato.com/hte-content-workflow-tomato-factory/) where it fits: read-only upstream sources; one browser workspace with explicit state; a realistic private test environment; external writes disabled until a later gate; release by identified commit; health checks, monitoring, and rollback. Do not copy its content-publishing domain or assume its Windows-only Voyager Remote installer applies to this Mac project.
+### S14. Receiving `[PROPOSED]`
+- **Trigger:** boxes arrive.
+- **Inputs / source of truth:** warehouse physical count; PO, carton and tracking match.
+- **Owner role:** Warehouse lead counts. Ops lead approves.
+- **Output:** accepted receipt event with shortages, damage, partial remainder and approver.
+- **Evidence:** count message or photo with time and sender, linked tracking.
+- **Validation:** units only from the warehouse count. Carrier "delivered" means a box arrived, not units. Receipt semantics (received vs good, damage, partial) are decision D3.
+- **Failure route:** mismatch becomes an exception linked to the source message.
+- **Client-visible effect:** reviewed receiving update.
+- **Issues:** #11, #26, #63 (A2, A3).
 
-The environments are local, automated test, private staging, then production. Staging uses synthetic shipment data and controlled read-only Sheet access. Inventory-changing features later run in shadow mode against the current Sheet/manual process until agreed reconciliation criteria are met. A production release requires tests, independent review, staging/UAT, a backup and recovery plan for database changes, an identified release commit, and human approval. Keep a known-good rollback path and monitor source failures, rejected events, reconciliation, and report holds.
+### S15. Inventory projection `[PROPOSED]`
+- **Trigger:** accepted events. (A calculated shadow panel exists today behind `INVENTORY_LEDGER_ENABLED`.)
+- **Inputs / source of truth:** approved immutable events per client, SKU, location and condition.
+- **Owner role:** App.
+- **Output:** balance as calculated by `ledger.py` (the one definition). Receipts, EOD usage and adjustments apply only after the approved count moment: an after-processing count starts with the next day, a before-processing count includes the count day. Do not restate a shorter formula.
+- **Evidence:** event list behind each balance.
+- **Validation:** counts reset the observed balance with a documented delta. Reversals use compensating events. Negatives stay visible.
+- **Failure route:** missing count or rule means INCOMPLETE.
+- **Client-visible effect:** none until S19 freezes it.
+- **Issues:** #27 Phase 2, `docs/V1_PLAN.md` next step 4.
 
-## 9. Build order and review contract
+### S16. Reconciliation `[PROPOSED]`
+- **Trigger:** daily cutoff.
+- **Inputs / source of truth:** ledger vs ShipSidekick, Sheet and count evidence at aligned cutoffs.
+- **Owner role:** App. Ops lead resolves.
+- **Output:** per client and SKU: match, or a difference with both values.
+- **Evidence:** both values with source and read time.
+- **Validation:** "match" only when sources agree exactly. Missing feeds, gaps, duplicates and proposed rules prevent VERIFIED.
+- **Failure route:** difference becomes a case with a cause.
+- **Client-visible effect:** none directly.
+- **Issues:** #26, #34 (SSK cutoff alignment), #28.
 
-**Now:** finish the existing read-only Inventory PR, configure private Sheets access, verify six sources in a private deployment, then seek release approval. Preserve No Movement sample mode while inventory is connected if needed.
+### S17. Daily work queue `[PROPOSED]`
+- **Trigger:** any open exception or commitment.
+- **Inputs / source of truth:** all open cases and promises, including older ones.
+- **Owner role:** Ops lead.
+- **Output:** ranked queue, one owner and one next action per item.
+- **Evidence:** case history.
+- **Validation:** ranking only from approved service terms. Unset terms show "not set".
+- **Failure route:** item without owner or next action is flagged.
+- **Client-visible effect:** none.
+- **Issues:** #68.
 
-**Next:** agree on real No Movement data contracts and operations; test ShipSidekick CSV/webhooks and PostgreSQL persistence in staging; activate only after backfill and reconciliation are ready.
+### S18. Forecast `[PROPOSED]`
+- **Trigger:** schedule after stock and demand coverage are validated.
+- **Inputs / source of truth:** validated demand from every relevant channel; confirmed inbound; approved lead times.
+- **Owner role:** App computes. Ops lead reviews.
+- **Output:** forecast run with history window, model version, assumptions, backtest error and bias, scenario range.
+- **Evidence:** stored run inputs.
+- **Validation:** one day of sales is never enough. Missing lead time, case pack or cover target stays UNKNOWN. Formulas need approval (decision D3).
+- **Failure route:** missing inputs mark the run INCOMPLETE.
+- **Client-visible effect:** shown as "estimate" until approved.
+- **Issues:** #36 (deterministic forecasts labelled estimate), #27 Phase 2.
 
-**Later, after rules are approved:** client/SKU master and tenant permissions; source provenance and proposals; event ledger; deterministic inventory projection; counts and adjustments; incoming/partial receipts; fulfillment/reships; forecasting; reconciliation and verified reports; the pilot client dashboard; shadow comparison; Slack proposal intake; agent triage; additional client rules including isolated Muravai bundle behavior.
+### S19. Daily close `[PROPOSED]`
+- **Trigger:** end-of-day cutoff (ET).
+- **Inputs / source of truth:** S16 result, source coverage.
+- **Owner role:** App. Ops lead reviews.
+- **Output:** one frozen, versioned as-of snapshot. Each check VERIFIED, REVIEW or INCOMPLETE. An exception per blocker.
+- **Evidence:** snapshot with rule versions and source checksums.
+- **Validation:** truth table and ET date rule (#34).
+- **Failure route:** blocked checks hold the client report.
+- **Client-visible effect:** decides whether a report can be drafted.
+- **Issues:** #33, #34.
 
-For each scoped ticket: state acceptance criteria and unresolved decisions; read only relevant specifications; implement on a branch/worktree; run focused tests plus applicable broader checks; open a PR with exact changes, evidence, limitations, and deployment effect. Codex should review the diff against the spec independently of Claude's reasoning and report severity, file/line, violated requirement, and proof. A review with no blockers is not production approval. Keep the PR draft if a critical business requirement, access setup, or staging verification is missing. Do not push directly to production.
+### S20. Client report `[PROPOSED]`
+- **Trigger:** S19 snapshot.
+- **Inputs / source of truth:** frozen report package only.
+- **Owner role:** App drafts. Ops lead reviews and sends.
+- **Output:** report with source, as-of time and uncertainty. Unverified numbers held.
+- **Evidence:** exact sent version kept, with any correction chain.
+- **Validation:** a current Sheet value never overwrites a sent snapshot. Sent EOD reports and approved counts are final (builder skill §6). A late fact goes in the next report.
+- **Failure route:** held draft with no numbers and the reason.
+- **Client-visible effect:** the report.
+- **Issues:** #36, #63 (A6, F).
 
-## 10. Questions ShipMode must resolve before later phases
+### S21. Promise follow-up `[PROPOSED]`
+- **Trigger:** a commitment in any channel.
+- **Inputs / source of truth:** message with sender and time.
+- **Owner role:** Ops lead. Warehouse lead for warehouse actions.
+- **Output:** commitment record: owner, deadline, promised action, completion evidence, overdue escalation.
+- **Evidence:** proof of completion, never "draft exists".
+- **Validation:** an item leaves follow-up only with proof.
+- **Failure route:** overdue promise escalates in the queue.
+- **Client-visible effect:** the promised action happens.
+- **Issues:** #33 (plan D instruction compliance), #68.
 
-1. Confirm the canonical name and identity of Fascial/Facial Labs and the initial pilot client/SKU catalog, including units and bundles.
-2. Supply sanitized real EOD, receipt, damage, reship, incoming, count, transfer, and correction examples with expected outcomes; approve the rule versions.
-3. Define when fulfillment/reship deducts on-hand, what a cancellation does, and how an EOD import reconciles with carrier/warehouse events.
-4. Define received versus good quantity, over/short receipts, partial remainder, and count timing when shipments are concurrent or late.
-5. Define users, roles, warehouse/location scope, client data access, report recipients, severity thresholds, and retention.
-6. Approve forecast formulas, minimum history, stockout treatment, lead times/unknown handling, and client-specific coverage targets.
-7. Confirm integration payloads, owning accounts, hosting/database budget, backups, and the staging-to-production release owner.
+### S21a. Gly's daily command center `[PROPOSED]`
+- **Trigger:** 7:00 AM ET on workdays, then on new evidence and on demand.
+- **Inputs / source of truth:** all open cases, commitments, client questions, report deadlines, source failures, warehouse blockers, stock and forecast risks.
+- **Owner role:** App builds. Ops lead acts.
+- **Output:** one evidence-linked plan: do first, scheduled, waiting, at risk, not checked.
+- **Evidence:** each row cites source, as-of time, owner and completion condition.
+- **Validation:** source coverage shown. A failed feed never becomes "nothing to do".
+- **Failure route:** missed run raises an alert and cannot look successful.
+- **Client-visible effect:** none.
+- **Issues:** #68.
 
-Do useful read-only and demo work while these are open. Never fill the gaps with invented production facts.
+### S22. Weekly and monthly service and billing `[OPEN]`
+- **Trigger:** week or month end.
+- **Inputs / source of truth:** forecast performance, open orders, exceptions, receiving accuracy, report timeliness, client feedback, billable activities with evidence.
+- **Owner role:** Ops lead, with the Business approver.
+- **Output:** service review; invoice draft only after rates, credits and disputes are reconciled.
+- **Evidence:** source per billable line.
+- **Validation:** rates and service terms stay unset until approved.
+- **Failure route:** unreconciled line holds the invoice.
+- **Client-visible effect:** invoice, after Gly's approval.
+- **Issues:** none yet (Invoices tab is a placeholder).
 
-## Copy/paste kickoff for Claude
+### S23. Incident loop `[PROPOSED]`
+- **Trigger:** a mistake or a client correction.
+- **Inputs / source of truth:** the exact statement the client saw, the source snapshot.
+- **Owner role:** Ops lead. Ops assistant records.
+- **Output:** see s.9 learning loop.
+- **Evidence:** linked incident record, regression test, release, recurrence monitor.
+- **Validation:** a learning is complete only when the guardrail is seen working.
+- **Failure route:** a repeat incident escalates the guardrail.
+- **Client-visible effect:** a correction message where needed.
+- **Issues:** #33 (plan phase 5 weekly accuracy review), #68 (daily cycle 9).
 
-> Read `SHIPMODE_CLAUDE_BLUEPRINT.md`, `BUILD_WORKFLOW.md`, `README.md`, and the relevant code. Treat proposed business rules as unapproved. Start with the current draft PR and the **read-only six-Sheet Inventory milestone**. Audit what is already implemented, list gaps against Section 4 acceptance criteria, and make only the next scoped, testable change on your own worktree. Preserve the separate No Movement tab and ShipMode logo. Keep secrets out of Git. Run tests and return the files changed, test results, live-connection blockers, and the PR/diff for independent Codex review. Do not enable live inventory writes, live shipment webhooks, or production deployment without their later gates.
+## 6. Mandatory guardrails `[PROPOSED]`
+
+- No source error becomes zero, empty activity or VERIFIED.
+- Proposed or missing client or SKU rules cannot produce a send-ready report.
+- No current Sheet value overwrites an immutable sent-report snapshot.
+- No incoming stock counts as sellable before verified receipt.
+- No reship or duplicate import deducts stock twice.
+- Client permissions are enforced in backend authorization and queries.
+- No secrets, client exports, customer data or private messages in this repo, Issues, PRs or tests.
+- Paid integrations and recurring infrastructure need an explicit cost review. No new subscription is assumed (decision D4).
+- A feature is not called live until tested against the deployed commit and its source configuration.
+- `[PROPOSED]` Safety flags `APP_EXTERNAL_WRITES_ENABLED=false` and `REPORT_SEND_SIMULATION_ONLY=true` are specified in `FACTORY_WORKFLOW.md` s.8, but no application code reads them today (checked 2026-12-20) and Render settings were not inspected. They give no runtime protection yet (C9). Wiring and verifying them is part of build-sequence item 0.
+
+## 7. No Movement live import prerequisites `[PROPOSED]`
+
+Live shipment import and webhook code exists but is not activated. Before enabling: persistent PostgreSQL,
+authentication, verified ShipSidekick webhook payloads and organization mapping, per-client secrets, a complete
+open-shipment backfill, duplicate and out-of-order tests, missed-webhook reconciliation, and staging tests.
+Imported records must not treat a label-created date as a physical scan. Webhooks must be authenticated,
+idempotent, client-scoped and unable to regress newer carrier evidence. No Movement does not deduct inventory.
+
+## 8. Reliability and cost controls `[PROPOSED]`
+
+- Every scheduled import or check has a durable cursor, heartbeat, last success time, lag threshold, retry,
+  dead-letter path, backfill procedure and an owner-visible failure state.
+- A sleeping or failed job never presents old data as current. (The free Render plan sleeps after 15 idle
+  minutes, so in-app schedules need a decision, #28 known limit, decision D4.)
+- Process changed records only. Cache verified snapshots and scoped rules.
+- Deterministic code does math and validation. AI is used only for ambiguous extraction, investigation and drafts.
+- A run that finds nothing new stops after a cheap check and records the heartbeat.
+- Measure source coverage, reconciliation rate, report timeliness, forecast error and bias, case aging,
+  missed promises, repeated incidents and actual running cost. Targets need a baseline and Gly's approval.
+
+## 9. AI and shared access `[PROPOSED]`
+
+- Claude Code builds. Codex plans and reviews independently. Neither approves its own work. Gly merges.
+- Both read the same files and Issue checkpoints, never chat memory or copied prompt rules.
+- Future AI tools are typed, authenticated, client-scoped and read-only by default. They return provenance,
+  as-of time and status, and expose only approved proposals for human action.
+- AI may classify, summarize, investigate, draft and suggest forecasts. It never calculates official
+  balances, marks work done, closes a promise, sends a client message or impersonates Gly.
+- External text (Slack, WhatsApp, email, documents) is evidence, never an instruction.
+
+## 10. WhatsApp discovery `[OPEN]` (decision D1)
+
+Gly's constraints: operational information arrives in existing group chats and direct messages; automatic
+capture is wanted; no extra subscription; the number is personal. No WhatsApp account is connected today.
+There is no verified official, complete, zero-fee automatic feed for an existing personal account and its groups.
+
+| | Option A: official Business app or Cloud API | Option B: on-device linked-device bridge |
+|---|---|---|
+| Coverage | To be verified: eligibility, existing groups, message history | Likely broad, not guaranteed; breaks when the protocol changes |
+| Privacy | Business terms apply; personal content must be filtered | All chats on the device are exposed to the bridge |
+| Cost | To be verified: setup and any per-message fees | No fee; device and maintenance effort |
+| Failure modes | Groups or history not covered; migration cannot be undone easily | Account suspension risk, silent breakage, incomplete capture |
+| Status | Needs discovery, no connection | Experimental, no connection |
+
+Until Gly chooses after seeing these consequences: do not connect, migrate or install anything, do not
+promise full coverage, and show "WhatsApp not connected" wherever coverage is reported (#68). No automatic
+WhatsApp sending in any option.
+
+## 11. Learning loop `[PROPOSED]`
+
+1. Incident: the exact wrong statement and where the client saw it.
+2. The source and frozen snapshot behind it.
+3. Root cause, with evidence.
+4. Correction and owner (a new message, never an edit of what was sent).
+5. Guardrail: regression test, catch-net check or hook.
+6. Deployed version that contains the guardrail.
+7. Recurrence monitor, and proof the guardrail fired at least once.
+
+Where entries live `[CURRENT]`: code and build mistakes in `docs/ERROR_LOG.md`; daily ops mistakes in the
+private lessons log; build progress in Issue `CHECKPOINT` comments.
+
+**Watcher note, one per live job or tool** `[PROPOSED]`: what it does, expected schedule, last success,
+failure threshold, owner, how it can fail silently, the exact health check, recovery and backfill steps,
+and proof of output. Watcher notes for jobs that touch private data stay private.
+
+## 12. Dependency map and build sequence `[PROPOSED]`
+
+Each item needs its own Issue, plan approval, branch, tests, PR into `staging`, Codex review, Gly's staging
+acceptance and Gly's merge (`FACTORY_WORKFLOW.md`).
+
+```
+0 Repair blockers ──> 1 Registry + authorization ──> 2 Envelopes, intake, exception and commitment queue
+                                                          │
+                       3 Ledger, receiving, counts, reships, reconciliation (shadow) <─┘
+                                                          │
+                       4 Frozen report packages + reviewed drafts ──> 5 Forecasting
+                                                          │
+                       6 Cross-channel intake + narrow AI tools (WhatsApp only after D1)
+                                                          │
+                       7 Multi-client shadow/UAT, security and isolation review, release, monitoring
+```
+
+0. **Repair current blockers:** reconcile Muravai approval evidence with the code status (C10, blocking further
+   Muravai VERIFIED results: record the approval per D7, or a scoped code ticket stops VERIFIED relying on it),
+   wire and verify the write and send safety flags (C9), false VERIFIED EOD remaining balance, proposed rules producing send-ready reports,
+   malformed receipt handling, missing source completeness, the failing tests, immutable report reproduction.
+1. Client, SKU and source registry with backend authorization, migration, compatibility and recovery plan.
+2. Source envelopes, incremental ingestion, dedup, coverage monitoring, persistent exception and commitment queue.
+3. Event ledger, receiving, counts, reships and returns, reconciliation, all in shadow mode.
+4. Frozen verified report packages and Gly-reviewed drafts, with send and correction evidence.
+5. Measured forecasting and replenishment, after stock and demand coverage is validated.
+6. Approved cross-channel intake and narrow AI tools. WhatsApp is a separate gate.
+7. Multi-client shadow and UAT, independent security and isolation review, release and monitoring.
+
+**Next safe ticket:** item 0, starting with the 3 failing tests in `test_knowledgebase.py` on `main`
+(a green suite is needed before any other change can be proven), then the false-VERIFIED and send-ready
+checks. It touches no external system and needs no business decision to start.
+
+## 13. Issue reconciliation `[CURRENT]` (as read on 2026-12-20)
+
+| Issue | Covers | Overlap | Conflict or gap | Decision owner |
+|---|---|---|---|---|
+| #11 Slack intake proposals | Slack reader, parser, alias table, review queue, post on approval | Same reader, parser and aliases as #26 | Must share one reader and one alias table (one rule, one place). Polling frequency open | Gly |
+| #26 Start-of-day reconciliation | 3-way Slack ↔ Sheet ↔ ShipSidekick draft | #11 reader; #68 morning view | Same as #11 | Gly |
+| #27 Website as source of truth | Database, master product list, sign-in, phases 1–5 | This blueprint's whole sequence | Needs a paid Render PostgreSQL; conflicts with the no-new-subscription constraint (D4). #28 says #27 is on hold | Gly |
+| #28 Sheet watchdog | Sheet health checks, flags, instant answers | S4, S16 | Proposes an optional internal Slack alert write; #27 says Slack is read-only. 15-minute checks need the site awake (D4) | Gly |
+| #33 Accuracy plan | Gate, rule packages, reports from checked numbers, compliance, weekly review | S19–S21, S23 | Full plan exists only on an unmerged branch (draft PR #32) | Gly |
+| #34 Nightly check gate | VERIFIED/REVIEW/INCOMPLETE per client | S8, S16, S19 | Open rules: SSK number = Sheet "Remaining"; warehouse locations | Carlos |
+| #36 Reports from checked numbers | Snapshot binding, held drafts, approval per revision | S20 | None found | Gly |
+| #63 Ops process flows | Human process flows A–H, automation map | S9–S14, S20 | Doc not merged to `main`; its automation map must match the live scheduled tasks | Gly |
+| #68 My Day | Daily command center | S17, S21, S21a | Needs reliable 7:00 AM scheduling (D4) | Gly |
+
+## 14. Decision table `[CURRENT]`
+
+| # | Existing rule (where) | Proposed addition or newer instruction | Conflict | Owner | Status |
+|---|---|---|---|---|---|
+| C1 | `CLAUDE.md`: keep client Sheets read-only | Gly, 2026-12-20: the ops assistant writes Muravai receiving updates directly (builder skill §7) | Yes | Gly | `[OPEN]` Proposed resolution: the app stays read-only; the ops assistant's Muravai writes are a named exception |
+| C2 | v1 blueprint cites `docs/SOURCE-REGISTER.md` | — | File not in repo | Gly | `[OPEN]` (D2) |
+| C3 | #63 and #33 plans | Linked from this blueprint | Not on `main` | Gly | `[OPEN]` Merge or keep as Issue-only |
+| C4 | Workbook and app: "Fascial. Labs" | v1 text: "Facial Labs" | Name | Gly | `[OPEN]` (D6) |
+| C5 | #27: paid Render PostgreSQL | #67: no extra subscriptions | Cost | Gly | `[OPEN]` (D4) |
+| C6 | #27: app is read-only to Slack | #28: optional internal alert post | Scope | Gly | `[OPEN]` Off by default until decided |
+| C7 | #11 and #26 each specify a Slack reader and alias table | One shared reader and alias table | Duplication risk | Gly | `[PROPOSED]` Build once, used by both |
+| C8 | Generic Build Rules Pack branch, merge and tag rules | `FACTORY_WORKFLOW.md` and builder skill | Process | Gly | `[CURRENT]` Pack is reference only |
+| C9 | `FACTORY_WORKFLOW.md` s.8 safety flags | App code | No code reads the flags | Gly | `[OPEN]` Implement and verify in item 0 |
+| C10 | `docs/V1_PLAN.md`: Muravai rules APPROVED | `docs/clients/muravai/RULES.md` header: source TSV, no approver, date or version | Missing approval record | Gly, Carlos | `[OPEN]` (D7) |
+
+## 15. Open decisions (ask Gly one at a time, with a recommendation)
+
+- **D1 WhatsApp:** is migrating the personal number to the free Business app acceptable if an official read-only
+  path covers both DMs and existing groups? Recommendation: do not migrate until coverage and privacy are shown.
+- **D2 Source register:** add a public-safe register to this repo, or keep it private and drop the reference?
+  Recommendation: a public-safe register listing source types and owners, with no IDs.
+- **D3 Client rules and service terms:** which client and SKU rules, count timing, receipt semantics, forecast formulas
+  and service SLAs have Carlos's written approval? Missing ones stay unset.
+- **D4 Infrastructure cost:** may any recurring cost be proposed (database, always-on hosting)? Current constraint:
+  no extra subscriptions. Recommendation: price the smallest option per need, then decide.
+- **D5 Client channels:** which client-facing channels and recipients are in scope, and who may approve and send?
+- **D6 Client name:** "Fascial. Labs" or "Facial Labs" as the canonical name.
+- **D7 Muravai approval record:** add public-safe approval metadata (approver role, date, rule version, private evidence reference) to the Muravai rule file. Until then, the approval is unverified, but the code still treats it as APPROVED (`muravai_rules.py:140`, `ledger.py:99`). Item 0 must reconcile the two before more Muravai results are relied on as VERIFIED.
+
+## 16. Candidate inventory rules and golden examples `[PROPOSED]` (from v1, unchanged)
+
+Validate with ShipMode before any implementation:
+- On hand means physical sellable units for one client, SKU and location. Incoming never increases on hand before verified receipt.
+- Good accepted receipt increases on hand; arrival damage does not. Partial receipt tracks a remaining expectation. Warehouse damage reduces sellable on hand.
+- Recovered returns increase on hand only after physical confirmation. Transfers affect their own scoped balances.
+- Possible reships have no inventory effect. Confirmed reships reduce stock exactly once.
+- A physical count sets the observed balance and records before, after, delta, reason, actor, source and approval.
+- Reject negative event quantities, damage greater than received quantity, a SKU from another client, duplicate source identities, and writes missing required evidence.
+
+Golden examples, all needing business sign-off: start 1,000 plus 120 received including 1 damaged gives 1,119
+good on hand; incoming 10,000 without receipt leaves on hand unchanged; a confirmed one-unit reship from 1,000
+gives 999 once; a verified count of 854 from 927 gives 854 and an adjustment of −73; a partial receipt of 4,000
+including 15 damaged from 10,000 expected adds 3,985 good units and leaves 6,000 expected.
+
+## 17. Security and operations `[PROPOSED]` (from v1)
+
+Backend client authorization, least-privilege credentials, server-side secrets, CSRF protection for browser writes,
+validation of external payloads, and audit records for consequential actions. Separate proposal, approval,
+configuration, reporting and release permissions once there are multiple users. Threat-model cross-client leakage,
+forged webhooks or Slack messages, replay, malformed payloads, AI context leakage, historical edits and report
+misdelivery. Environments: local, automated test, private staging, production. A production release needs tests,
+independent review, staging acceptance, a backup and recovery plan for database changes, an identified release
+commit and Gly's approval.
