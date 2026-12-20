@@ -19,7 +19,7 @@ Say in one line: what kind of change it is, its size, and why.
 
 | Kind | Examples | Process |
 |---|---|---|
-| App | a page, route, calculation or test in `team-system` | `FACTORY_WORKFLOW.md`: Issue, plan, Gly's "Approved", branch `issue-<n>-<name>`, PR into `staging`, Codex review, Gly merges |
+| App | a page, route, calculation or test in `team-system` | `FACTORY_WORKFLOW.md`: Issue, plan, Codex `TECHNICAL PLAN APPROVED`, branch `issue-<n>-<name>`, PR into `staging`, Codex `SHIP` verdict on the exact head SHA + passing suite lets Claude merge to `staging` (Gly, #78); `main` needs observed staging, coverage and rollback |
 | Automation | a scheduled task: sheet sync, catch net, EOD drafts, Orlando follow-ups, forecasts | Section 4 below |
 | Ops rule | a reply rule, CANNOT-DO item, confidentiality item, report format | Section 3 below: change the one place it lives |
 | Ops script | `mur.py`, `murfc.py`, `shipday.py`, `lv.py` | Treat like app code: plan, test against a known day, prove it |
@@ -28,8 +28,8 @@ Say in one line: what kind of change it is, its size, and why.
 | Size | ShipMode examples | What is required |
 |---|---|---|
 | Small | wording on a page, a typo in a report format, a comment | Say the change, make it, prove it (Section 5) |
-| Medium | a bug fix, one new figure on an existing page, retiming a task | One message to Gly: goal, files or tasks touched, risks, test, undo. Wait for her yes |
-| Full | a new page or tool, any inventory or forecast calculation, anything a client receives, sign-in, a new automation | Discovery one question at a time (with your recommended answer), then a full plan (pack Section 2 and template B), then Gly's yes |
+| Medium | a bug fix, one new figure on an existing page, retiming a task | One message to Gly: goal, files or tasks touched, risks, test, undo. Wait for her yes. App changes: Codex `TECHNICAL PLAN APPROVED` on the Issue stands in for her yes (Gly, #78) |
+| Full | a new page or tool, any inventory or forecast calculation, anything a client receives, sign-in, a new automation | Discovery one question at a time (with your recommended answer), then a full plan (pack Section 2 and template B), then Gly's yes. App changes: Codex `TECHNICAL PLAN APPROVED` stands in for her yes, unless the plan holds a business, privacy, cost, external-write, client-visible or sending decision (Gly, #78) |
 
 If unsure, pick the larger size. Anything a client receives, or any number a client sees, is Full.
 
@@ -123,7 +123,10 @@ or from an earlier day, does not count. If a safety check blocks you, stop and t
   assistant writes Muravai receiving updates directly to the Muravai sheet, always reading the target row
   before writing and reading it back after. Layout changes still need her yes.
 - Creating, changing, pausing or deleting a scheduled task.
-- Merging to `staging` or `main`, changing Render settings, or anything that changes the live site.
+- Merging to `main`, changing Render settings, or anything that changes the live site. Merging an app PR
+  to `staging` is pre-approved only with a Codex `SHIP` / `SHIP WITH NOTES` verdict naming the exact head
+  SHA (a new commit needs a new verdict) and an observed passing full suite (Gly, #78). Any other `staging`
+  merge still needs her yes.
 - Turning on any write flag (`APP_EXTERNAL_WRITES_ENABLED`, live webhooks, inventory writes).
 - Deleting or overwriting any file, row, draft or record.
 - Anything in ShipSidekick beyond reading (GET only).
