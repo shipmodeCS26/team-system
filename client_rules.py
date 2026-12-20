@@ -52,6 +52,24 @@ class AliasRules:
         return {"sku": sku, "how": "Shopify SKU = ShipSidekick code"} if sku else None
 
 
+APPROVAL_FIELDS = ("approver_role", "date", "version", "evidence_ref")
+
+
+def approval_status(rules) -> str:
+    """The one definition of whether a rule package is approved (Issue #70).
+
+    A package counts as APPROVED only when it says so AND carries a public-safe approval
+    record: who approved it (role), when, which rule version, and where the private evidence
+    is kept. Anything less is not approved, whatever the package's own status says.
+    """
+    if rules is None or getattr(rules, "status", None) != "APPROVED":
+        return getattr(rules, "status", None) or "NONE"
+    record = getattr(rules, "approval", None) or {}
+    if all(str(record.get(field, "")).strip() for field in APPROVAL_FIELDS):
+        return "APPROVED"
+    return "APPROVAL_RECORD_MISSING"
+
+
 PROPOSED = "PROPOSED — mapping taken from ShipSidekick exports and the client Sheet; needs ShipMode approval"
 
 PACKAGES = {

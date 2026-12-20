@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Team guides for the Shipmode operations workspace.">
+  <title>Shipmode • Knowledgebase</title>
+  <link rel="icon" type="image/png" href="/static/shipmode-logo.png">
+  <link rel="stylesheet" href="/static/brand.css">
+  <link rel="stylesheet" href="/static/clarifications.css">
+</head>
+<body>
+  <header class="cl-top">
+    <a class="cl-brand" href="/"><img src="/static/shipmode-logo.png" alt="" width="36" height="34"><span>Shipmode</span></a>
+    <nav class="cl-nav"><a href="/">← Workspace</a></nav>
+  </header>
+  <main id="main" class="cl-main">
+    <div class="cl-heading">
+      <div>
+        <div class="cl-eyebrow">TEAM GUIDES</div>
+        <h1>Knowledgebase</h1>
+        <p>How the team uses this workspace. Guides contain no client data.</p>
+      </div>
+    </div>
+    {% if guides %}
+    <ul class="kb-list">
+      {% for guide in guides %}
+      <li><a href="{{ guide.url }}"><strong>{{ guide.title }}</strong></a><br><span>{{ guide.summary }}</span><br><small>{{ guide.id }} · Updated {{ guide.updated }}</small></li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p><strong>No guides yet.</strong> Guides appear here once they are added to the workspace.</p>
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -59,6 +59,8 @@ class _Approved:
     skus = ("A1",)
     labels = {"A1": "Product A"}
     status = "APPROVED"
+    approval = {"approver_role": "Business approver", "date": "2026-09-01", "version": "v1",
+                "evidence_ref": "decision sheet item (test)"}
 
 
 def reports(day_usage, review=False):
@@ -201,6 +203,36 @@ class CalculatedApiTests(unittest.TestCase):
             calc.assert_called_once_with(["muravai"])
             self.assertEqual(self.client.get("/api/inventory/calculated?client_id=zzz",
                                              headers=self.auth).status_code, 400)
+
+
+class ApprovalRecordTests(unittest.TestCase):
+    """Issue #70: "APPROVED" without an approval record never yields VERIFIED."""
+
+    def calc(self, rules):
+        base = {"A1": ledger.Baseline(sku="A1", quantity=10, day=date(2026, 9, 1), timing=ledger.AFTER,
+                                     approved_by="Business approver", source="test")}
+        return ledger.calculate("client", rules, reports({date(2026, 9, 2): 1}), base, [])
+
+    def test_record_present_can_verify(self):
+        result = self.calc(_Approved())
+        self.assertEqual(result["rules_status"], "APPROVED")
+        self.assertEqual(result["skus"][0].status, "VERIFIED")
+
+    def test_missing_record_is_review(self):
+        class NoRecord(_Approved):
+            approval = None
+        result = self.calc(NoRecord())
+        self.assertEqual(result["rules_status"], "APPROVAL_RECORD_MISSING")
+        self.assertEqual(result["skus"][0].status, "REVIEW")
+        self.assertIn("no approval record", " ".join(result["skus"][0].reasons))
+
+    def test_partial_record_is_review(self):
+        class Partial(_Approved):
+            approval = {"approver_role": "Business approver", "date": "2026-09-01", "version": "", "evidence_ref": " "}
+        self.assertEqual(self.calc(Partial())["skus"][0].status, "REVIEW")
+
+    def test_muravai_has_no_record_yet(self):
+        self.assertEqual(client_rules.approval_status(client_rules.package("muravai")), "APPROVAL_RECORD_MISSING")
 
 
 if __name__ == "__main__":

@@ -138,6 +138,10 @@ class _Rules:
     skus = SKUS
     labels = LABELS
     status = "APPROVED"
+    # Approval record (Issue #70, blueprint C10/D7). Not on file yet, so the ledger treats these
+    # rules as unverified. Fill all four fields, with no private content, once the approval is
+    # confirmed: {"approver_role": ..., "date": "YYYY-MM-DD", "version": ..., "evidence_ref": ...}
+    approval = None
     source = "docs/clients/muravai/RULES.md"
     order_usage = staticmethod(lambda items: order_usage(items))
     shopify_match = staticmethod(lambda variant: shopify_match(variant))
