@@ -28,7 +28,7 @@ The blueprint links to these owners. It never copies their rules.
 | How Claude plans, proves and ships a change | `.claude/skills/shipmode-builder/SKILL.md` | `[CURRENT]` |
 | What V1 builds now, client rule status | `docs/V1_PLAN.md` | `[CURRENT]` |
 | Brand, logo, colours, fonts | `BRAND.md`, `static/workspace.css` | `[CURRENT]` |
-| Muravai inventory and EOD rules | `docs/clients/muravai/RULES.md`, `muravai_rules.py` | `[APPROVED]` |
+| Muravai inventory and EOD rules | `docs/clients/muravai/RULES.md`, `muravai_rules.py` | `[OPEN]` Listed as APPROVED in `docs/V1_PLAN.md`, but no public approver, date or version record exists (C10, D7) |
 | Other client rule packages | `client_rules.py` (each package states APPROVED or PROPOSED) | per package |
 | Balance and report states | `ledger.py` | `[CURRENT]` |
 | Business decisions | Carlos's decision sheet (private) | `[CURRENT]` |
@@ -61,7 +61,7 @@ without Gly's review.
   architecture decision (v1 s.1).
 - **Tests:** `python -B -m unittest discover -p 'test_*.py'`. On `main` @ 8709eae: 386 run, 3 failing
   (`test_knowledgebase.py`: 2 errors, 1 failure). This is build-sequence item 0.
-- **Client rules:** Muravai APPROVED. Fascial Labs, PuraVita and NeuroSmile PROPOSED. ClarityMD and Onset have none
+- **Client rules:** Muravai is listed as APPROVED in `docs/V1_PLAN.md` (approval record not public, see C10). Fascial Labs, PuraVita and NeuroSmile PROPOSED. ClarityMD and Onset have none
   (`docs/V1_PLAN.md`, client status table).
 - **Daily ops today** run as scheduled Claude tasks in a separate chat (drafts, sheet syncs, catch net,
   follow-ups, watches, EOD drafts, forecast). They are outside this repo and are not yet watched by the app.
@@ -270,7 +270,7 @@ Warehouse lead, Ops assistant (AI, drafts only), App (deterministic code), Revie
 - **Trigger:** accepted events. (A calculated shadow panel exists today behind `INVENTORY_LEDGER_ENABLED`.)
 - **Inputs / source of truth:** approved immutable events per client, SKU, location and condition.
 - **Owner role:** App.
-- **Output:** balance = approved count + approved receipts − EOD usage ± approved adjustments (`docs/V1_PLAN.md`).
+- **Output:** balance as calculated by `ledger.py` (the one definition). Receipts, EOD usage and adjustments apply only after the approved count moment: an after-processing count starts with the next day, a before-processing count includes the count day. Do not restate a shorter formula.
 - **Evidence:** event list behind each balance.
 - **Validation:** counts reset the observed balance with a documented delta. Reversals use compensating events. Negatives stay visible.
 - **Failure route:** missing count or rule means INCOMPLETE.
@@ -387,7 +387,7 @@ Warehouse lead, Ops assistant (AI, drafts only), App (deterministic code), Revie
 - No secrets, client exports, customer data or private messages in this repo, Issues, PRs or tests.
 - Paid integrations and recurring infrastructure need an explicit cost review. No new subscription is assumed (decision D4).
 - A feature is not called live until tested against the deployed commit and its source configuration.
-- `[CURRENT]` Safety flags `APP_EXTERNAL_WRITES_ENABLED=false` and `REPORT_SEND_SIMULATION_ONLY=true` (`FACTORY_WORKFLOW.md` s.8).
+- `[PROPOSED]` Safety flags `APP_EXTERNAL_WRITES_ENABLED=false` and `REPORT_SEND_SIMULATION_ONLY=true` are specified in `FACTORY_WORKFLOW.md` s.8, but no application code reads them today (checked 2026-12-20) and Render settings were not inspected. They give no runtime protection yet (C9). Wiring and verifying them is part of build-sequence item 0.
 
 ## 7. No Movement live import prerequisites `[PROPOSED]`
 
@@ -471,7 +471,7 @@ acceptance and Gly's merge (`FACTORY_WORKFLOW.md`).
                        7 Multi-client shadow/UAT, security and isolation review, release, monitoring
 ```
 
-0. **Repair current blockers:** false VERIFIED EOD remaining balance, proposed rules producing send-ready reports,
+0. **Repair current blockers:** wire and verify the write and send safety flags (C9), false VERIFIED EOD remaining balance, proposed rules producing send-ready reports,
    malformed receipt handling, missing source completeness, the failing tests, immutable report reproduction.
 1. Client, SKU and source registry with backend authorization, migration, compatibility and recovery plan.
 2. Source envelopes, incremental ingestion, dedup, coverage monitoring, persistent exception and commitment queue.
@@ -511,6 +511,8 @@ checks. It touches no external system and needs no business decision to start.
 | C6 | #27: app is read-only to Slack | #28: optional internal alert post | Scope | Gly | `[OPEN]` Off by default until decided |
 | C7 | #11 and #26 each specify a Slack reader and alias table | One shared reader and alias table | Duplication risk | Gly | `[PROPOSED]` Build once, used by both |
 | C8 | Generic Build Rules Pack branch, merge and tag rules | `FACTORY_WORKFLOW.md` and builder skill | Process | Gly | `[CURRENT]` Pack is reference only |
+| C9 | `FACTORY_WORKFLOW.md` s.8 safety flags | App code | No code reads the flags | Gly | `[OPEN]` Implement and verify in item 0 |
+| C10 | `docs/V1_PLAN.md`: Muravai rules APPROVED | `docs/clients/muravai/RULES.md` header: source TSV, no approver, date or version | Missing approval record | Gly, Carlos | `[OPEN]` (D7) |
 
 ## 15. Open decisions (ask Gly one at a time, with a recommendation)
 
@@ -524,6 +526,7 @@ checks. It touches no external system and needs no business decision to start.
   no extra subscriptions. Recommendation: price the smallest option per need, then decide.
 - **D5 Client channels:** which client-facing channels and recipients are in scope, and who may approve and send?
 - **D6 Client name:** "Fascial. Labs" or "Facial Labs" as the canonical name.
+- **D7 Muravai approval record:** add public-safe approval metadata (approver role, date, rule version, private evidence reference) to the Muravai rule file. Until then, treat its approval as unverified wherever it gates VERIFIED.
 
 ## 16. Candidate inventory rules and golden examples `[PROPOSED]` (from v1, unchanged)
 
