@@ -87,6 +87,15 @@ def _records(values: list[list]) -> list[dict]:
             for number, row in enumerate(values[1:], start=2) if any(str(c).strip() for c in row)]
 
 
+# Each ledger tab, its range and every column the ledger reads from it (issue #75).
+APPROVAL_COLUMNS = ("Approval Status", "Approved By")
+LEDGER_TABS = (
+    ("Manual Counts", "A1:J", ("Count Date", "SKU", "Count Quantity", "Count Type", *APPROVAL_COLUMNS)),
+    ("Receipts", "A1:J", ("Receipt Date", "SKU", "Quantity", *APPROVAL_COLUMNS)),
+    ("Adjustments & Reships", "A1:K", ("Effective Date", "SKU", "Quantity Delta", *APPROVAL_COLUMNS)),
+)
+
+
 class SheetReader:
     def __init__(self, sheet_id: str, credentials: dict):
         creds = service_account.Credentials.from_service_account_info(credentials, scopes=SCOPES)
@@ -101,7 +110,7 @@ class SheetReader:
         except requests.RequestException:
             raise SourceError("unavailable")
         if response.status_code == 400 and optional:
-            return [[] for _ in ranges]  # tab does not exist in this workbook
+            return [None for _ in ranges]  # tab does not exist in this workbook (None, never "empty")
         if response.status_code != 200:
             code = {401: "access_denied", 403: "access_denied", 404: "not_found"}.get(
                 response.status_code,
@@ -129,12 +138,27 @@ class SheetReader:
                 numbers.append(i + 2)  # the range starts at Sheet row 2
         return (rows, numbers) if numbered else rows
 
-    def approved_records(self) -> tuple[list[dict], list[dict], list[dict]]:
-        counts, receipts, adjustments = self.batch(
-            ["'Manual Counts'!A1:J", "'Receipts'!A1:J", "'Adjustments & Reships'!A1:K"], optional=True)
-        return ([r for r in _records(counts) if _is_approved(r)],
-                [r for r in _records(receipts) if _is_approved(r)],
-                [r for r in _records(adjustments) if _is_approved(r)])
+    def approved_records(self, private_counts: bool = False):
+        """Approved rows of the three ledger tabs, plus a problem for each tab or column that is missing
+        (issue #75). Each tab is read on its own, so one missing tab never blanks the others. A missing
+        Manual Counts tab is fine only when the client's counts come from private baselines."""
+        records, problems = [], []
+        for tab, cells, columns in LEDGER_TABS:
+            values = self.batch([f"'{tab}'!{cells}"], optional=True)[0]
+            if values is None:
+                if not (tab == "Manual Counts" and private_counts):
+                    problems.append(f"{tab} tab not found; its rows are not counted, so balances can't be verified.")
+                records.append([])
+                continue
+            header = {str(name).strip() for name in (values[0] if values else [])}
+            absent = [name for name in columns if name not in header]
+            if absent:
+                problems.append(f"{tab} tab is missing column(s): {', '.join(absent)}; "
+                                "its rows are not counted, so balances can't be verified.")
+                records.append([])
+                continue
+            records.append([r for r in _records(values) if _is_approved(r)])
+        return (*records, problems)
 
 
 def private_baselines(client_id: str) -> dict[str, ledger.Baseline]:
@@ -248,8 +272,10 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     reader = SheetReader(sheet_id, credentials)
     rows = reader.daily_sales()
     reports = eod.build_eod(rows, rules)
-    baselines, movements, problems = build_inputs(client_id, *reader.approved_records(), skus=set(rules.skus))
-    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements, problems), reports, rules)
+    counts, receipts, adjustments, tab_problems = reader.approved_records(bool(private_baselines(client_id)))
+    baselines, movements, problems = build_inputs(client_id, counts, receipts, adjustments, skus=set(rules.skus))
+    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements, tab_problems + problems),
+                       reports, rules)
     with _lock:
         _cache[(client_id, sheet_id)] = (time.monotonic(), result)
     return result
