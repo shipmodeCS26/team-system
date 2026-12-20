@@ -22,21 +22,51 @@ READ_ONLY_POSTS = {
 }
 
 
+def _calls_guard(node):
+    return any(isinstance(n, ast.Call) and (getattr(n.func, "attr", None) or getattr(n.func, "id", None)) in GUARDS
+               for n in ast.walk(node))
+
+
+def _is_negated_guard(test):
+    return isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and _calls_guard(test.operand)
+
+
+def _exits(body):
+    return bool(body) and isinstance(body[-1], (ast.Return, ast.Raise))
+
+
+def _controlled(call, func, parents):
+    """True only when the guard's result decides whether this write runs:
+    inside `if guard(): ...` (not its else branch), or after an early `if not guard(): return/raise`
+    placed before the write at the top level of the function."""
+    child, node = call, parents.get(call)
+    while node is not None and node is not func:
+        if isinstance(node, ast.If) and child in node.body and _calls_guard(node.test) \
+                and not _is_negated_guard(node.test):
+            return True
+        child, node = node, parents.get(node)
+    top = child  # the top-level statement of the function that contains the write
+    for stmt in func.body:
+        if stmt is top:
+            break
+        if isinstance(stmt, ast.If) and _is_negated_guard(stmt.test) and _exits(stmt.body):
+            return True
+    return False
+
+
 def unguarded_write_calls(root=ROOT):
     found = []
     for path in sorted(root.glob("*.py")):
         if path.name.startswith("test_"):
             continue
         tree = ast.parse(path.read_text(), filename=path.name)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for func in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
-            names = {n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", None)
-                     for n in ast.walk(func) if isinstance(n, ast.Call)}
-            guarded = bool(names & GUARDS)
             for call in [n for n in ast.walk(func) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]:
                 attr, owner = call.func.attr, call.func.value
                 owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
                 is_write = (attr in WRITE_METHODS and owner_name in HTTP_CLIENTS) or attr in WRITE_APIS
-                if is_write and not guarded and (path.name, func.name) not in READ_ONLY_POSTS:
+                if is_write and (path.name, func.name) not in READ_ONLY_POSTS and not _controlled(call, func, parents):
                     found.append(f"{path.name}:{call.lineno} {func.name}() calls {owner_name}.{attr}")
     return found
 
@@ -71,7 +101,24 @@ class WriteCallScanTests(unittest.TestCase):
             pathlib.Path(tmp, "ok.py").write_text(
                 "import requests, safety\ndef push():\n    if safety.external_writes_enabled():\n"
                 "        requests.post('https://example.invalid', json={})\n")
-            self.assertEqual(unguarded_write_calls(pathlib.Path(tmp)), ["bad.py:3 push() calls requests.post"])
+            pathlib.Path(tmp, "early.py").write_text(
+                "import requests, safety\ndef push():\n    if not safety.external_writes_enabled():\n"
+                "        return\n    requests.post('https://example.invalid')\n")
+            pathlib.Path(tmp, "ignored.py").write_text(
+                "import requests, safety\ndef push():\n    safety.external_writes_enabled()\n"
+                "    requests.post('https://example.invalid')\n")
+            pathlib.Path(tmp, "after.py").write_text(
+                "import requests, safety\ndef push():\n    requests.post('https://example.invalid')\n"
+                "    if not safety.external_writes_enabled():\n        return\n")
+            pathlib.Path(tmp, "elsebranch.py").write_text(
+                "import requests, safety\ndef push():\n    if safety.external_writes_enabled():\n        pass\n"
+                "    else:\n        requests.post('https://example.invalid')\n")
+            self.assertEqual(unguarded_write_calls(pathlib.Path(tmp)), [
+                "after.py:3 push() calls requests.post",
+                "bad.py:3 push() calls requests.post",
+                "elsebranch.py:6 push() calls requests.post",
+                "ignored.py:4 push() calls requests.post",
+            ])
 
     def test_read_only_allowlist_still_exists(self):
         """If an allowlisted function is renamed, the allowlist must be reviewed, not silently widened."""

@@ -65,7 +65,7 @@ def approval_status(rules) -> str:
     if rules is None or getattr(rules, "status", None) != "APPROVED":
         return getattr(rules, "status", None) or "NONE"
     record = getattr(rules, "approval", None) or {}
-    if all(str(record.get(field, "")).strip() for field in APPROVAL_FIELDS):
+    if all(record.get(field) is not None and str(record[field]).strip() for field in APPROVAL_FIELDS):
         return "APPROVED"
     return "APPROVAL_RECORD_MISSING"
 

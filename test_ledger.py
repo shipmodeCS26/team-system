@@ -231,6 +231,12 @@ class ApprovalRecordTests(unittest.TestCase):
             approval = {"approver_role": "Business approver", "date": "2026-09-01", "version": "", "evidence_ref": " "}
         self.assertEqual(self.calc(Partial())["skus"][0].status, "REVIEW")
 
+    def test_null_record_values_are_review(self):
+        class Nulls(_Approved):
+            approval = dict.fromkeys(client_rules.APPROVAL_FIELDS, None)
+        self.assertEqual(client_rules.approval_status(Nulls()), "APPROVAL_RECORD_MISSING")
+        self.assertEqual(self.calc(Nulls())["skus"][0].status, "REVIEW")
+
     def test_muravai_has_no_record_yet(self):
         self.assertEqual(client_rules.approval_status(client_rules.package("muravai")), "APPROVAL_RECORD_MISSING")
 
