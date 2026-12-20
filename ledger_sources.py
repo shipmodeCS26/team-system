@@ -82,8 +82,9 @@ def _records(values: list[list]) -> list[dict]:
     if not values:
         return []
     header = [str(h).strip() for h in values[0]]
-    return [{header[i]: str(row[i]).strip() for i in range(min(len(header), len(row)))}
-            for row in values[1:] if any(str(c).strip() for c in row)]
+    # "_row" keeps each record's physical Sheet row so a problem can name it (issue #73).
+    return [{**{header[i]: str(row[i]).strip() for i in range(min(len(header), len(row)))}, "_row": number}
+            for number, row in enumerate(values[1:], start=2) if any(str(c).strip() for c in row)]
 
 
 class SheetReader:
@@ -150,28 +151,64 @@ def private_baselines(client_id: str) -> dict[str, ledger.Baseline]:
     return result
 
 
-def build_inputs(client_id: str, counts, receipts, adjustments):
+def whole_number(value) -> int | None:
+    """A whole quantity (negative allowed for adjustments), or None. '12.7' is never cut to 12."""
+    number = parse_int(value)
+    text = str(value or "").replace(",", "").strip()
+    if text.startswith("(") and text.endswith(")"):
+        text = "-" + text[1:-1]
+    try:
+        return number if number is not None and float(text) == number else None
+    except ValueError:
+        return None
+
+
+def _problem(tab, record, day_field, qty_field, skus) -> str:
+    """Why an approved row can't be used, or "" when it can (issue #73)."""
+    where = f"{tab} row {record.get('_row', '?')}"
+    sku = record.get("SKU", "").strip()
+    if not parse_day(record.get(day_field)):
+        return f"{where}: {day_field} {record.get(day_field, '')!r} is blank or can't be read."
+    if whole_number(record.get(qty_field)) is None:
+        return f"{where}: {qty_field} {record.get(qty_field, '')!r} is not a whole number."
+    if not sku:
+        return f"{where}: SKU is blank."
+    if skus is not None and sku not in skus:
+        return f"{where}: SKU {sku} is not in this client's rules."
+    return ""
+
+
+def build_inputs(client_id: str, counts, receipts, adjustments, skus=None):
+    """Approved rows become baselines and movements. An approved row that can't be read is never
+    dropped silently: it is returned as a problem that holds the client's balances (issue #73)."""
     baselines = private_baselines(client_id)
+    problems = []
     for record in counts:
-        day, qty = parse_day(record.get("Count Date")), parse_int(record.get("Count Quantity"))
-        sku = record.get("SKU", "").strip()
-        if not (day and qty is not None and sku):
+        problem = _problem("Manual Counts", record, "Count Date", "Count Quantity", skus)
+        if problem:
+            problems.append(problem)
             continue
+        day, qty = parse_day(record.get("Count Date")), whole_number(record.get("Count Quantity"))
+        sku = record.get("SKU", "").strip()
         current = baselines.get(sku)
         if current is None or day >= current.day:
             baselines[sku] = ledger.Baseline(sku, qty, day, count_timing(record.get("Count Type", "")),
                                              record["Approved By"],
                                              record.get("Record ID") or "Manual Counts")
     movements = []
-    for kind, records, qty_field, day_field, ref_field in (
-            ("RECEIPT", receipts, "Quantity", "Receipt Date", "PO / Tracking"),
-            ("ADJUSTMENT", adjustments, "Quantity Delta", "Effective Date", "Related Order / Tracking")):
+    for kind, tab, records, qty_field, day_field, ref_field in (
+            ("RECEIPT", "Receipts", receipts, "Quantity", "Receipt Date", "PO / Tracking"),
+            ("ADJUSTMENT", "Adjustments & Reships", adjustments, "Quantity Delta", "Effective Date",
+             "Related Order / Tracking")):
         for record in records:
-            day, qty = parse_day(record.get(day_field)), parse_int(record.get(qty_field))
-            if day and qty is not None and record.get("SKU"):
-                movements.append(ledger.Movement(record["SKU"].strip(), qty, day, kind,
-                                                 record["Approved By"], record.get(ref_field, "")))
-    return baselines, movements
+            problem = _problem(tab, record, day_field, qty_field, skus)
+            if problem:
+                problems.append(problem)
+                continue
+            movements.append(ledger.Movement(record["SKU"].strip(), whole_number(record.get(qty_field)),
+                                             parse_day(record.get(day_field)), kind,
+                                             record["Approved By"], record.get(ref_field, "")))
+    return baselines, movements, problems
 
 
 def serialize(result: dict, reports: dict, rules) -> dict:
@@ -211,8 +248,8 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     reader = SheetReader(sheet_id, credentials)
     rows = reader.daily_sales()
     reports = eod.build_eod(rows, rules)
-    baselines, movements = build_inputs(client_id, *reader.approved_records())
-    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements), reports, rules)
+    baselines, movements, problems = build_inputs(client_id, *reader.approved_records(), skus=set(rules.skus))
+    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements, problems), reports, rules)
     with _lock:
         _cache[(client_id, sheet_id)] = (time.monotonic(), result)
     return result
