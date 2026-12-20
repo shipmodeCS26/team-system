@@ -19,7 +19,7 @@ Say in one line: what kind of change it is, its size, and why.
 
 | Kind | Examples | Process |
 |---|---|---|
-| App | a page, route, calculation or test in `team-system` | `FACTORY_WORKFLOW.md`: Issue, plan, Gly's "Approved", branch `issue-<n>-<name>`, PR into `staging`, Codex review, Gly merges |
+| App | a page, route, calculation or test in `team-system` | `FACTORY_WORKFLOW.md`: Issue, plan, branch `issue-<n>-<name>`, PR into `staging`, Codex review; a clean review + passing suite lets Claude merge to `staging` (Gly, 2026-12-20); only Gly merges to `main` |
 | Automation | a scheduled task: sheet sync, catch net, EOD drafts, Orlando follow-ups, forecasts | Section 4 below |
 | Ops rule | a reply rule, CANNOT-DO item, confidentiality item, report format | Section 3 below: change the one place it lives |
 | Ops script | `mur.py`, `murfc.py`, `shipday.py`, `lv.py` | Treat like app code: plan, test against a known day, prove it |

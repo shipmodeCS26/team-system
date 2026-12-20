@@ -13,7 +13,12 @@ no chat history is required to know where work stands.
 | Builder | Claude Code | Plans, builds, tests, opens PRs, posts checkpoints |
 | Reviewer | Codex | Independently reviews PRs against the blueprint |
 
-The builder never reviews its own work and never merges.
+The builder never reviews its own work and never merges to `main`.
+
+**Gly's decision (2026-12-20):** a clean Codex review stands in for Gly's approvals up to `staging`.
+The builder posts the plan on the Issue and starts without waiting. Once Codex finishes with no open
+findings and the full test suite passes, the builder merges the PR into `staging`. Only Gly releases
+`staging` to `main` (live). A business rule that needs Gly's decision still waits for her answer.
 
 ## The shared record
 
@@ -41,7 +46,8 @@ When starting a task:
    - Acceptance criteria (checkable statements)
    - Tests to write
    - Open business rules (link the decision sheet item; never guess)
-5. Stop. **A draft is not approval.** Wait for Gly to comment "Approved" on the Issue.
+5. Post the plan on the Issue and build it (Gly's decision 2026-12-20, see Roles). Stop and ask Gly only
+   when the plan contains a business decision or touches the live site, client data or sending.
 
 ## 2. Build
 
@@ -94,7 +100,7 @@ Findings go on the PR. Blocking findings send the Issue back to In progress.
 
 ## 7. Accept
 
-1. Review passed → merge to `staging` → **Built**.
+1. Codex review clean and full suite passing → the builder merges to `staging` → **Built**.
 2. Gly tests on the staging site → **Checked**.
 3. Gly merges to `main` → live → **Done**.
 
