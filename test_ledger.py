@@ -249,7 +249,7 @@ class MalformedRowTests(unittest.TestCase):
         reader.daily_sales.return_value = []
         count = {"Count Date": "09/01/2026", "SKU": "MUR001", "Count Quantity": "100", "_row": 2,
                  "Count Type": "PHYSICAL CLOSING COUNT", "Approved By": "Carlos", "Approval Status": "APPROVED"}
-        reader.approved_records.return_value = ([count], [self.receipt(6, Quantity="12.7")], [])
+        reader.approved_records.return_value = ([count], [self.receipt(6, Quantity="12.7")], [], [])
         ledger_sources._cache.clear()
         # Rules count as approved here so the only thing that can hold MUR001 is the bad receipt row.
         with patch("ledger_sources.SheetReader", return_value=reader), patch.dict("os.environ", {}, clear=True), \
@@ -257,6 +257,72 @@ class MalformedRowTests(unittest.TestCase):
             result = ledger_sources.calculate_client("muravai", "sheet", {})
         ledger_sources._cache.clear()
         self.assertEqual(result["source_errors"], ["Receipts row 6: Quantity '12.7' is not a whole number."])
+        mur001 = next(row for row in result["skus"] if row["sku"] == "MUR001")
+        self.assertEqual((mur001["calculated"], mur001["status"]), (100, "REVIEW"))
+        self.assertFalse([row["sku"] for row in result["skus"] if row["status"] == "VERIFIED"])
+
+
+class MissingTabTests(unittest.TestCase):
+    """Issue #75: a missing ledger tab or column holds the balance and is named, never read as zero."""
+    HEADERS = {
+        "Manual Counts": ["Record ID", "Count Date", "SKU", "Count Quantity", "Count Type", "Approval Status",
+                          "Approved By"],
+        "Receipts": ["Receipt Date", "SKU", "Quantity", "PO / Tracking", "Approval Status", "Approved By"],
+        "Adjustments & Reships": ["Effective Date", "SKU", "Quantity Delta", "Approval Status", "Approved By"],
+    }
+    ROWS = {
+        "Manual Counts": [["C1", "09/01/2026", "MUR001", "100", "PHYSICAL CLOSING COUNT", "APPROVED", "Carlos"]],
+        "Receipts": [["09/02/2026", "MUR001", "50", "PO1", "APPROVED", "Carlos"]],
+        "Adjustments & Reships": [],
+    }
+
+    def reader(self, missing=(), headers=None):
+        headers = {**self.HEADERS, **(headers or {})}
+        reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
+
+        def batch(ranges, optional=False):
+            tab = ranges[0].split("'")[1]
+            if tab in missing:
+                self.assertTrue(optional)
+                return [None]
+            return [[headers[tab], *self.ROWS[tab]]]
+        reader.batch = batch
+        return reader
+
+    def test_all_tabs_present_reads_as_before(self):
+        counts, receipts, adjustments, problems = self.reader().approved_records()
+        self.assertEqual((len(counts), len(receipts), adjustments, problems), (1, 1, [], []))
+
+    def test_one_missing_tab_only_affects_itself(self):
+        counts, receipts, adjustments, problems = self.reader(missing={"Adjustments & Reships"}).approved_records()
+        self.assertEqual((len(counts), len(receipts), adjustments), (1, 1, []))
+        self.assertEqual(problems, ["Adjustments & Reships tab not found; its rows are not counted, "
+                                    "so balances can't be verified."])
+
+    def test_missing_approval_column_is_named(self):
+        receipts = [name for name in self.HEADERS["Receipts"] if name != "Approval Status"]
+        _, rows, _, problems = self.reader(headers={"Receipts": receipts}).approved_records()
+        self.assertEqual(rows, [])
+        self.assertEqual(problems, ["Receipts tab is missing column(s): Approval Status; its rows are not "
+                                    "counted, so balances can't be verified."])
+
+    def test_manual_counts_may_be_missing_only_with_private_baselines(self):
+        *_, problems = self.reader(missing={"Manual Counts"}).approved_records(private_counts=True)
+        self.assertEqual(problems, [])
+        *_, problems = self.reader(missing={"Manual Counts"}).approved_records()
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("Manual Counts tab not found"))
+
+    def test_missing_receipts_tab_means_no_sku_is_verified(self):
+        reader = self.reader(missing={"Receipts"})
+        reader.daily_sales = lambda: []
+        ledger_sources._cache.clear()
+        with patch("ledger_sources.SheetReader", return_value=reader), patch.dict("os.environ", {}, clear=True), \
+                patch("ledger.approval_status", return_value="APPROVED"):
+            result = ledger_sources.calculate_client("muravai", "sheet", {})
+        ledger_sources._cache.clear()
+        self.assertEqual(result["source_errors"], ["Receipts tab not found; its rows are not counted, "
+                                                   "so balances can't be verified."])
         mur001 = next(row for row in result["skus"] if row["sku"] == "MUR001")
         self.assertEqual((mur001["calculated"], mur001["status"]), (100, "REVIEW"))
         self.assertFalse([row["sku"] for row in result["skus"] if row["status"] == "VERIFIED"])
