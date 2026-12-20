@@ -23,7 +23,7 @@ Say in one line: what kind of change it is, its size, and why.
 | Automation | a scheduled task: sheet sync, catch net, EOD drafts, Orlando follow-ups, forecasts | Section 4 below |
 | Ops rule | a reply rule, CANNOT-DO item, confidentiality item, report format | Section 3 below: change the one place it lives |
 | Ops script | `mur.py`, `murfc.py`, `shipday.py`, `lv.py` | Treat like app code: plan, test against a known day, prove it |
-| Sheet layout | a new tab, column or row structure in a client Sheet | Needs Gly's yes (Section 6); client Sheets are read-only to the app |
+| Sheet layout | a new tab, column or row structure in a client Sheet | Needs Gly's yes (Section 7); client Sheets are read-only to the app |
 
 | Size | ShipMode examples | What is required |
 |---|---|---|
@@ -78,7 +78,7 @@ After the change, prove it (all four, with evidence):
 1. The task exists with the right schedule. 2. It is switched on. 3. It has run at its next slot.
 4. It left its output: the draft, the Sheet row read back, or the post. Until all four are seen, it is NOT VERIFIED.
 
-Each automation gets a watcher note (Section 8).
+Each automation gets a watcher note (Section 9).
 
 ## 5. Prove it runs
 
@@ -98,13 +98,24 @@ Never say done, fixed, sent, updated or live without having seen it. Report two 
 Tests: `python -B -m unittest discover -p 'test_*.py'` from the repo root. Before your change, run them once
 and write down what already fails, so you never blame or hide a failure that was there before.
 
-## 6. Needs Gly's yes, every time
+## 6. Sent means final (Gly, 2026-12-20)
+
+Anything ShipMode sends (a report, a number, a status, a date, an answer to a client, Orlando or Carlos)
+means we are sure of it. So:
+- Accuracy comes before speed. Answer when every claim is checked, not as fast as possible.
+- Nothing already sent is ever edited, recalculated or replaced in place: past EOD reports, approved counts,
+  forecasts, client answers. A late fact goes in the next report or a new message that says what changed.
+- Any system that rebuilds a past report must reproduce what was sent, not overwrite it.
+
+## 7. Needs Gly's yes, every time
 
 Ask with the exact action, target and count, and how it would be undone. A yes to something else,
 or from an earlier day, does not count. If a safety check blocks you, stop and tell Gly. Never go around it.
 
 - Sending anything to a client, Orlando, Carlos or a Slack channel (prefer a draft Gly sends).
-- Writing to a client Sheet, or changing its layout.
+- Writing to a client Sheet, or changing its layout. One standing exception (Gly, 2026-12-20): the ops
+  assistant writes Muravai receiving updates directly to the Muravai sheet, always reading the target row
+  before writing and reading it back after. Layout changes still need her yes.
 - Creating, changing, pausing or deleting a scheduled task.
 - Merging to `staging` or `main`, changing Render settings, or anything that changes the live site.
 - Turning on any write flag (`APP_EXTERNAL_WRITES_ENABLED`, live webhooks, inventory writes).
@@ -114,7 +125,7 @@ or from an earlier day, does not count. If a safety check blocks you, stop and t
 When a draft replaces an older one, start the message to Gly with **DELETE: <where> draft about <topic>**,
 and create the new draft in the same turn.
 
-## 7. Fixing what broke
+## 8. Fixing what broke
 
 1. Say what is wrong, since when, and what changed (a new month, a holiday, an expired key, a task created late, a renamed tab).
 2. Reproduce it with the real data. 3. Compare with a case that works. 4. Name the cause with evidence.
@@ -123,7 +134,7 @@ and create the new draft in the same turn.
 
 Never adjust a number, hide an error or skip a test to make it look fixed. After two failed fixes, stop and tell Gly.
 
-## 8. Memory: learn once
+## 9. Memory: learn once
 
 | What | Where |
 |---|---|
@@ -135,7 +146,7 @@ Never adjust a number, hide an error or skip a test to make it look fixed. After
 A mistake that happens twice becomes an automatic check: a test, a catch-net check or a hook.
 Notes go stale: check that a file, task or status is still true before relying on it.
 
-## 9. Review before merge
+## 10. Review before merge
 
 Codex reviews the diff independently (`FACTORY_WORKFLOW.md` section 6). Also check:
 a rule written twice; secrets or client data in code, logs, tests or PR text; sign-in on every route;
@@ -143,7 +154,7 @@ errors that turn into zero or an empty list; a job that could run twice or two p
 ET dates, month ends and weekends; tests that cannot fail; files changed that were not in the plan.
 First line of a review: SHIP, SHIP WITH NOTES, or BLOCKED.
 
-## 10. Talking to Gly
+## 11. Talking to Gly
 
 Lead with the result: done, blocked, or needs you. Plain words, short. One question at a time, with your
 recommended answer. Never choose for her (days, wording, which PO). Bad news early. End with what is next.
