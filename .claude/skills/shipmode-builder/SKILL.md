@@ -28,8 +28,8 @@ Say in one line: what kind of change it is, its size, and why.
 | Size | ShipMode examples | What is required |
 |---|---|---|
 | Small | wording on a page, a typo in a report format, a comment | Say the change, make it, prove it (Section 5) |
-| Medium | a bug fix, one new figure on an existing page, retiming a task | One message to Gly: goal, files or tasks touched, risks, test, undo. Wait for her yes |
-| Full | a new page or tool, any inventory or forecast calculation, anything a client receives, sign-in, a new automation | Discovery one question at a time (with your recommended answer), then a full plan (pack Section 2 and template B), then Gly's yes |
+| Medium | a bug fix, one new figure on an existing page, retiming a task | One message to Gly: goal, files or tasks touched, risks, test, undo. Wait for her yes. App changes: post the plan on the Issue and build; a clean Codex review stands in for her yes (Gly, 2026-12-20) |
+| Full | a new page or tool, any inventory or forecast calculation, anything a client receives, sign-in, a new automation | Discovery one question at a time (with your recommended answer), then a full plan (pack Section 2 and template B), then Gly's yes. App changes: a clean Codex review stands in for her yes, unless the plan holds a business decision or changes what a client receives, sign-in or sending (Gly, 2026-12-20) |
 
 If unsure, pick the larger size. Anything a client receives, or any number a client sees, is Full.
 
@@ -123,7 +123,9 @@ or from an earlier day, does not count. If a safety check blocks you, stop and t
   assistant writes Muravai receiving updates directly to the Muravai sheet, always reading the target row
   before writing and reading it back after. Layout changes still need her yes.
 - Creating, changing, pausing or deleting a scheduled task.
-- Merging to `staging` or `main`, changing Render settings, or anything that changes the live site.
+- Merging to `main`, changing Render settings, or anything that changes the live site. Merging an app PR
+  to `staging` is pre-approved once Codex has no open findings and the full suite passes (Gly, 2026-12-20);
+  any other `staging` merge still needs her yes.
 - Turning on any write flag (`APP_EXTERNAL_WRITES_ENABLED`, live webhooks, inventory writes).
 - Deleting or overwriting any file, row, draft or record.
 - Anything in ShipSidekick beyond reading (GET only).
