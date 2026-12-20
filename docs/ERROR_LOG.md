@@ -1,0 +1,33 @@
+# Build error log
+
+Code and build mistakes in this repo, one entry per real mistake, added the day it is fixed.
+Read the entries that match before similar work. A mistake that repeats becomes an automatic check.
+Daily ops mistakes go in the private `LESSONS.md`, never here: this repo is public.
+
+Template:
+
+```
+[number]. [short title] ([date])
+What happened:
+Root cause:
+Guard now in place:
+Check before:
+```
+
+1. Website work reported without saying it was not live (2026-12-16)
+What happened: features were merged to staging, but the live Inventory page stayed empty because Render had no Sheets or ShipSidekick settings.
+Root cause: "built" and "live" were not told apart, and the live page was not checked.
+Guard now in place: `shipmode-builder` skill Section 5 requires naming which stage is true and listing missing Render settings.
+Check before: open the live page before saying anything about it.
+
+2. Setup value broke the live sign-in (2026-12-16)
+What happened: a pasted password hash with a stray space caused a 500 error after sign-in.
+Root cause: setup instructions did not warn about spaces or quotes, and the code did not trim them.
+Guard now in place: sign-in accepts a plain password and trims input (PR #61); `/signin-check` reports which part failed.
+Check before: when giving a setup value, say "no spaces or quotes before or after".
+
+3. Real credentials nearly committed to the public repo (2026-12-16)
+What happened: a real username and password were about to go into a test and a public Issue. A safety check blocked it.
+Root cause: test values were copied from the live setup.
+Guard now in place: tests and Issues use dummy values only (`shipmode-builder` skill, top of file).
+Check before: search the diff for keys, passwords and usernames before every push.

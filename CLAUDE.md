@@ -1,5 +1,8 @@
 # ShipMode project guidance
 
+Before changing anything (app, automation, ops rule, script or sheet layout), follow `.claude/skills/shipmode-builder/SKILL.md`.
+`docs/reference/BUILD_RULES_PACK.md` is reference only.
+
 Required workflow: `FACTORY_WORKFLOW.md` (Issues, approved plans, checkpoints, independent review).
 Read `docs/V1_PLAN.md`, `SHIPMODE_CLAUDE_BLUEPRINT.md`, `BRAND.md`, and the client rules in `docs/clients/` before editing.
 
