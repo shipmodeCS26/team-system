@@ -145,7 +145,8 @@ class SourceInputTests(unittest.TestCase):
                   {"Count Date": "09/03/2026", "SKU": "MUR001", "Count Quantity": "9,423",
                    "Count Type": "PHYSICAL CLOSING COUNT", "Approved By": "Carlos", "Approval Status": "APPROVED"}]
         with patch.dict("os.environ", {}, clear=True):
-            baselines, _ = ledger_sources.build_inputs("muravai", counts, [], [])
+            baselines, _, problems = ledger_sources.build_inputs("muravai", counts, [], [])
+        self.assertEqual(problems, [])
         self.assertEqual((baselines["MUR001"].quantity, baselines["MUR001"].timing), (9423, ledger.AFTER))
 
     def test_unapproved_rows_are_ignored(self):
@@ -191,6 +192,74 @@ class SourceInputTests(unittest.TestCase):
         reader.batch = MagicMock(return_value=[[["Tracking Code", "Created Date"]]])
         with self.assertRaises(ledger_sources.SourceError):
             reader.daily_sales()
+
+
+class MalformedRowTests(unittest.TestCase):
+    """Issue #73: an approved row that can't be read is named and holds the balance, never dropped."""
+    def receipt(self, row=5, **change):
+        record = {"Receipt Date": "09/02/2026", "SKU": "MUR001", "Quantity": "1,200", "PO / Tracking": "PO1",
+                  "Approved By": "Carlos", "Approval Status": "APPROVED", "_row": row}
+        record.update(change)
+        return record
+
+    def inputs(self, receipts=(), adjustments=(), counts=()):
+        with patch.dict("os.environ", {}, clear=True):
+            return ledger_sources.build_inputs("muravai", list(counts), list(receipts), list(adjustments),
+                                               skus={"MUR001"})
+
+    def test_good_receipt_is_counted_as_before(self):
+        _, movements, problems = self.inputs([self.receipt()])
+        self.assertEqual(problems, [])
+        self.assertEqual([(m.sku, m.quantity, m.day) for m in movements], [("MUR001", 1200, date(2026, 9, 2))])
+
+    def test_each_malformed_receipt_is_named_by_tab_and_row(self):
+        cases = {
+            "Receipts row 7: Receipt Date '' is blank or can't be read.": self.receipt(7, **{"Receipt Date": ""}),
+            "Receipts row 8: Receipt Date 'soon' is blank or can't be read.": self.receipt(8, **{"Receipt Date": "soon"}),
+            "Receipts row 9: Quantity 'abc' is not a whole number.": self.receipt(9, Quantity="abc"),
+            "Receipts row 10: Quantity '12.7' is not a whole number.": self.receipt(10, Quantity="12.7"),
+            "Receipts row 11: SKU is blank.": self.receipt(11, SKU=""),
+            "Receipts row 12: SKU MUR999 is not in this client's rules.": self.receipt(12, SKU="MUR999"),
+        }
+        for message, record in cases.items():
+            _, movements, problems = self.inputs([record])
+            self.assertEqual((problems, movements), ([message], []), message)
+
+    def test_malformed_count_and_adjustment_are_named(self):
+        count = {"Count Date": "09/01/2026", "SKU": "MUR001", "Count Quantity": "", "_row": 4,
+                 "Count Type": "PHYSICAL OPENING COUNT", "Approved By": "Carlos", "Approval Status": "APPROVED"}
+        adjustment = {"Effective Date": "", "SKU": "MUR001", "Quantity Delta": "(5)", "_row": 3,
+                      "Approved By": "Carlos", "Approval Status": "APPROVED"}
+        baselines, _, problems = self.inputs(adjustments=[adjustment], counts=[count])
+        self.assertNotIn("MUR001", baselines)
+        self.assertEqual(problems, ["Manual Counts row 4: Count Quantity '' is not a whole number.",
+                                    "Adjustments & Reships row 3: Effective Date '' is blank or can't be read."])
+
+    def test_negative_and_comma_quantities_still_parse(self):
+        self.assertEqual(ledger_sources.whole_number("1,200"), 1200)
+        self.assertEqual(ledger_sources.whole_number("(5)"), -5)
+        self.assertIsNone(ledger_sources.whole_number("12.7"))
+
+    def test_sheet_rows_keep_their_physical_row_number(self):
+        records = ledger_sources._records([["SKU", "Quantity"], ["A", "1"], ["", ""], ["B", "2"]])
+        self.assertEqual([(r["SKU"], r["_row"]) for r in records], [("A", 2), ("B", 4)])
+
+    def test_a_problem_holds_every_sku_of_the_client(self):
+        reader = MagicMock()
+        reader.daily_sales.return_value = []
+        count = {"Count Date": "09/01/2026", "SKU": "MUR001", "Count Quantity": "100", "_row": 2,
+                 "Count Type": "PHYSICAL CLOSING COUNT", "Approved By": "Carlos", "Approval Status": "APPROVED"}
+        reader.approved_records.return_value = ([count], [self.receipt(6, Quantity="12.7")], [])
+        ledger_sources._cache.clear()
+        # Rules count as approved here so the only thing that can hold MUR001 is the bad receipt row.
+        with patch("ledger_sources.SheetReader", return_value=reader), patch.dict("os.environ", {}, clear=True), \
+                patch("ledger.approval_status", return_value="APPROVED"):
+            result = ledger_sources.calculate_client("muravai", "sheet", {})
+        ledger_sources._cache.clear()
+        self.assertEqual(result["source_errors"], ["Receipts row 6: Quantity '12.7' is not a whole number."])
+        mur001 = next(row for row in result["skus"] if row["sku"] == "MUR001")
+        self.assertEqual((mur001["calculated"], mur001["status"]), (100, "REVIEW"))
+        self.assertFalse([row["sku"] for row in result["skus"] if row["status"] == "VERIFIED"])
 
 
 class CalculatedApiTests(unittest.TestCase):
