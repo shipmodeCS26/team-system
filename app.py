@@ -8,7 +8,7 @@ import io
 import json
 import os
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
 from zoneinfo import ZoneInfo
 
@@ -40,6 +40,7 @@ import clarifications
 import daily_orders
 import order_check
 import ssk_check
+import ssk_sales
 import ssk_source
 
 app = Flask(__name__)
@@ -636,6 +637,36 @@ def calculated_inventory():
                 "as_of": utcnow().isoformat(), "writes": "disabled"}
     except (ValueError, KeyError, json.JSONDecodeError):
         return jsonify(error="Inventory configuration is invalid or incomplete."), 503
+
+
+@app.get("/api/inventory/sales-parity")
+@protected
+def sales_parity():
+    """#100: compares ShipSidekick-derived daily usage with the Sheet's Daily Sales for one client, for
+    the days both cover, so a client can be checked before switching to ShipSidekick. Read-only."""
+    selected = request.args.get("client_id", "")
+    if selected not in {client["id"] for client in CLIENTS}:
+        return jsonify(error="Choose one client."), 400
+    rules = client_rules.package(selected)
+    if rules is None:
+        return jsonify(error="No inventory rules are defined for this client yet."), 409
+    if not ssk_source.enabled():
+        return jsonify(error=ssk_source.ERRORS["not_configured"]), 503
+    loaded, reason = daily_sales_rows(selected)
+    if loaded is None:
+        return jsonify(error=reason), 503
+    today = datetime.now(ssk_sales.ET).date()
+    start = today - timedelta(days=ssk_sales.DEFAULT_DAYS)
+    try:
+        sales = ssk_sales.snapshot(selected, start, rules.organization)
+    except ssk_source.SourceError as error:
+        status = 202 if error.code == "loading" else 503
+        return jsonify(error=ssk_sales.message(error.code), loading=error.code == "loading"), status
+    rows, numbers = loaded
+    sheet = eod.build_eod(rows, rules, numbers) if rows else {}
+    ssk = eod.build_eod(sales["rows"], rules) if sales["rows"] else {}
+    return {"client_id": selected, "read_at": sales["read_at"],
+            **ssk_sales.parity(sheet, ssk, sales["covered"], rules.skus)}
 
 
 @app.get("/api/shopify/sku-check")

@@ -41,6 +41,14 @@ shows, until the two match every day for two weeks (shadow mode).
   - Rollback: set `INVENTORY_ESTIMATES_ENABLED=false` or remove the entry; nothing is stored, so the next request returns "No approved count" again.
   - Real values live only in private Render settings, never in Git.
 
+- `INVENTORY_SALES_SOURCE_JSON` (default: every client uses its Sheet) — issue #100, daily usage read-only from ShipSidekick instead of a pasted Daily Sales tab: `{"client-x": "ssk"}`. Needs `SSK_API_ENABLED=true` and the client's key.
+  - Only `GET /shipments` is sent, one date window at a time (`dateRange[from]=W`, `dateRange[to]=W+1`). An Eastern day counts as covered only when its window and the next were read in full, so the result holds whether ShipSidekick reads those dates in UTC or in the store's own time zone. A cut-off, refused or unfiltered window fails the whole read, and the client shows a named source problem with no number.
+  - The read starts at the earliest approved count (or estimate, when enabled) and never goes further back than `SSK_SALES_MAX_DAYS` (default 90). Without a count, it starts 30 days back. Covered days with no shipments count as zero activity proven by ShipSidekick.
+  - Pack SKUs (for example `…X3`) convert only through the client's rule package. A pack SKU with no rule is an unknown item, so the day is REVIEW and its usage is never guessed. Pack rules are a Carlos change.
+  - The origin address is not read (no verified field name), so origin splits are not checked on this path.
+  - `GET /api/inventory/sales-parity?client_id=` compares ShipSidekick usage with the Sheet's Daily Sales per day and SKU, read-only. Use it before switching a client.
+  - Rollback: remove the client from `INVENTORY_SALES_SOURCE_JSON`.
+
 ## Client status
 
 | Client | Rules | Approved count | Blocking |
