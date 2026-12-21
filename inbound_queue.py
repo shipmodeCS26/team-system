@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 
 import inbound_policy
+import receipt_evidence
 from incoming import _says_received
 from ledger_sources import parse_day
 
@@ -88,7 +89,8 @@ def _item(cid: str, name: str, key: str, po: str, tracking: str, lines: list[dic
             "products": sorted({line.get("product", "") for line in lines if line.get("product")}),
             "eta": min(days).isoformat() if days else None,
             "owner": inbound_policy.owner_for(policy["owner"], cid),
-            "confirmation_request": NOT_RECORDED, "acknowledgement": NOT_RECORDED, "receipt_evidence": NOT_RECORDED,
+            "confirmation_request": NOT_RECORDED, "acknowledgement": NOT_RECORDED,
+            "receipt_evidence": receipt_evidence.summarize(lines),  # #85 B0: Sheet facts only, never closes
             "sheet_claims": _claims(lines)}
     item.update(schedule(min(days) if days else None, today, policy))
     if days and unreadable:

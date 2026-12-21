@@ -94,8 +94,8 @@ class IdentityTests(unittest.TestCase):
         item = self.items([shipment([line(2, tracking="TRACK-A", eta="12/18/2026", status="Delivered")])])[0]
         self.assertEqual(item["state"], "PAST_ETA")
         self.assertIn("not verified receipt evidence", item["sheet_claims"][0])
-        self.assertEqual((item["confirmation_request"], item["acknowledgement"], item["receipt_evidence"]),
-                         (q.NOT_RECORDED,) * 3)
+        self.assertEqual((item["confirmation_request"], item["acknowledgement"]), (q.NOT_RECORDED,) * 2)
+        self.assertEqual(item["receipt_evidence"]["state"], "NONE")  # #85 B0: a status word is not evidence
 
 
 class ReviewFixTests(unittest.TestCase):

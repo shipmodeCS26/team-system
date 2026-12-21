@@ -293,6 +293,12 @@ function section(name){
   render();
   if(name==="inventory"){loadInventory();loadRegistry();loadInbound()}
 }
+function evidenceText(e){
+  // #85 B0: receiving facts the Sheet shows. Never "verified": SHEET_COMPLETE is complete on the Sheet only.
+  if(!e)return "";
+  const head={NONE:"Receiving facts: none on the Sheet",PARTIAL:"Receiving facts: partial",BOX_SHORT:"Receiving facts: boxes short",SHEET_COMPLETE:"Receiving facts: complete on the Sheet, not verified"}[e.state]||e.state;
+  return `<small class="${e.state==="SHEET_COMPLETE"?"":"finding"}">${esc(head)}</small>`+e.missing.slice(0,5).map(m=>`<small>${esc(m)}</small>`).join("");
+}
 async function loadInbound(){
   // #85 A0: a proposal from the current Incoming Stocks reads. Nothing is sent, requested or closed.
   const names={UPCOMING:"Upcoming",REVIEW_DUE:"Review due",PAST_ETA:"Past expected date",BLOCKED:"Blocked",COLLISION_REVIEW:"Possible duplicate"};
@@ -300,7 +306,7 @@ async function loadInbound(){
   try{
     const q=await api("/api/inbound/queue?client_id="+encodeURIComponent(request));
     if(request!==state.client)return;
-    $("inbound-rows").innerHTML=q.items.length?q.items.map(i=>`<tr><td><strong>${esc(i.client_name)}</strong>${i.provisional?"<small>Provisional row</small>":""}</td><td>${esc(i.po||"PO missing")}<small>${esc(i.tracking||"No tracking number")} · Sheet row ${esc(i.rows.join(", "))}</small></td><td>${esc(i.eta||"—")}</td><td>${esc(i.review_on||"—")}${i.dates_note?`<small class="finding">${esc(i.dates_note)}</small>`:""}</td><td><span class="badge${["PAST_ETA","BLOCKED","COLLISION_REVIEW"].includes(i.state)?" watch":""}">${esc(names[i.state]||i.state)}</span>${i.past_eta&&i.state!=="PAST_ETA"?"<small>Past expected date</small>":""}</td><td>${esc(i.owner==="UNSET"?"Owner not set":i.owner==="ERROR"?"Owner setting invalid":i.owner)}<small>${esc(typeof i.escalation==="number"?"Escalation level "+i.escalation:i.escalation||"")}</small></td><td>${i.reasons.concat(i.sheet_claims).map(r=>`<small>${esc(r)}</small>`).join("")}</td></tr>`).join(""):'<tr><td colspan="7" class="empty-cell"><strong>No open incoming rows were read</strong>See the source notes above; a client that could not be read is not "nothing due".</td></tr>';
+    $("inbound-rows").innerHTML=q.items.length?q.items.map(i=>`<tr><td><strong>${esc(i.client_name)}</strong>${i.provisional?"<small>Provisional row</small>":""}</td><td>${esc(i.po||"PO missing")}<small>${esc(i.tracking||"No tracking number")} · Sheet row ${esc(i.rows.join(", "))}</small></td><td>${esc(i.eta||"—")}</td><td>${esc(i.review_on||"—")}${i.dates_note?`<small class="finding">${esc(i.dates_note)}</small>`:""}</td><td><span class="badge${["PAST_ETA","BLOCKED","COLLISION_REVIEW"].includes(i.state)?" watch":""}">${esc(names[i.state]||i.state)}</span>${i.past_eta&&i.state!=="PAST_ETA"?"<small>Past expected date</small>":""}</td><td>${esc(i.owner==="UNSET"?"Owner not set":i.owner==="ERROR"?"Owner setting invalid":i.owner)}<small>${esc(typeof i.escalation==="number"?"Escalation level "+i.escalation:i.escalation||"")}</small></td><td>${i.reasons.concat(i.sheet_claims).map(r=>`<small>${esc(r)}</small>`).join("")}${evidenceText(i.receipt_evidence)}</td></tr>`).join(""):'<tr><td colspan="7" class="empty-cell"><strong>No open incoming rows were read</strong>See the source notes above; a client that could not be read is not "nothing due".</td></tr>';
     const gaps=q.sources.filter(s=>s.state!=="READ").map(s=>`${clientName(s.client_id)}: ${s.state==="SOURCE_GAP"?"not read":"old read"} — ${s.reason}`);
     const read=q.sources.filter(s=>s.source_read_at).map(s=>`${clientName(s.client_id)} read ${date(s.source_read_at,true)}`);
     const policies=Object.entries(q.policies).filter(([,p])=>p.state!=="SET").map(([k,p])=>p.error||`${{holidays:"Holiday calendar",owner:"Owner",escalation:"Escalation",max_age:"Source age limit"}[k]} not set`);
