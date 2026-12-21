@@ -47,6 +47,15 @@ class FreezeTests(unittest.TestCase):
         with self.assertRaises(rp.PackageError):
             package_for(report_text="some other report")
 
+    def test_a_package_too_large_to_verify_is_never_offered(self):
+        big = [dict(csv_for("puravita")[0], **{"Tracking Code": f"T{i:07d}", "Created Date": "1/1/20",
+                                               "Items": "x" * 400}) for i in range(9000)]
+        with self.assertRaises(rp.PackageError) as error:
+            package_for(rows=big)
+        self.assertIn("too large", str(error.exception))
+        fits = package_for(rows=big[:6000])
+        self.assertLess(len(json.dumps({"client_id": "puravita", "package": fits}).encode()), rp.MAX_BYTES)
+
     def test_unknown_code_version_is_never_match(self):
         with patch.dict(os.environ, {}, clear=True):
             package = package_for()

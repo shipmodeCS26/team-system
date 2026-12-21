@@ -142,7 +142,7 @@ async function openEodReport(noShipments=false,fromToggle=false){
     state.eodPackageUrl=result.diagnostic_package?URL.createObjectURL(new Blob([JSON.stringify(result.diagnostic_package,null,1)],{type:"application/json"})):null;
     $("eod-package").hidden=!state.eodPackageUrl;if(state.eodPackageUrl){$("eod-package").href=state.eodPackageUrl;$("eod-package").download=`${client}-eod-diagnostic-${r.as_of||"undated"}.json`.replace(/[^A-Za-z0-9._-]+/g,"-");}
     $("eod-text").value=r.text;
-    $("eod-read-at").textContent=`Built from the Sheet as read ${result.sheet_read_at?date(result.sheet_read_at,true):"just now"}.`;
+    $("eod-read-at").textContent=`Built from the Sheet as read ${result.sheet_read_at?date(result.sheet_read_at,true):"just now"}.`+(result.diagnostic_package_error?` No diagnostic package: ${result.diagnostic_package_error}`:"");
     if(!$("eod-dialog").open)$("eod-dialog").showModal();
   }catch(error){
     // A failed confirmation leaves the earlier, unconfirmed report on screen: the box must say so too.

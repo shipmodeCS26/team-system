@@ -20,7 +20,10 @@ from eod_check import check as eod_check
 from eod_report import build_report
 
 SCHEMA = "shipmode.eod-diagnostic/1"
-MAX_BYTES = 2 * 1024 * 1024
+# The verify request limit, kept under the app's 5 MiB request cap. freeze() refuses to offer a package
+# that could not be sent back within it (Codex review on #87).
+MAX_BYTES = 4 * 1024 * 1024
+REQUEST_OVERHEAD = 1024  # the {"client_id": ..., "package": ...} wrapper
 LABEL = ("Optional diagnostic export. Not an official or sent record; its checksum only catches "
          "accidental changes and does not prove who made the file or what was sent.")
 # Only the Dashboard fields build_report and eod_check read. The Sheet link (it holds the private
@@ -98,6 +101,8 @@ def freeze(client_id, client_name, source, shipments, *, csv_name="", row_number
                "rule_status": client_rules.approval_status(rules), "code_version": code_version(),
                "generated_at": datetime.now(timezone.utc).isoformat(), "report_sha256": _sha(text)}
     package["checksum"] = _checksum(package)
+    if len(json.dumps({"client_id": client_id, "package": package}).encode()) + REQUEST_OVERHEAD > MAX_BYTES:
+        raise PackageError("This report's inputs are too large to compare later, so no diagnostic package is offered.")
     return package
 
 
