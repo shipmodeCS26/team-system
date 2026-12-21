@@ -137,6 +137,10 @@ async function openEodReport(noShipments=false,fromToggle=false){
     state.eodAsOf=r.as_of;  // a confirmation is sent with the date it was made for
     $("eod-no-shipments").checked=Boolean(r.check.no_shipments_confirmed);
     $("eod-image").src=result.image;$("eod-download").href=result.image;$("eod-download").download=result.draft.attach;
+    // #81: optional local export for later comparison. Not a sent record; nothing is saved by the app.
+    if(state.eodPackageUrl)URL.revokeObjectURL(state.eodPackageUrl);
+    state.eodPackageUrl=result.diagnostic_package?URL.createObjectURL(new Blob([JSON.stringify(result.diagnostic_package,null,1)],{type:"application/json"})):null;
+    $("eod-package").hidden=!state.eodPackageUrl;if(state.eodPackageUrl){$("eod-package").href=state.eodPackageUrl;$("eod-package").download=`${client}-eod-diagnostic-${r.as_of||"undated"}.json`.replace(/[^A-Za-z0-9._-]+/g,"-");}
     $("eod-text").value=r.text;
     $("eod-read-at").textContent=`Built from the Sheet as read ${result.sheet_read_at?date(result.sheet_read_at,true):"just now"}.`;
     if(!$("eod-dialog").open)$("eod-dialog").showModal();

@@ -20,6 +20,7 @@ from daily_update import build_update
 from dashboard_image import render_png
 from eod_check import check as eod_check
 from eod_report import build_report
+import report_package
 from slack_draft import draft as slack_draft
 import eod
 import ledger_sources
@@ -493,15 +494,47 @@ def eod_report():
     result = eod_check(selected, source, rows, csv_name=label, missing_reason=missing or "",
                        row_numbers=numbers, columns=columns,
                        no_shipments_confirmed=confirmed and not stale_confirmation)
+    extra_reasons = []
     if stale_confirmation:
-        result["reasons"].append(f"'No shipments confirmed' was for {body.get('as_of') or 'another date'}; "
-                                 f"the Sheet is now as of {source.get('as_of') or 'an unknown date'}. Confirm again.")
-    report = build_report(selected, names[selected], source, result,
-                          None if extra.get("error") else extra, extra.get("error"),
+        extra_reasons.append(f"'No shipments confirmed' was for {body.get('as_of') or 'another date'}; "
+                             f"the Sheet is now as of {source.get('as_of') or 'an unknown date'}. Confirm again.")
+    result["reasons"] += extra_reasons
+    incoming = None if extra.get("error") else extra
+    report = build_report(selected, names[selected], source, result, incoming, extra.get("error"),
                           incoming_backdated=report_day != today)
     image = base64.b64encode(render_png(names[selected], source, report["status"])).decode()
+    try:
+        # #81: optional diagnostic export of exactly these inputs. Never stored, never a sent record.
+        package = report_package.freeze(
+            selected, names[selected], source, rows, csv_name=label, row_numbers=numbers, columns=columns,
+            missing_reason=missing or "", no_shipments_confirmed=confirmed and not stale_confirmation,
+            extra_reasons=extra_reasons, incoming=incoming, incoming_error=extra.get("error"),
+            incoming_backdated=report_day != today, report_text=report["text"])
+        package_error = None
+    except report_package.PackageError as error:
+        package, package_error = None, str(error)
     return {"report": report, "draft": slack_draft(selected, report), "image": f"data:image/png;base64,{image}",
-            "sheet_read_at": source.get("fetched_at"), "writes": "disabled"}
+            "sheet_read_at": source.get("fetched_at"), "writes": "disabled",
+            "diagnostic_package": package, "diagnostic_package_error": package_error}
+
+
+@app.post("/api/eod-report/verify")
+@csrf_checked
+def eod_report_verify():
+    """#81: compare an optional diagnostic package with a re-run under the current code and rules.
+    Reads no Sheet, stores nothing, writes nothing, and never logs the package."""
+    if request.content_length and request.content_length > report_package.MAX_BYTES:
+        return jsonify(error="The diagnostic package is too large."), 400
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error="Send the client and the diagnostic package as a JSON object."), 400
+    names = {client["id"]: client["name"] for client in CLIENTS}
+    if body.get("client_id") not in names:
+        return jsonify(error="Choose one client."), 400
+    try:
+        return {"verification": report_package.verify(body.get("package"), body["client_id"]), "writes": "disabled"}
+    except report_package.PackageError as error:
+        return jsonify(error=str(error)), 400
 
 
 @app.get("/api/inventory/calculated")
