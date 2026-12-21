@@ -422,13 +422,13 @@ def inbound_queue_view():
     if selected != "all" and registry.get(selected) is None:
         return jsonify(error="Unknown client."), 400
     ids = registry.ids() if selected == "all" else [selected]
+    today = datetime.now(ZoneInfo("America/New_York")).date()
     try:
-        sources = read_incoming(ids, datetime.now(ZoneInfo("America/New_York")).date())
+        sources = read_incoming(ids, today)
     except (ValueError, KeyError, json.JSONDecodeError):
         return jsonify(error="Inventory configuration is invalid or incomplete."), 503
     names = {client.id: client.name for client in registry.ROSTER}
-    queue = inbound_queue.build_queue(sources, names, datetime.now(ZoneInfo("America/New_York")).date(),
-                                      inbound_policy.load())
+    queue = inbound_queue.build_queue(sources, names, today, inbound_policy.load())
     return {**queue, "as_of": utcnow().isoformat(), "writes": "disabled", "sends": "none",
             "access": "Owner-only view: one shared sign-in sees every client."}
 

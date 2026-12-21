@@ -98,6 +98,42 @@ class IdentityTests(unittest.TestCase):
                          (q.NOT_RECORDED,) * 3)
 
 
+class ReviewFixTests(unittest.TestCase):
+    """Findings from the independent review of PR #93's first head."""
+
+    def items(self, lines):
+        return q.items_for("onset", "Onset", [shipment(lines)], MON, POLICY)
+
+    def test_an_absurd_date_is_unreadable_not_a_crash(self):
+        item = self.items([line(2, tracking="TRACK-A", eta="1/1/0001")])[0]
+        self.assertEqual(item["state"], "BLOCKED")
+
+    def test_a_row_without_a_readable_eta_is_named_and_differing_etas_are_noted(self):
+        item = self.items([line(2, tracking="TRACK-A", eta="12/30/2026"),
+                           line(3, tracking="TRACK-A", product="Other", sku="SKU-2", eta="soon"),
+                           line(4, tracking="TRACK-A", product="Third", sku="SKU-3", eta="12/31/2026")])[0]
+        self.assertIn("No readable expected date on Sheet row 3.", item["reasons"])
+        self.assertIn("Rows have different expected dates; the earliest is used.", item["reasons"])
+        self.assertEqual(item["eta"], "2026-12-30")
+
+    def test_a_late_possible_duplicate_sorts_with_late_items(self):
+        sources = [{"id": "onset", "available": True, "shipments": [
+            shipment([line(2, tracking="TRACK-A", eta="12/01/2026"), line(3, tracking="TRACK-A", eta="12/01/2026")]),
+            shipment([line(4, tracking="TRACK-B", eta="12/22/2026")])]}]
+        items = q.build_queue(sources, {}, MON, POLICY)["items"]
+        self.assertEqual([i["state"] for i in items], ["COLLISION_REVIEW", "COLLISION_REVIEW", "REVIEW_DUE"])
+        self.assertTrue(items[0]["past_eta"])
+
+    def test_counted_rows_are_reported_as_not_listed(self):
+        sources = [{"id": "onset", "available": True, "shipments": [],
+                    "history": [{"lines": [line(2), line(3)]}]}]
+        self.assertEqual(q.build_queue(sources, {}, MON, POLICY)["sources"][0]["counted_rows_not_listed"], 2)
+
+    def test_a_non_ascii_digit_age_is_a_policy_error(self):
+        with patch.dict("os.environ", {"INBOUND_SOURCE_MAX_AGE_MINUTES": "\u00b2"}, clear=True):
+            self.assertEqual(inbound_policy.max_age_minutes()["state"], "ERROR")
+
+
 class PolicyTests(unittest.TestCase):
     def env(self, **values):
         return patch.dict("os.environ", values, clear=True)

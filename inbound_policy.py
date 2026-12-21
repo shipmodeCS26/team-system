@@ -62,7 +62,7 @@ def max_age_minutes() -> dict:
     raw = os.getenv("INBOUND_SOURCE_MAX_AGE_MINUTES", "").strip()
     if not raw:
         return {"state": UNSET, "error": None}
-    if not raw.isdigit() or int(raw) <= 0:
+    if not (raw.isascii() and raw.isdigit()) or int(raw) <= 0:
         return {"state": ERROR, "error": "INBOUND_SOURCE_MAX_AGE_MINUTES must be a whole number of minutes."}
     return {"state": SET, "minutes": int(raw), "error": None}
 

@@ -72,9 +72,17 @@ def _claims(lines: list[dict]) -> list[str]:
     return []
 
 
+def _eta(line: dict, today: date) -> date | None:
+    """A readable expected date within two years of today; anything else is unreadable, never used."""
+    day = parse_day(line.get("expected_date", ""))
+    return day if day and abs((day - today).days) <= 730 else None
+
+
 def _item(cid: str, name: str, key: str, po: str, tracking: str, lines: list[dict], provisional: bool,
           today: date, policy: dict, blocked: str | None = None, collision: str | None = None) -> dict:
-    days = [day for day in (parse_day(line.get("expected_date", "")) for line in lines) if day]
+    etas = [_eta(line, today) for line in lines]
+    days = [day for day in etas if day]
+    unreadable = [str(line.get("_row")) for line, day in zip(lines, etas) if day is None]
     item = {"client_id": cid, "client_name": name, "key": key, "provisional": provisional, "po": po,
             "tracking": tracking, "rows": [line.get("_row") for line in lines],
             "products": sorted({line.get("product", "") for line in lines if line.get("product")}),
@@ -83,6 +91,11 @@ def _item(cid: str, name: str, key: str, po: str, tracking: str, lines: list[dic
             "confirmation_request": NOT_RECORDED, "acknowledgement": NOT_RECORDED, "receipt_evidence": NOT_RECORDED,
             "sheet_claims": _claims(lines)}
     item.update(schedule(min(days) if days else None, today, policy))
+    if days and unreadable:
+        item["reasons"] = item["reasons"] + ["No readable expected date on Sheet row " + ", ".join(unreadable) + "."]
+    if len(set(days)) > 1:
+        item["reasons"] = item["reasons"] + ["Rows have different expected dates; the earliest is used."]
+    item["past_eta"] = bool(days) and min(days) < today
     if blocked:
         item.update(state=BLOCKED, reasons=[blocked] + item["reasons"])
     elif collision:
@@ -146,10 +159,15 @@ def build_queue(sources: list[dict], names: dict, today: date, policy: dict,
     items, statuses = [], []
     for source in sources:
         cid = source.get("id")
-        statuses.append(source_status(source, now, policy))
+        status = source_status(source, now, policy)
+        # Rows the Sheet marks as included in the latest count are not listed; the count says so.
+        status["counted_rows_not_listed"] = sum(len(group.get("lines", [])) for group in source.get("history", []))
+        statuses.append(status)
         if "error_code" not in source and source.get("available"):
             items += items_for(cid, names.get(cid, cid), source.get("shipments", []), today, policy)
     order = {UPCOMING: 4, REVIEW_DUE: 2, PAST_ETA: 1, BLOCKED: 0, COLLISION_REVIEW: 3}
-    items.sort(key=lambda it: (order.get(it["state"], 5), it.get("eta") or "", it["client_id"], it["key"]))
+    # A blocked or possible-duplicate item that is already late sorts with the late items.
+    items.sort(key=lambda it: (min(order.get(it["state"], 5), 1 if it.get("past_eta") else 5),
+                               it.get("eta") or "", it["client_id"], it["key"]))
     return {"items": items, "sources": statuses,
             "policies": {name: {"state": value["state"], "error": value.get("error")} for name, value in policy.items()}}
