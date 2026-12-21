@@ -142,6 +142,16 @@ class AutoTests(unittest.TestCase):
         self.assertIn("Expected arrival date is missing", item["question"])
         self.assertIn("each box by tracking number", item["need"])
 
+    def test_answered_not_arrived_does_not_close_followup(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-SYN",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Was it received?",
+                                                  status="Answered", shipment="PO-SYN", tracking="TRACK-SYN",
+                                                  answer="Not arrived")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertTrue(any(it["auto"] and it["status"] == "open" for it in result["clients"][0]["needs_answer"]))
+
 
 class SlackTextTests(unittest.TestCase):
     def test_lists_open_items_only(self):
