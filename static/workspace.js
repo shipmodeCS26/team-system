@@ -13,6 +13,8 @@ const carrierName = c => c === "fedex" ? "FedEx" : c.toUpperCase();
 const clientName = id => state.data?.clients.find(c=>c.id===id)?.name || id;
 // #88: a client with no shipment source shows "Not connected", never a zero count.
 const notConnected = id => id!=="all" && (state.data?.not_connected||[]).includes(id);
+// Stores still being read from ShipSidekick (after a restart) must never show as 0 shipments.
+const stillLoading = id => (state.data?.sources||[]).some(s=>s.loading&&(id==="all"||s.client_id===id));
 const exception = r => ["watch","urgent","critical"].includes(r.tier);
 function toast(message){$("toast").textContent=message;$("toast").hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$("toast").hidden=true,5000)}
 function clientRows(){return state.data.shipments.filter(r=>state.client==="all" || r.client_id===state.client)}
@@ -25,10 +27,10 @@ function filtered(){
 function render(){
   if(!state.data)return;
   const rows=clientRows();
-  const off=notConnected(state.client);
-  $("count-exceptions").textContent=off?"—":rows.filter(exception).length;
-  for(const tier of ["watch","urgent","critical"])$("count-"+tier).textContent=off?"—":rows.filter(r=>r.tier===tier).length;
-  $("nav-count").textContent=rows.filter(exception).length;
+  const off=notConnected(state.client), busy=stillLoading(state.client);
+  $("count-exceptions").textContent=off?"—":busy?"…":rows.filter(exception).length;
+  for(const tier of ["watch","urgent","critical"])$("count-"+tier).textContent=off?"—":busy?"…":rows.filter(r=>r.tier===tier).length;
+  $("nav-count").textContent=busy?"…":rows.filter(exception).length;
   document.querySelector('[data-filter="data_gap"]').textContent="Missing data ("+rows.filter(r=>r.tier==="data_gap").length+")";
   document.querySelectorAll("[data-tier]").forEach(el=>{el.classList.toggle("selected",state.filter===el.dataset.tier);el.setAttribute("aria-pressed",state.filter===el.dataset.tier)});
   document.querySelectorAll("[data-filter]").forEach(el=>{el.classList.toggle("active",state.filter===el.dataset.filter);el.setAttribute("aria-pressed",state.filter===el.dataset.filter)});
@@ -37,8 +39,8 @@ function render(){
   const start=(state.page-1)*PAGE_SIZE, page=found.slice(start,start+PAGE_SIZE);
   $("queue-total").textContent=found.length;
   $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?`All ${state.data.clients.length} clients`:clientName(state.client)+(off?" · Not connected: no shipment source yet":"")}`;
-  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(statusNames[r.carrier_status]||r.carrier_status)}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(caseNames[r.case_status]||"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):off?`<tr><td colspan="7" class="empty-cell"><strong>Not connected</strong>${esc(clientName(state.client))} has no shipment source yet, so no count is shown.</td></tr>`:`<tr><td colspan="7" class="empty-cell"><strong>No shipments match this view</strong>${rows.length?"Try another filter, search, or client store.":"Import this client's shipments after live tracking is configured."}</td></tr>`;
-  $("showing").textContent=off?"Not connected":found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${found.length} shipments`:"0 shipments";
+  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(statusNames[r.carrier_status]||r.carrier_status)}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(caseNames[r.case_status]||"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):off?`<tr><td colspan="7" class="empty-cell"><strong>Not connected</strong>${esc(clientName(state.client))} has no shipment source yet, so no count is shown.</td></tr>`:`<tr><td colspan="7" class="empty-cell"><strong>${busy?"Loading shipments from ShipSidekick":"No shipments match this view"}</strong>${busy?"The site restarted, so it is reading every store again. Counts appear here as each store finishes; this page checks every few seconds.":rows.length?"Try another filter, search, or client store.":"Import this client's shipments after live tracking is configured."}</td></tr>`;
+  $("showing").textContent=off?"Not connected":busy&&!found.length?"Loading…":found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${found.length} shipments`:"0 shipments";
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
   $("monitoring-count").textContent=`${rows.filter(r=>r.tier==="monitoring").length} under 5 days · ${rows.filter(r=>r.tier==="delivered").length} delivered`;
   document.querySelectorAll(".selected-client-name").forEach(el=>el.textContent=state.client==="all"?"all clients":clientName(state.client));
