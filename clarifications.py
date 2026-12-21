@@ -15,6 +15,7 @@ from datetime import date
 
 from inventory import ERRORS as SHEET_ERRORS, SHEET_ID, SourceError, source_config
 from ledger_sources import SheetReader, column_letter, parse_day
+import registry
 from tracking import CLIENTS
 
 log = logging.getLogger(__name__)
@@ -22,10 +23,8 @@ TAB = "'Clarifications'"
 LAST_ROW = 1000
 CACHE_SECONDS = 45
 
-# Vitalia is served by the warehouse but is not one of the six workspace stores yet (Issues #44/#45);
-# it is listed here only so its warehouse questions can be shown.
-CLIENT_NAMES = {**{client["id"]: client["name"] for client in CLIENTS}, "vitalia": "Vitalia"}
-CLIENT_ORDER = ["muravai", "onset", "vitalia", "fascial-labs", "puravita", "nuerosmile", "claritymd"]
+CLIENT_NAMES = {client["id"]: client["name"] for client in CLIENTS}  # views of the registry (#88)
+CLIENT_ORDER = list(registry.CLARIFICATIONS_ORDER)
 ALIASES = {"fascial": "fascial-labs", "fascial labs": "fascial-labs", "fascial. labs": "fascial-labs",
            "neurosmile": "nuerosmile", "clarity md": "claritymd"}
 
