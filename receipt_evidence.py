@@ -18,7 +18,7 @@ FIELDS = (("received_date", "received date"), ("boxes_received", "boxes received
 def assess(line: dict) -> dict:
     """{state, have, missing} for one Sheet row. A status word alone is never evidence."""
     have, missing = [], []
-    values = {key: str(line.get(key, "") or "").strip() for key in
+    values = {key: ("" if line.get(key) is None else str(line.get(key))).strip() for key in
               ("received_date", "boxes_received", "units_received", "where", "boxes_expected")}
     if not any(values[key] for key, _ in FIELDS):
         return {"state": NONE, "have": [], "missing": [label for _, label in FIELDS]}
@@ -42,6 +42,8 @@ def assess(line: dict) -> dict:
     if "boxes_received" in numbers and expected is not None and numbers["boxes_received"] < expected:
         return {"state": BOX_SHORT, "have": have, "missing": missing + [
             f"{expected - numbers['boxes_received']} of {expected} expected boxes not received"]}
+    if "boxes_received" in numbers and expected is not None and numbers["boxes_received"] > expected:
+        missing.append(f"{numbers['boxes_received']} boxes received but {expected} expected")
     if expected is None:
         missing.append("boxes expected" + (" (not a whole number)" if values["boxes_expected"] else ""))
     if missing:

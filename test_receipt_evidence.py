@@ -38,6 +38,13 @@ class AssessTests(unittest.TestCase):
         self.assertEqual(result["state"], "BOX_SHORT")
         self.assertIn("1 of 4 expected boxes not received", result["missing"])
 
+    def test_more_boxes_than_expected_is_not_complete(self):
+        result = ev.assess({**COMPLETE, "boxes_received": "7"})
+        self.assertEqual((result["state"], result["missing"]), ("PARTIAL", ["7 boxes received but 4 expected"]))
+
+    def test_a_numeric_zero_is_a_value_not_a_blank(self):
+        self.assertEqual(ev.assess({**COMPLETE, "boxes_expected": 0, "boxes_received": 0})["state"], "SHEET_COMPLETE")
+
     def test_blank_boxes_expected_cannot_be_complete(self):
         result = ev.assess({**COMPLETE, "boxes_expected": ""})
         self.assertEqual((result["state"], result["missing"]), ("PARTIAL", ["boxes expected"]))

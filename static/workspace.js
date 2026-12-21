@@ -297,7 +297,7 @@ function evidenceText(e){
   // #85 B0: receiving facts the Sheet shows. Never "verified": SHEET_COMPLETE is complete on the Sheet only.
   if(!e)return "";
   const head={NONE:"Receiving facts: none on the Sheet",PARTIAL:"Receiving facts: partial",BOX_SHORT:"Receiving facts: boxes short",SHEET_COMPLETE:"Receiving facts: complete on the Sheet, not verified"}[e.state]||e.state;
-  return `<small class="${e.state==="SHEET_COMPLETE"?"":"finding"}">${esc(head)}</small>`+e.missing.slice(0,5).map(m=>`<small>${esc(m)}</small>`).join("");
+  return `<small class="${e.state==="SHEET_COMPLETE"?"":"finding"}">${esc(head)}</small>`+e.missing.slice(0,5).map(m=>`<small>${esc(m)}</small>`).join("")+(e.missing.length>5?`<small>…and ${e.missing.length-5} more row(s) with gaps</small>`:"");
 }
 async function loadInbound(){
   // #85 A0: a proposal from the current Incoming Stocks reads. Nothing is sent, requested or closed.
