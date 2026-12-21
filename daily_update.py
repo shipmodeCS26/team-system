@@ -69,14 +69,38 @@ def incoming_lines(incoming: dict | None) -> tuple[list[str], list[str]]:
     return listed, held_back
 
 
-def build_update(client_name: str, source: dict, incoming: dict | None = None) -> dict:
+ESTIMATE_LINE = "These figures are estimates from our inventory Sheet as of {as_of}."
+
+
+def _readable(row: dict) -> bool:
+    """A product line may reach client text only with no #REF!/PENDING-style value in it."""
+    return not any(ERROR_VALUE.search(str(row.get(key) or "")) for key in ("product", "remaining", "cover", "status", "demand"))
+
+
+def build_update(client_name: str, source: dict, incoming: dict | None = None,
+                 balances_verified: bool = False) -> dict:
+    """`balances_verified` is True only when the caller has a reconciled balance (ledger gate).
+    Until then the Sheet's values are stated as estimates with their source, never as checked stock,
+    and the draft carries an internal first line for the person who posts it."""
     rows = source.get("rows") or []
     lines = []
     reasons = review_reasons(source)
+    if not balances_verified:
+        reasons.insert(0, "Balances are Sheet values, not reconciled with a verified count")
+    held_rows = [row.get("product") or "(no name)" for row in rows if not _readable(row)]
+    rows = [row for row in rows if _readable(row)]
+    if held_rows:
+        reasons.append("Left out because the Sheet shows an error or pending value: " + ", ".join(held_rows))
+    as_of = str(source.get("as_of") or "").strip()
+    if not as_of or ERROR_VALUE.search(as_of):
+        reasons.append("Dashboard as-of date is missing or shows an error; it is left out of the text")
+        as_of = ""
     if reasons:
-        lines += [f"DRAFT (source under review): {'; '.join(reasons)}. Remove this line only after checking the Sheet.", ""]
-    lines.append(f"Hi @channel! Here is the {client_name} Inventory Update as of {source.get('as_of') or 'an unknown date'}.")
+        lines += [f"DRAFT (internal, remove before posting): {'; '.join(reasons)}. Check the Sheet first.", ""]
+    lines.append(f"Hi @channel! Here is the {client_name} Inventory Update" + (f" as of {as_of}." if as_of else "."))
     lines.append("")
+    if not balances_verified:
+        lines += [ESTIMATE_LINE.format(as_of=as_of) if as_of else "These figures are estimates from our inventory Sheet.", ""]
     lines += [_product_line(row) for row in rows] or ["• No products are listed on the Dashboard."]
 
     out_now = [row["product"] for row in rows
@@ -92,10 +116,12 @@ def build_update(client_name: str, source: dict, incoming: dict | None = None) -
         demand = f" at the Sheet's current daily demand of {row['demand']}/day" if row.get("demand") else ""
         lines.append(f"Earliest to run out: {row['product']} ({_cover_text(row['cover'])}{demand}). This is an estimate.")
 
+    # Verified incoming lines are always kept, whatever the balance status.
     listed, held_back = incoming_lines(incoming)
     if listed:
         lines += ["", "Incoming, not yet in stock:", *listed]
 
     lines += ["", "Please let us know of any incoming inventory so we can reflect it in planning. Thank you!"]
-    return {"text": "\n".join(lines), "draft": bool(reasons), "held_back": held_back,
+    return {"text": "\n".join(lines), "draft": bool(reasons), "held_back": held_back, "held_rows": held_rows,
+            "balances_verified": balances_verified,
             "incoming_truncated": bool(incoming and incoming.get("truncated"))}
