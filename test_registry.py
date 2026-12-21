@@ -184,8 +184,9 @@ class RouteTests(unittest.TestCase):
             data = self.get("/api/workspace", live).get_json()
             self.assertEqual(data["mode"], "live")
             self.assertEqual(data["not_connected"], ["vitalia"])
+            # A webhook secret alone is no proof of a complete feed, so zero is still not claimed.
             data = self.get("/api/workspace", {**live, "SSK_WEBHOOK_SECRET_VITALIA": "x"}).get_json()
-            self.assertEqual(data["not_connected"], [])  # her own feed is set up: an empty queue is real
+            self.assertEqual(data["not_connected"], ["vitalia"])
 
     def test_ssk_mode_shows_vitalia_not_connected(self):
         def snapshot(client_ids, days):
