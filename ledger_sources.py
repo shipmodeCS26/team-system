@@ -4,7 +4,10 @@ Reads, per client workbook:
   - Daily Sales (the ShipSidekick export): only eod.REQUIRED_COLUMNS. Customer
     names and addresses are never requested from Google.
   - Manual Counts, Receipts, Adjustments & Reships: approved rows only.
-Private approved baselines can also come from INVENTORY_BASELINES_JSON.
+Private approved baselines can also come from INVENTORY_BASELINES_JSON. Entries there with
+"basis": "ESTIMATE" are labelled starting estimates (issue #86 slice E), used only while
+INVENTORY_ESTIMATES_ENABLED=true and never for a SKU that has an approved count.
+INVENTORY_ZERO_DAYS_JSON names days confirmed to have no activity for a client.
 Nothing is ever written back to a Sheet.
 """
 from __future__ import annotations
@@ -16,6 +19,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from google.auth.transport.requests import AuthorizedSession
@@ -161,18 +165,96 @@ class SheetReader:
         return (*records, problems)
 
 
-def private_baselines(client_id: str) -> dict[str, ledger.Baseline]:
-    """Approved counts entered in private Render settings (never in Git)."""
+def _private_entries(client_id: str) -> dict:
     raw = os.getenv("INVENTORY_BASELINES_JSON")
     if not raw:
         return {}
+    return json.loads(raw).get(client_id) or {}
+
+
+def private_baselines(client_id: str) -> dict[str, ledger.Baseline]:
+    """Approved counts entered in private Render settings (never in Git). Estimate entries are not counts."""
     result = {}
-    for sku, item in (json.loads(raw).get(client_id) or {}).items():
+    for sku, item in _private_entries(client_id).items():
+        if not isinstance(item, dict) or str(item.get("basis", "APPROVED")).strip().upper() != "APPROVED":
+            continue
         day, qty = parse_day(item.get("date")), parse_int(item.get("quantity"))
         if day and qty is not None and item.get("approved_by"):
             result[sku] = ledger.Baseline(sku, qty, day, item.get("timing", ""), item["approved_by"],
                                           "Private approved baseline")
     return result
+
+
+def estimates_enabled() -> bool:
+    return os.getenv("INVENTORY_ESTIMATES_ENABLED", "false").strip().lower() == "true"
+
+
+ESTIMATE_FIELDS = ("quantity", "cutoff_day", "timing", "aligned", "aligned_checked_by", "source", "set_by",
+                   "included_receipts", "receipts_reviewed_by")
+
+
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def private_estimates(client_id: str) -> dict[str, ledger.Estimate]:
+    """Estimate entries, each either usable or carrying the reason it was rejected (never dropped)."""
+    result = {}
+    for sku, item in _private_entries(client_id).items():
+        if not isinstance(item, dict):
+            continue
+        basis = str(item.get("basis", "APPROVED")).strip().upper()
+        if basis == "APPROVED":
+            continue
+        problems = []
+        if basis != "ESTIMATE":
+            problems.append(f"unknown basis {item.get('basis')!r}")
+        missing = [f for f in ESTIMATE_FIELDS if f not in item or (item[f] in (None, "") and f != "included_receipts")]
+        if missing:
+            problems.append("missing " + ", ".join(missing))
+        qty = whole_number(item.get("quantity"))
+        if "quantity" not in missing and (qty is None or qty < 0):
+            problems.append("quantity is not a whole number of zero or more")
+        day = parse_day(item.get("cutoff_day"))
+        if "cutoff_day" not in missing and day is None:
+            problems.append("cutoff_day can't be read")
+        timing = _text(item.get("timing"))
+        aligned = _text(item.get("aligned")).lower()
+        if "timing" not in missing and timing not in (ledger.AFTER, ledger.BEFORE):
+            problems.append(f"timing must be {ledger.BEFORE} or {ledger.AFTER}")
+        if "aligned" not in missing and aligned not in ("opening", "closing"):
+            problems.append("aligned must be opening or closing (a mid-day snapshot is never used)")
+        if (aligned, timing) in (("opening", ledger.AFTER), ("closing", ledger.BEFORE)):
+            problems.append("aligned and timing disagree")
+        for name in ("aligned_checked_by", "source", "set_by", "receipts_reviewed_by"):
+            if name not in missing and not _text(item.get(name)):
+                problems.append(f"{name} is empty")
+        included = item.get("included_receipts", [])
+        if not isinstance(included, list) or not all(isinstance(x, str) and ":" in x.strip(":") for x in included):
+            problems.append("included_receipts must be a list (empty allowed) of '<tab>:<Record ID>' entries")
+            included = []
+        result[sku] = ledger.Estimate(
+            sku=sku, quantity=qty, day=day, timing=timing, aligned=aligned,
+            aligned_checked_by=_text(item.get("aligned_checked_by")), source=_text(item.get("source")),
+            set_by=_text(item.get("set_by")),
+            included_receipts=frozenset(x.strip() for x in included),
+            receipts_reviewed_by=_text(item.get("receipts_reviewed_by")), problem="; ".join(problems))
+    return result
+
+
+def zero_days(client_id: str) -> tuple[dict[date, str], list[str]]:
+    """Days a named person confirmed had no activity. An unnamed or unreadable entry is a problem."""
+    raw = os.getenv("INVENTORY_ZERO_DAYS_JSON")
+    if not raw:
+        return {}, []
+    days, problems = {}, []
+    for text, who in (json.loads(raw).get(client_id) or {}).items():
+        day = parse_day(text)
+        if day is None or not _text(who):
+            problems.append(f"Zero-activity entry {text!r} is unreadable or names no confirmer; not used.")
+            continue
+        days[day] = _text(who)
+    return days, problems
 
 
 def whole_number(value) -> int | None:
@@ -231,8 +313,19 @@ def build_inputs(client_id: str, counts, receipts, adjustments, skus=None):
                 continue
             movements.append(ledger.Movement(record["SKU"].strip(), whole_number(record.get(qty_field)),
                                              parse_day(record.get(day_field)), kind,
-                                             record["Approved By"], record.get(ref_field, "")))
+                                             record["Approved By"], record.get(ref_field, ""),
+                                             record.get("Record ID", "").strip(), tab))
     return baselines, movements, problems
+
+
+def _estimate_view(row) -> dict | None:
+    est = row.estimate
+    if est is None:
+        return None
+    state = ("SUPERSEDED" if row.estimate_superseded else "REJECTED" if est.problem
+             else "IN_USE" if row.basis == "ESTIMATE" else "INACTIVE")
+    return {"state": state, "quantity": est.quantity, "cutoff_day": est.day.isoformat() if est.day else None,
+            "timing": est.timing, "source": est.source, "set_by": est.set_by, "problem": est.problem or None}
 
 
 def serialize(result: dict, reports: dict, rules) -> dict:
@@ -243,11 +336,13 @@ def serialize(result: dict, reports: dict, rules) -> dict:
         "skus": [{
             "sku": row.sku, "label": row.label, "status": row.status, "reasons": row.reasons,
             "calculated": row.calculated, "usage": row.usage, "receipts": row.receipts,
-            "adjustments": row.adjustments,
-            "baseline": None if row.baseline is None else {
+            "adjustments": row.adjustments, "notes": row.notes, "basis": row.basis,
+            "calculated_through": row.calculated_through,
+            "baseline": None if row.baseline is None or row.basis == "ESTIMATE" else {
                 "quantity": row.baseline.quantity, "date": row.baseline.day.isoformat(),
                 "timing": row.baseline.timing, "approved_by": row.baseline.approved_by,
                 "source": row.baseline.source},
+            "estimate": _estimate_view(row),
         } for row in result["skus"]],
         "latest_eod": None if report is None else {
             "date": latest.isoformat(), "orders": report.orders, "missions": report.missions,
@@ -272,10 +367,18 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     reader = SheetReader(sheet_id, credentials)
     rows = reader.daily_sales()
     reports = eod.build_eod(rows, rules)
-    counts, receipts, adjustments, tab_problems = reader.approved_records(bool(private_baselines(client_id)))
+    enabled = estimates_enabled()
+    estimates = private_estimates(client_id)
+    zeros, zero_problems = zero_days(client_id) if enabled else ({}, [])
+    counts, receipts, adjustments, tab_problems = reader.approved_records(
+        bool(private_baselines(client_id)) or (enabled and bool(estimates)))
     baselines, movements, problems = build_inputs(client_id, counts, receipts, adjustments, skus=set(rules.skus))
-    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements, tab_problems + problems),
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements,
+                                        tab_problems + problems + zero_problems, estimates=estimates,
+                                        estimates_enabled=enabled, zero_days=zeros, today=today),
                        reports, rules)
+    result["estimates_enabled"] = enabled
     with _lock:
         _cache[(client_id, sheet_id)] = (time.monotonic(), result)
     return result
