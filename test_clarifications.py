@@ -95,18 +95,101 @@ INCOMING = [{"id": "muravai", "available": True, "shipments": [
 
 class AutoTests(unittest.TestCase):
     def test_auto_items_from_flags_only(self):
-        items = clarifications.auto_items(INCOMING)
+        items = clarifications.auto_items(INCOMING, TODAY)
         self.assertEqual([(it["shipment"], it["group"]) for it in items],
-                         [("PO-29", "needs_answer"), ("PO-30", "not_arrived")])
+                         [("PO-29", "needs_answer"), ("PO-30", "needs_answer")])
         self.assertTrue(all(it["auto"] for it in items))
         self.assertEqual(items[1]["products"], ["Showerhead", "Single filter"])
 
     def test_with_auto_skips_shipments_the_sheet_covers(self):
-        result = clarifications.with_auto(clarifications.parse(ROWS, TODAY), INCOMING)
+        result = clarifications.with_auto(clarifications.parse(ROWS, TODAY), INCOMING, TODAY)
         mur = {c["id"]: c for c in result["clients"]}["muravai"]
-        self.assertEqual([it["shipment"] for it in mur["not_arrived"]], ["PO-21", "PO-30"])
-        self.assertEqual([it["shipment"] for it in mur["needs_answer"]], ["PO-29"])
+        self.assertEqual([it["shipment"] for it in mur["not_arrived"]], ["PO-21"])
+        self.assertEqual([it["shipment"] for it in mur["needs_answer"]], ["PO-29", "PO-29", "PO-30"])
         self.assertFalse(mur["needs_answer"][0]["auto"])
+        self.assertTrue(mur["needs_answer"][1]["auto"])  # a different tracking is still uncovered
+
+    def test_receipt_followup_uses_selected_cadence_and_requests_evidence(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-SYN",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        self.assertEqual(clarifications.auto_items(source, date(2026, 12, 16)), [])
+        first = clarifications.auto_items(source, date(2026, 12, 17))[0]
+        self.assertTrue(first["urgent"])  # Thursday is two weekdays before Monday
+        self.assertIn("condition photos", first["need"])
+        self.assertIn("usable units", first["need"])
+        self.assertIn("damaged units", first["need"])
+        self.assertFalse(clarifications.auto_items(source, date(2026, 12, 18))[0]["urgent"])
+        self.assertTrue(clarifications.auto_items(source, date(2026, 12, 21))[0]["urgent"])
+        self.assertTrue(clarifications.auto_items(source, date(2026, 12, 22))[0]["urgent"])
+
+    def test_two_tracking_numbers_under_one_po_remain_separate(self):
+        source = [{"id": "onset", "available": True, "shipments": [
+            {"po": "PO-SYN", "tracking": tracking, "flags": [],
+             "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}
+            for tracking in ("TRACK-A", "TRACK-B")]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Confirm first box",
+                                                  shipment="PO-SYN", tracking="TRACK-A")], date(2026, 12, 21))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 21))
+        items = {it["tracking"][0]: it for it in result["clients"][0]["needs_answer"]}
+        self.assertEqual(set(items), {"TRACK-A", "TRACK-B"})
+        self.assertFalse(items["TRACK-A"]["auto"])
+        self.assertTrue(items["TRACK-B"]["auto"])
+
+    def test_missing_expected_date_stays_visible(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-SYN",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": ""}]}]}]
+        item = clarifications.auto_items(source, TODAY)[0]
+        self.assertIn("Expected arrival date is missing", item["question"])
+        self.assertIn("each box by tracking number", item["need"])
+
+    def test_answered_not_arrived_does_not_close_followup(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-SYN",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Was it received?",
+                                                  status="Answered", shipment="PO-SYN", tracking="TRACK-SYN",
+                                                  answer="Not arrived")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertTrue(any(it["auto"] and it["status"] == "open" for it in result["clients"][0]["needs_answer"]))
+
+    def test_open_manual_missing_tracking_suppresses_same_auto_question(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Which box is this?",
+                                                  shipment="PO-SYN")], date(2026, 12, 21))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 21))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
+
+    def test_blank_manual_tracking_covers_only_tracked_box_under_po(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-A",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Was the box received?",
+                                                  shipment="PO-SYN")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
+
+    def test_blank_manual_tracking_does_not_hide_several_boxes(self):
+        source = [{"id": "onset", "available": True, "shipments": [
+            {"po": "PO-SYN", "tracking": tracking, "flags": [],
+             "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}
+            for tracking in ("TRACK-A", "TRACK-B")]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Which box arrived?",
+                                                  shipment="PO-SYN")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 3)
+        self.assertEqual({it["tracking"][0] for it in result["items"] if it["auto"]}, {"TRACK-A", "TRACK-B"})
+        self.assertIn("Tracking needed", next(it for it in result["items"] if not it["auto"])["need"])
+
+    def test_matching_tracking_and_po_ignore_case_and_outer_spaces(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-A",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Confirm box",
+                                                  shipment=" po-syn ", tracking="track-a")], date(2026, 12, 21))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 21))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
 
 
 class SlackTextTests(unittest.TestCase):

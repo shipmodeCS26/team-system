@@ -284,7 +284,7 @@ def clarifications_data():
     if inventory_enabled():
         try:
             sources = read_incoming([client["id"] for client in CLIENTS], now.date())
-            result = clarifications.with_auto(result, sources)
+            result = clarifications.with_auto(result, sources, now.date())
             failed = [s["id"] for s in sources if "error_code" in s]
             if failed:
                 auto_note = "Automatic checks could not read: " + ", ".join(failed)
