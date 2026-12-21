@@ -3,7 +3,8 @@
 External writes (client Sheets, Slack, client email, ShipSidekick, Shopify changes) and real
 report sends stay OFF unless the switch is set to exactly "true". Any other value, including a
 typo, extra spaces or a different case, keeps them off. There are no external write paths today;
-any new one must check `external_writes_enabled()` first. `test_safety.py` enforces this.
+any new one must go through `outbound.write()`, which checks `external_writes_enabled()` on every call
+(Issue #77). `test_safety.py` also scans for direct writes, as supplementary detection, not a proof.
 """
 from __future__ import annotations
 

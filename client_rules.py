@@ -7,12 +7,12 @@ APPROVED by ShipMode.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 
+import eod
 import muravai_rules
 import rule_approvals
+import rule_version
 from eod import OrderResult, parse_items
 
 CODE_IN_PARENS = re.compile(r"\(([^()]+)\)\s*$")
@@ -32,10 +32,14 @@ class AliasRules:
         self.labels = labels
         self.status = status
         self.source = source
-        # Hash of everything this package decides, so an approval names the exact rules it covers.
-        config = [client_id, organization, sorted(self.aliases.items()), sorted(self.pending.items()),
-                  sorted(labels.items())]
-        self.version = hashlib.sha256(json.dumps(config).encode()).hexdigest()[:12]
+        self._settings = [client_id, organization, sorted(self.aliases.items()), sorted(self.pending.items()),
+                          sorted(labels.items()), CODE_IN_PARENS.pattern]
+
+    @property
+    def version(self) -> str:
+        """Settings plus the code that applies them (this class and eod.py), so an approval names the
+        exact rules that run (Issue #77, see rule_version.py)."""
+        return rule_version.digest(self._settings, [AliasRules, eod])
 
     def order_usage(self, items: str) -> OrderResult:
         usage = {sku: 0 for sku in self.skus}

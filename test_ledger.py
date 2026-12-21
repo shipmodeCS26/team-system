@@ -394,6 +394,24 @@ class ApprovalRecordTests(unittest.TestCase):
         self.assertEqual(first.version, same.version)
         self.assertNotEqual(first.version, changed.version)
 
+    def test_changed_behavior_code_needs_a_new_approval(self):
+        """Issue #77: changing the code that applies a package's rules invalidates its approval."""
+        import eod, muravai_rules, rule_version
+        real_source = rule_version.source
+        alias = client_rules.AliasRules("c", "C", {"A": "S1"}, {"S1": "One"}, "APPROVED", "src")
+        for rules, behavior in ((alias, [client_rules.AliasRules, eod]),
+                                (muravai_rules.RULES, [muravai_rules, eod])):
+            record = dict(RECORD, version=rules.version)
+            with patch.dict(rule_approvals.APPROVALS, {rules.client_id: record}), \
+                    patch.object(type(rules), "status", "APPROVED", create=True):
+                self.assertEqual(client_rules.approval_status(rules), "APPROVED")
+                for changed in behavior:
+                    edited = lambda obj, changed=changed: real_source(obj) + ("\n# edited" if obj is changed else "")
+                    with patch("rule_version.source", side_effect=edited):
+                        self.assertEqual(client_rules.approval_status(rules), "APPROVAL_RECORD_MISSING",
+                                         (rules.client_id, getattr(changed, "__name__", changed)))
+                self.assertEqual(client_rules.approval_status(rules), "APPROVED")
+
     def test_every_panel_publishes_the_same_rule_status(self):
         """No module may publish a package's raw status; all go through approval_status."""
         import pathlib, re
