@@ -132,6 +132,11 @@ class EstimateCalculationTests(unittest.TestCase):
                 usage={date(2027, 1, 1): 5})
         self.assertEqual((r.calculated, r.status), (None, "INCOMPLETE"))
 
+    def test_any_ledger_source_error_withholds(self):
+        r = ledger.calculate("client-x", _Approved(), reports(FULL), {}, [], ["Receipts tab not found"],
+                             estimates={"A1": est()}, estimates_enabled=True, today=TODAY)["skus"][0]
+        self.assertEqual((r.calculated, r.status), (None, "INCOMPLETE"))
+
     def test_proposed_rules_make_it_review_not_estimate(self):
         class Proposed(_Approved):
             status = "PROPOSED"
@@ -256,6 +261,52 @@ class EntryParsingTests(unittest.TestCase):
         with patch.dict("os.environ", {}, clear=True):
             _, moves, problems = ledger_sources.build_inputs("client-x", [], receipts, [], skus={"A1"})
         self.assertEqual((moves[0].identity, problems), ("Receipts:RC-1", []))
+
+
+class ReaderPathTests(unittest.TestCase):
+    """Missing Receipts or Adjustments tabs, read through calculate_client(), withhold the estimate."""
+    HEADERS = {"Manual Counts": ["Record ID", "Count Date", "SKU", "Count Quantity", "Count Type",
+                                 "Approval Status", "Approved By"],
+               "Receipts": ["Record ID", "Receipt Date", "SKU", "Quantity", "PO / Tracking", "Approval Status",
+                            "Approved By"],
+               "Adjustments & Reships": ["Record ID", "Effective Date", "SKU", "Quantity Delta",
+                                         "Approval Status", "Approved By"]}
+
+    def result(self, missing=()):
+        import client_rules
+        import eod
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        sku = client_rules.package("puravita").skus[0]
+        report = eod.DayReport(day=today, skus=(sku,))
+        reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
+        reader.daily_sales = lambda: []
+
+        def batch(ranges, optional=False):
+            tab = ranges[0].split("'")[1]
+            return [None] if tab in missing else [[self.HEADERS[tab]]]
+        reader.batch = batch
+        entry = {**VALID, "cutoff_day": today.isoformat(), "included_receipts": []}
+        env = {"INVENTORY_BASELINES_JSON": json.dumps({"puravita": {sku: entry}}),
+               "INVENTORY_ESTIMATES_ENABLED": "true"}
+        ledger_sources._cache.clear()
+        with patch("ledger_sources.SheetReader", return_value=reader), patch.dict("os.environ", env, clear=True), \
+                patch("eod.build_eod", return_value={today: report}):
+            out = ledger_sources.calculate_client("puravita", "sheet", {})
+        ledger_sources._cache.clear()
+        return next(r for r in out["skus"] if r["sku"] == sku)
+
+    def test_all_tabs_present_returns_a_labelled_number(self):
+        r = self.result()
+        self.assertEqual((r["basis"], r["calculated"]), ("ESTIMATE", 1000))
+        self.assertNotEqual(r["status"], "VERIFIED")
+
+    def test_missing_receipts_or_adjustments_tab_withholds(self):
+        for tab in ("Receipts", "Adjustments & Reships"):
+            with self.subTest(tab):
+                r = self.result(missing={tab})
+                self.assertEqual((r["calculated"], r["status"]), (None, "INCOMPLETE"))
 
 
 class DisplayTests(unittest.TestCase):

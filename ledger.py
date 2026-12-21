@@ -234,7 +234,10 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
         if base is None and est is not None and estimates_enabled:
             _estimate_row(row, est, eod_reports, movements, zero_days, today, data_through)
             row.reasons += collisions.get(sku, [])
-            if collisions.get(sku):
+            if source_errors:
+                row.reasons.append("Ledger sources have problems (missing or unreadable tabs or rows), so "
+                                   "receipts and adjustments after the estimate can't be classified.")
+            if collisions.get(sku) or source_errors:
                 row.calculated = None
                 row.usage = row.receipts = row.adjustments = 0
             row.reasons += _rule_reasons(rule_status)
