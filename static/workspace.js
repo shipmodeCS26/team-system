@@ -295,10 +295,10 @@ function section(name){
 }
 async function loadRegistry(){
   // #88: which sources each client has. Values and IDs are never sent to the page.
-  const st={CONNECTED:"Connected",NOT_CONNECTED:"Not connected",ERROR:"Setting error"};
+  const st={CONFIGURED:"Setting present (not a read check)",NOT_CONFIGURED:"Not set up",ERROR:"Setting error"};
   try{
     const r=await api("/api/registry");
-    $("registry-rows").innerHTML=r.clients.map(c=>`<tr><td><strong>${esc(c.name)}</strong></td><td>${esc(ruleStatusText(c.rule_status))}</td>${["sheets","shopify","shipsidekick","slack"].map(k=>`<td><span class="badge${c.sources[k]==="CONNECTED"?"":" watch"}">${esc(st[c.sources[k]]||c.sources[k])}</span></td>`).join("")}</tr>`).join("");
+    $("registry-rows").innerHTML=r.clients.map(c=>`<tr><td><strong>${esc(c.name)}</strong></td><td>${esc(ruleStatusText(c.rule_status))}</td>${["sheets","shopify","shipsidekick","slack"].map(k=>`<td><span class="badge${c.sources[k]==="CONFIGURED"?"":" watch"}">${esc(st[c.sources[k]]||c.sources[k])}</span></td>`).join("")}</tr>`).join("");
     const notes=Object.values(r.sources).filter(s=>s.error).map(s=>s.error).concat(r.findings);
     $("registry-notes").innerHTML=notes.map(n=>`<div class="source-problem failed">${esc(n)}</div>`).join("");$("registry-notes").hidden=!notes.length;
   }catch(e){$("registry-notes").textContent=e.message;$("registry-notes").hidden=false}

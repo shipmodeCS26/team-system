@@ -359,7 +359,9 @@ def workspace():
     else:
         records = sample_shipments()
     # A client with no shipment source in this mode is "not connected", never an empty (zero) queue.
-    not_connected = [] if live() else [client.id for client in registry.ROSTER if not client.demo]
+    # Live mode: a client added after the original set counts only once its own webhook secret is set.
+    not_connected = [client.id for client in registry.ROSTER if not client.demo
+                     and not (live() and os.getenv("SSK_WEBHOOK_SECRET_" + client.id.upper().replace("-", "_")))]
     return {"mode": "live" if live() else "demo", "clients": CLIENTS, "not_connected": not_connected,
             "shipments": [classify(row) for row in records], "as_of": utcnow().isoformat(),
             "integration": "Awaiting verified ShipSidekick connection", "shopify_orders": shopify_order_clients(),

@@ -2,7 +2,8 @@
 
 Every other module reads clients from here (`tracking.CLIENTS` and the `clarifications` lists are
 views of it). Rule status is never stored here: `rule_status()` asks `client_rules.approval_status()`,
-the one approval rule. `config_report()` says which private sources each client has, without ever
+the one approval rule. `config_report()` says which private sources each client has a well-formed setting for (not that a
+read works), without ever
 returning or logging a setting's value, an ID, a URL or a secret.
 """
 import json
@@ -63,7 +64,7 @@ def rule_status(client_id: str) -> str:
     return client_rules.approval_status(client_rules.package(client_id))
 
 
-CONNECTED, NOT_CONNECTED, ERROR = "CONNECTED", "NOT_CONNECTED", "ERROR"
+CONFIGURED, NOT_CONFIGURED, ERROR = "CONFIGURED", "NOT_CONFIGURED", "ERROR"
 SOURCES = ("sheets", "shopify", "shipsidekick", "slack")
 _SETTING = {"sheets": "INVENTORY_SHEETS_JSON", "shopify": "SHOPIFY_STORES_JSON", "slack": "CLIENT_CHANNELS_JSON"}
 
@@ -103,7 +104,8 @@ def _ssk_unknown_keys() -> list[str]:
 
 
 def config_report() -> dict:
-    """Per client and source: CONNECTED, NOT_CONNECTED or ERROR. Each setting is parsed separately,
+    """Per client and source: CONFIGURED, NOT_CONFIGURED or ERROR. CONFIGURED means a well-formed
+    setting exists; it does not prove the feed is enabled or that a read works. Each setting is parsed separately,
     so one broken setting marks only its own source ERROR. Findings name a setting and a key that
     is not a registered client; no value is ever included."""
     import ssk_source
@@ -118,15 +120,15 @@ def config_report() -> dict:
             if error:
                 clients[client.id][source] = ERROR
             elif client.id not in mapping:
-                clients[client.id][source] = NOT_CONNECTED
+                clients[client.id][source] = NOT_CONFIGURED
             else:
-                clients[client.id][source] = CONNECTED if _valid_entry(source, mapping[client.id]) else ERROR
+                clients[client.id][source] = CONFIGURED if _valid_entry(source, mapping[client.id]) else ERROR
         for key in sorted(mapping or {}):
             if key not in clients:
                 findings.append(f'{setting} has an entry for "{key}", which is not a registered client.')
     sources["shipsidekick"] = {"setting": "SSK_API_KEY_*", "error": None}
     for client in ROSTER:
-        clients[client.id]["shipsidekick"] = CONNECTED if ssk_source.api_key(client.id) else NOT_CONNECTED
+        clients[client.id]["shipsidekick"] = CONFIGURED if ssk_source.api_key(client.id) else NOT_CONFIGURED
     for name in _ssk_unknown_keys():
         findings.append(f"{name} is set, but it does not name a registered client.")
     return {"sources": sources, "clients": clients, "findings": findings}

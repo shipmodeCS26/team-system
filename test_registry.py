@@ -92,10 +92,10 @@ class ConfigReportTests(unittest.TestCase):
 
     def test_each_client_and_source(self):
         report = self.report(settings())
-        self.assertEqual(report["clients"]["muravai"], {"sheets": "CONNECTED", "shopify": "CONNECTED",
-                                                        "slack": "CONNECTED", "shipsidekick": "CONNECTED"})
-        self.assertEqual(report["clients"]["vitalia"], {"sheets": "NOT_CONNECTED", "shopify": "NOT_CONNECTED",
-                                                        "slack": "NOT_CONNECTED", "shipsidekick": "NOT_CONNECTED"})
+        self.assertEqual(report["clients"]["muravai"], {"sheets": "CONFIGURED", "shopify": "CONFIGURED",
+                                                        "slack": "CONFIGURED", "shipsidekick": "CONFIGURED"})
+        self.assertEqual(report["clients"]["vitalia"], {"sheets": "NOT_CONFIGURED", "shopify": "NOT_CONFIGURED",
+                                                        "slack": "NOT_CONFIGURED", "shipsidekick": "NOT_CONFIGURED"})
         self.assertEqual(report["findings"], [])
 
     def test_vitalia_never_uses_the_shared_key_under_a_guessed_store(self):
@@ -121,8 +121,8 @@ class ConfigReportTests(unittest.TestCase):
         report = self.report(settings(SHOPIFY_STORES_JSON="{broken"))
         self.assertEqual(report["sources"]["shopify"]["error"], "SHOPIFY_STORES_JSON is not valid JSON.")
         self.assertTrue(all(c["shopify"] == "ERROR" for c in report["clients"].values()))
-        self.assertEqual(report["clients"]["muravai"]["sheets"], "CONNECTED")  # other sources still report
-        self.assertEqual(report["clients"]["muravai"]["slack"], "CONNECTED")
+        self.assertEqual(report["clients"]["muravai"]["sheets"], "CONFIGURED")  # other sources still report
+        self.assertEqual(report["clients"]["muravai"]["slack"], "CONFIGURED")
         self.assertEqual(self.report(settings(CLIENT_CHANNELS_JSON="[]"))["sources"]["slack"]["error"],
                          "CLIENT_CHANNELS_JSON must be a JSON object.")
 
@@ -152,7 +152,7 @@ class RouteTests(unittest.TestCase):
         data = self.get("/api/registry").get_json()
         self.assertEqual([c["id"] for c in data["clients"]], registry.ids())
         vitalia = data["clients"][-1]
-        self.assertEqual((vitalia["rule_status"], set(vitalia["sources"].values())), ("NONE", {"NOT_CONNECTED"}))
+        self.assertEqual((vitalia["rule_status"], set(vitalia["sources"].values())), ("NONE", {"NOT_CONFIGURED"}))
         for marker in MARKERS:
             self.assertNotIn(marker, json.dumps(data))
 
@@ -168,6 +168,24 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(data["not_connected"], ["vitalia"])
         self.assertFalse([s for s in data["shipments"] if s["client_id"] == "vitalia"])
         self.assertEqual({s["client_id"] for s in data["shipments"]}, set(registry.ids()) - {"vitalia"})
+
+    def test_live_mode_with_no_vitalia_records_shows_her_not_connected(self):
+        class Conn:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, *a):
+                class R:
+                    def fetchall(self): return [(1, {"client_id": "muravai", "carrier": "usps", "tracking_number": "SYN-1",
+                                                     "carrier_status": "in_transit", "fulfillment_status": "fulfilled"})]
+                return R()
+        live = settings(APP_MODE="live", DATABASE_URL="unused", INVENTORY_SHEETS_ENABLED="false",
+                        SHOPIFY_ENABLED="false", SSK_API_ENABLED="false")
+        with patch("app.db", return_value=Conn()):
+            data = self.get("/api/workspace", live).get_json()
+            self.assertEqual(data["mode"], "live")
+            self.assertEqual(data["not_connected"], ["vitalia"])
+            data = self.get("/api/workspace", {**live, "SSK_WEBHOOK_SECRET_VITALIA": "x"}).get_json()
+            self.assertEqual(data["not_connected"], [])  # her own feed is set up: an empty queue is real
 
     def test_ssk_mode_shows_vitalia_not_connected(self):
         def snapshot(client_ids, days):
