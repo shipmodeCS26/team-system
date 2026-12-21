@@ -418,7 +418,8 @@ async function load(){
       $("mode-notice").querySelector(":scope > div > span").textContent="Check each client’s tracking feed before relying on coverage.";
       $("side-connection").textContent="Verify client feeds";
     }
-    $("as-of").textContent=(state.data.mode==="demo"?"Sample data · ":state.data.mode==="ssk"?"ShipSidekick read · ":"Queue calculated · ")+date(state.data.as_of,true);
+    const age=Math.max(0,Math.round((Date.now()-Date.parse(state.data.as_of))/60000));
+    $("as-of").textContent=(state.data.mode==="demo"?"Sample data · ":state.data.mode==="ssk"?"ShipSidekick read · ":"Queue calculated · ")+date(state.data.as_of,true)+(state.data.mode==="ssk"&&!isNaN(age)?` (${age<1?"just now":age<60?age+" min ago":Math.floor(age/60)+" h "+(age%60)+" min ago"})`:"");
     render();
     if(first&&state.section==="inventory")loadInventory();
   }catch(e){$("load-error").textContent=e.message;$("load-error").hidden=false;$("as-of").textContent="Update failed — data may be stale";if(!state.data)$("shipment-rows").innerHTML='<tr><td colspan="7" class="empty-cell">Unable to load shipments. Refresh to retry.</td></tr>'}

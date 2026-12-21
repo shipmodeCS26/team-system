@@ -1,0 +1,25 @@
+# Keeps the free Render staging site awake during ShipMode working hours, so No Movement opens with
+# recent ShipSidekick data instead of a cold start. Render's free plan spins a web service down after
+# 15 idle minutes and gives each workspace 750 free instance hours a month; this schedule uses about
+# 13 hours a day, Monday to Saturday (roughly 340 hours a month). Only the public /api/health page
+# is requested; no secrets are used.
+name: Keep staging awake
+
+on:
+  schedule:
+    # 7 AM to 8 PM Eastern (EST = UTC-5), every 10 minutes, Monday to Saturday.
+    - cron: "*/10 12-23 * * 1-6"
+    - cron: "*/10 0 * * 2-7"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping staging health
+        env:
+          URL: ${{ vars.STAGING_URL || 'https://team-system-staging.onrender.com' }}
+        run: curl --silent --show-error --max-time 120 --retry 2 --output /dev/null --write-out "%{http_code}\n" "$URL/api/health"
