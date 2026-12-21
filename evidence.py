@@ -93,6 +93,14 @@ def combine(client_id: str, skus: list[str], labels: dict, compare: dict | None,
                          "read_at": _when(ledger.get("fetched_at"))}
             last_count = balance.get("baseline")
             issues += balance.get("reasons", [])
+        if ledger is None:
+            count_note = "Count records are not connected on this site"
+        elif ledger_error and ledger.get("error_code") == "not_configured":
+            count_note = "No count Sheet is set up for this store"
+        elif ledger_error:
+            count_note = "Count records could not be read"
+        else:
+            count_note = "No count record for this SKU" if balance is None else None
         if ledger_error:
             on_hand_reason = "Count records could not be read, so whether an approved count exists is unknown."
         elif balance is None:
@@ -108,6 +116,7 @@ def combine(client_id: str, skus: list[str], labels: dict, compare: dict | None,
             issues.insert(0, mapping_note)
         rows.append({"sku": sku, "mapping": mapping, "label": labels.get(sku, ""), "sheet": sheet_view, "ssk": ssk_view,
                      "last_count": last_count, "count_known": not ledger_error and balance is not None,
+                     "count_note": count_note,
                      "calculated": calc_view,
                      "incoming_verified_units": by_incoming.get(sku) if not incoming_error else None,
                      "incoming_note": incoming_error or ("Not added to on-hand. " + (incoming_gap or "")).strip(),
