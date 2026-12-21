@@ -1,0 +1,43 @@
+"""Regression checks for the staging hotfix: mode banner text and inventory problem kinds."""
+import pathlib
+import re
+import unittest
+
+ROOT = pathlib.Path(__file__).parent
+JS = (ROOT / "static" / "workspace.js").read_text()
+CSS = (ROOT / "static" / "workspace.css").read_text()
+HTML = (ROOT / "templates" / "workspace.html").read_text()
+
+
+class ModeNoticeTests(unittest.TestCase):
+    def test_status_text_never_goes_into_the_icon_span(self):
+        # #mode-notice is itself a div, so "div span" matched the .notice-icon span and the
+        # long status text was written into the small "i" icon, overlapping the heading.
+        self.assertNotIn('querySelector("div span")', JS)
+        self.assertGreaterEqual(JS.count('querySelector(":scope > div > span")'), 2)
+
+    def test_template_keeps_icon_outside_the_message_div(self):
+        block = re.search(r'id="mode-notice".*?</div>\s*</div>', HTML, re.S)
+        self.assertIsNotNone(block)
+        self.assertIn("notice-icon", block.group(0))
+
+
+class InventoryProblemKindTests(unittest.TestCase):
+    def test_unmapped_failed_and_review_are_labelled_separately(self):
+        self.assertIn('error_code==="not_configured"?["unmapped"', JS)
+        self.assertIn('["failed"', JS)
+        self.assertIn('["review"', JS)
+        self.assertIn("no Sheet connected", JS)
+
+    def test_read_error_tile_excludes_unmapped_sheets(self):
+        self.assertIn('s.error&&s.error_code!=="not_configured"', JS)
+        self.assertIn("Read errors", HTML)
+        self.assertNotIn("Source errors", HTML)
+
+    def test_each_kind_has_its_own_style(self):
+        self.assertIn(".source-problem.review strong", CSS)
+        self.assertIn(".source-problem.unmapped strong", CSS)
+
+
+if __name__ == "__main__":
+    unittest.main()
