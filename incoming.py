@@ -11,7 +11,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone
 
 from inventory import ERROR_VALUE, ERRORS as SHEET_ERRORS, SHEET_ID, SourceError, source_config
 from ledger_sources import SheetReader, column_letter, parse_day, parse_int
@@ -109,6 +109,7 @@ def parse_incoming(values_by_key: dict[str, list], today: date) -> dict:
             groups[key] = {"po": line["po"] or f"No PO (Sheet row {i + 2})", "tracking": line["tracking"], "lines": []}
             order.append(key)
         line["flags"] = line_flags(line, today)
+        line["_row"] = i + 2  # Sheet row number, so rows without tracking are never merged downstream
         groups[key]["lines"].append(line)
 
     shipments, history, incoming = [], [], {}
@@ -158,6 +159,9 @@ def _read_one(client_id: str, sheet_id: str, credentials: dict, today: date, fre
         result = {"id": client_id, **parse_incoming({key: block[:keep] for key, block in zip(letters, blocks)}, today)}
         if any(str(cell).strip() for block in blocks for row in block[keep:] for cell in (row or [])):
             result["truncated"] = True  # data past the rows read: never treated as the whole tab
+    if result.get("available"):
+        # When the Google read actually happened (UTC); a cached result keeps its original read time.
+        result["read_at"] = datetime.now(timezone.utc).isoformat()
     with _lock:
         now = time.monotonic()
         # Entries are per evaluation date, so expired ones are dropped here rather than piling up.
