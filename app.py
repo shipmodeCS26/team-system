@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo
 from flask import Flask, Response, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash
 
+import inbound_policy
+import inbound_queue
 import registry
 from tracking import CLIENTS, classify, parse_csv, parse_date, sample_shipments, tracker_update, utcnow
 from daily_update import build_update
@@ -406,6 +408,29 @@ def incoming():
     except (ValueError, KeyError, json.JSONDecodeError):
         return jsonify(error="Inventory configuration is invalid or incomplete."), 503
     return {"source": source, "as_of": utcnow().isoformat()}
+
+
+@app.get("/api/inbound/queue")
+@protected
+def inbound_queue_view():
+    """#85 A0: inbound check queue proposed from the current Incoming Stocks reads. Read-only:
+    nothing is stored, sent, requested or closed. One shared sign-in sees every client (owner-only
+    view); `client_id` only filters what is shown and is not authorization."""
+    if not inventory_enabled():
+        return jsonify(error="Google Sheets inventory is not connected."), 503
+    selected = request.args.get("client_id", "all")
+    if selected != "all" and registry.get(selected) is None:
+        return jsonify(error="Unknown client."), 400
+    ids = registry.ids() if selected == "all" else [selected]
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    try:
+        sources = read_incoming(ids, today)
+    except (ValueError, KeyError, json.JSONDecodeError):
+        return jsonify(error="Inventory configuration is invalid or incomplete."), 503
+    names = {client.id: client.name for client in registry.ROSTER}
+    queue = inbound_queue.build_queue(sources, names, today, inbound_policy.load())
+    return {**queue, "as_of": utcnow().isoformat(), "writes": "disabled", "sends": "none",
+            "access": "Owner-only view: one shared sign-in sees every client."}
 
 
 @app.get("/api/daily-update")
