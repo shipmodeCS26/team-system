@@ -18,7 +18,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -28,6 +28,8 @@ from google.oauth2 import service_account
 import client_rules
 import eod
 import ledger
+import ssk_sales
+import ssk_source
 from inventory import ERRORS as SHEET_ERRORS, SCOPES, SHEET_ID, SourceError, source_config
 
 log = logging.getLogger(__name__)
@@ -365,8 +367,6 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
         return {"client_id": client_id, "error_code": "no_rules",
                 "error": "No inventory rules are defined for this client yet."}
     reader = SheetReader(sheet_id, credentials)
-    rows = reader.daily_sales()
-    reports = eod.build_eod(rows, rules)
     enabled = estimates_enabled()
     estimates = private_estimates(client_id)
     zeros, zero_problems = zero_days(client_id) if enabled else ({}, [])
@@ -374,11 +374,37 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
         bool(private_baselines(client_id)) or (enabled and bool(estimates)))
     baselines, movements, problems = build_inputs(client_id, counts, receipts, adjustments, skus=set(rules.skus))
     today = datetime.now(ZoneInfo("America/New_York")).date()
+    source = ssk_sales.sales_source(client_id)
+    if source == "ssk":
+        # Issue #100: usage read-only from ShipSidekick, from the earliest count or estimate it must cover.
+        firsts = [b.day for b in baselines.values()] + ([e.day for e in estimates.values()] if enabled else [])
+        start = min(firsts, default=today - timedelta(days=ssk_sales.DEFAULT_DAYS))
+        try:
+            if not ssk_source.enabled():
+                raise ssk_source.SourceError("not_configured")
+            if start < today - timedelta(days=ssk_sales.max_days()):
+                raise ssk_source.SourceError("too_old")
+            sales = ssk_sales.snapshot(client_id, start, rules.organization)
+        except ssk_source.SourceError as error:
+            # No number without proven usage: the client shows a named source problem instead.
+            return {"client_id": client_id, "error_code": "sales_" + error.code, "sales_source": "ssk",
+                    "error": ssk_sales.message(error.code)}
+        reports = eod.build_eod(sales["rows"], rules) if sales["rows"] else {}
+        for day in sales["covered"]:
+            if day not in reports:
+                zeros.setdefault(day, "ShipSidekick (no shipments that day)")
+        sales_info = {"source": "ssk", "read_at": sales["read_at"],
+                      "covered_from": sales["covered"][0].isoformat() if sales["covered"] else None,
+                      "covered_through": sales["covered"][-1].isoformat() if sales["covered"] else None}
+    else:
+        reports = eod.build_eod(reader.daily_sales(), rules)
+        sales_info = {"source": "sheet"}
     result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements,
                                         tab_problems + problems + zero_problems, estimates=estimates,
                                         estimates_enabled=enabled, zero_days=zeros, today=today),
                        reports, rules)
     result["estimates_enabled"] = enabled
+    result["sales_source"] = sales_info
     with _lock:
         _cache[(client_id, sheet_id)] = (time.monotonic(), result)
     return result

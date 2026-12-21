@@ -81,6 +81,12 @@ function renderCalculated(){
   $("calculated-eod").innerHTML=clients.filter(c=>c.latest_eod).map(c=>{const e=c.latest_eod;return `<div class="eod-card"><strong>${esc(clientName(c.client_id))} — latest EOD ${esc(e.date)}</strong><span>${fmt(e.orders)} orders · ${fmt(e.missions)} missions · ${fmt(e.total_units)} units${e.needs_review?" · needs review":""}</span><small>${esc(e.audit)}</small>${(e.findings||[]).slice(0,5).map(f=>`<small class="finding">${esc(f)}</small>`).join("")}</div>`}).join("");
   const counts=rows.reduce((m,r)=>(m[r.status]=(m[r.status]||0)+1,m),{});
   $("calculated-status").textContent=rows.length?Object.entries(counts).map(([k,v])=>`${v} ${k.toLowerCase()}`).join(" · "):"Read-only";
+  // Where each client's daily usage came from (#100): the Sheet's Daily Sales, or a read-only ShipSidekick read.
+  const usageSource=c=>c.sales_source&&c.sales_source.source==="ssk"?`${esc(clientName(c.client_id))}: usage read from ShipSidekick ${esc(c.sales_source.covered_from||"")} to ${esc(c.sales_source.covered_through||"")} · read ${date(c.sales_source.read_at,true)}`:`${esc(clientName(c.client_id))}: usage from the Sheet's Daily Sales tab`;
+  $("calculated-sources").innerHTML=clients.filter(c=>!c.error).map(c=>`<small>${usageSource(c)}</small>`).join("");
+  // Usage still loading from ShipSidekick: check again shortly instead of leaving the client empty.
+  clearTimeout(renderCalculated.soon);
+  if(clients.some(c=>c.error_code==="sales_loading"))renderCalculated.soon=setTimeout(()=>loadCalculated(),10000);
 }
 const incomingFlagNames={missing_boxes:"Missing boxes",receipt_not_recorded:"Receipt not recorded",needs_transfer:"Needs transfer",sku_unverified:"SKU not verified",past_expected:"Past expected date"};
 function incomingCard(group){
