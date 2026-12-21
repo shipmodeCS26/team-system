@@ -161,6 +161,27 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(result["summary"]["open"], 1)
         self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
 
+    def test_blank_manual_tracking_covers_only_tracked_box_under_po(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-A",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Was the box received?",
+                                                  shipment="PO-SYN")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
+
+    def test_blank_manual_tracking_does_not_hide_several_boxes(self):
+        source = [{"id": "onset", "available": True, "shipments": [
+            {"po": "PO-SYN", "tracking": tracking, "flags": [],
+             "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}
+            for tracking in ("TRACK-A", "TRACK-B")]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Which box arrived?",
+                                                  shipment="PO-SYN")], date(2026, 12, 22))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 22))
+        self.assertEqual(result["summary"]["open"], 3)
+        self.assertEqual({it["tracking"][0] for it in result["items"] if it["auto"]}, {"TRACK-A", "TRACK-B"})
+        self.assertIn("Tracking needed", next(it for it in result["items"] if not it["auto"])["need"])
+
     def test_matching_tracking_and_po_ignore_case_and_outer_spaces(self):
         source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-A",
                    "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
