@@ -208,7 +208,22 @@ def with_auto(result: dict, incoming_sources: list[dict], today: date) -> dict:
     covered = {_followup_key(it, tracking)
                for it in result["items"] if it["status"] == "open" and it["shipment"]
                for tracking in (it["tracking"] or [""])}
-    extra = [it for it in auto_items(incoming_sources, today)
+    automatic = auto_items(incoming_sources, today)
+    by_po: dict[tuple[str, str], list[dict]] = {}
+    for item in automatic:
+        key = _followup_key(item, "")[:2]
+        by_po.setdefault(key, []).append(item)
+    # A blank manual tracking cell can represent one tracked box under its PO, but it cannot
+    # identify which box to cover when that PO has several. Keep all those automatic items.
+    for item in result["items"]:
+        if item["status"] != "open" or not item["shipment"] or item["tracking"]:
+            continue
+        matches = by_po.get(_followup_key(item, "")[:2], [])
+        if len(matches) == 1:
+            covered.add(_followup_key(matches[0], matches[0]["tracking"][0] if matches[0]["tracking"] else ""))
+        elif len(matches) > 1 and "tracking needed" not in item["need"].casefold():
+            item["need"] = (item["need"].rstrip("; ") + "; " if item["need"] else "") + "Tracking needed to identify each box"
+    extra = [it for it in automatic
              if _followup_key(it, it["tracking"][0] if it["tracking"] else "") not in covered]
     return aggregate(result["items"] + extra, result["problems"])
 
