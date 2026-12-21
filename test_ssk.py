@@ -738,6 +738,29 @@ class BackgroundQueueTests(unittest.TestCase):
         self.assertEqual(during, [{"id": "claritymd", "loading": True}, fast])
         self.assertEqual(ssk_source._refreshing, set())
 
+    def test_health_ping_refreshes_stores_only_when_warming_is_on(self):
+        calls = []
+        with patch("app.ssk_source.queue_snapshot", side_effect=lambda ids, days: calls.append(ids) or []):
+            with patch.dict("os.environ", {**KEYS, "SSK_API_ENABLED": "true"}, clear=True):
+                self.assertEqual(app.test_client().get("/api/health").status_code, 200)
+            self.assertEqual(calls, [])
+            with patch.dict("os.environ", {**KEYS, "SSK_API_ENABLED": "true", "SSK_WARM_ON_START": "true"}, clear=True):
+                body = app.test_client().get("/api/health").get_json()
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("ssk", json.dumps(body).lower())  # the public ping reveals nothing about stores
+
+    def test_workspace_as_of_is_the_oldest_store_read(self):
+        auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
+        env = {"SSK_API_ENABLED": "true", "WORKSPACE_USER": "owner", "SECRET_KEY": "s",
+               "WORKSPACE_PASSWORD_HASH": generate_password_hash("pw", method="pbkdf2:sha256")}
+        base = {"rows": [], "truncated": False, "skipped_statuses": [], "environment": "production"}
+        stores = [{**base, "id": "muravai", "fetched_at": "2026-12-21T14:00:00+00:00"},
+                  {**base, "id": "puravita", "fetched_at": "2026-12-21T13:50:00+00:00"},
+                  {"id": "onset", "loading": True}]
+        with patch.dict("os.environ", env, clear=True), patch("app.ssk_source.queue_snapshot", return_value=stores):
+            body = app.test_client().get("/api/workspace", headers=auth).get_json()
+        self.assertEqual(body["as_of"], "2026-12-21T13:50:00+00:00")
+
     def test_workspace_reports_loading_stores(self):
         auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
         env = {"SSK_API_ENABLED": "true", "WORKSPACE_USER": "owner", "SECRET_KEY": "s",

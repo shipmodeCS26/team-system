@@ -327,6 +327,9 @@ def knowledgebase_guide(slug):
 
 @app.get("/api/health")
 def health():
+    # A scheduled keep-awake ping lands here; it also refreshes the ShipSidekick store reads in the
+    # background (never blocking, same opt-in as SSK_WARM_ON_START), so No Movement opens with recent data.
+    warm_shipsidekick()
     return {"message": "Success! Your application is online.", "version": "workspace-1"}
 
 
@@ -356,7 +359,10 @@ def workspace():
                 "not_connected": [src["client_id"] for src in sources if src.get("error_code") == "not_configured"],
                 "loading": any(src.get("loading") for src in sources),
                 "shipments": [classify(dict(row, id=index + 1)) for index, row in enumerate(records)],
-                "as_of": utcnow().isoformat(), "writes": "disabled", "shopify_orders": shopify_order_clients(),
+                # The age of the data, not of this request: the oldest finished store read (a page served
+                # from the background cache must never look fresher than the ShipSidekick read behind it).
+                "as_of": min((src["fetched_at"] for src in sources if src.get("fetched_at")), default=utcnow().isoformat()),
+                "writes": "disabled", "shopify_orders": shopify_order_clients(),
                 "daily_orders": daily_order_clients(),
                 "integration": "ShipSidekick API (read-only)"}
     else:
