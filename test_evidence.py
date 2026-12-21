@@ -99,5 +99,16 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((data["skus"], data["rule_status"]), ([], "NONE"))
 
 
+class PageTests(unittest.TestCase):
+    def test_card_says_on_hand_is_unknown_and_incoming_is_not_added(self):
+        page = open("templates/workspace.html").read()
+        card = page[page.index('id="evidence-card"'):page.index('id="registry-card"')]
+        self.assertIn("Real on-hand stays unknown until it is reconciled; incoming is never added.", card)
+        js = open("static/workspace.js").read()
+        block = js[js.index("async function loadEvidence"):js.index("async function loadInventory")]
+        self.assertNotIn("innerHTML=r.", block.replace("innerHTML=r.skus", ""))  # every value passes through esc()
+        self.assertNotIn("verified", block.replace("incoming_verified_units", "").replace('==="VERIFIED"', "").lower())
+
+
 if __name__ == "__main__":
     unittest.main()
