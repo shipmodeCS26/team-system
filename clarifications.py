@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 
 from inventory import ERRORS as SHEET_ERRORS, SHEET_ID, SourceError, source_config
 from ledger_sources import SheetReader, column_letter, parse_day
@@ -110,7 +110,39 @@ AUTO_FLAGS = {"missing_boxes": ("needs_answer", "Sheet shows fewer boxes receive
               "past_expected": ("not_arrived", "Past the expected date and nothing received yet.", "Receive + count")}
 
 
-def auto_items(incoming_sources: list[dict]) -> list[dict]:
+def _business_days_before(day: date, count: int) -> date:
+    """Weekdays only. A warehouse holiday calendar is still an open integration."""
+    while count:
+        day -= timedelta(days=1)
+        if day.weekday() < 5:
+            count -= 1
+    return day
+
+
+def _receipt_followup(shipment: dict, today: date) -> tuple[str, str, str, bool] | None:
+    """The selected cadence: two weekdays before ETA, on ETA, then daily if unresolved."""
+    if not shipment.get("tracking"):
+        return ("needs_answer", "Tracking number is missing for this incoming shipment.",
+                "Confirm a tracking number for each box; confirm expected delivery date", False)
+    dates = [parse_day(line.get("expected_date", "")) for line in shipment.get("lines", [])]
+    dates = [day for day in dates if day]
+    if not dates:
+        return ("needs_answer", "Expected arrival date is missing or unreadable for this tracked shipment.",
+                "Confirm expected delivery date; identify each box by tracking number", False)
+    expected = min(dates)
+    first = _business_days_before(expected, 2)
+    if today < first:
+        return None
+    urgent = today == first or today >= expected
+    if today < expected:
+        question = f"Please confirm the plan to receive this tracked shipment by {expected.isoformat()}."
+    else:
+        question = f"Please confirm whether this tracked shipment was physically received (expected {expected.isoformat()})."
+    need = "Box count; label and condition photos; counted usable units; counted damaged units; damaged-item photos if any"
+    return ("needs_answer", question, need, urgent)
+
+
+def auto_items(incoming_sources: list[dict], today: date) -> list[dict]:
     """Questions raised by the existing Incoming Stocks flags. They change no numbers; marked as automatic."""
     items = []
     for source in incoming_sources:
@@ -118,16 +150,24 @@ def auto_items(incoming_sources: list[dict]) -> list[dict]:
         if cid not in CLIENT_NAMES or "error_code" in source or not source.get("available"):
             continue
         for shipment in source.get("shipments", []):
-            for flag, (group, why, need) in AUTO_FLAGS.items():
-                if flag not in shipment.get("flags", []):
-                    continue
-                products = sorted({line["product"] for line in shipment["lines"] if line.get("product")})
-                items.append({"client": CLIENT_NAMES[cid], "client_id": cid, "client_name": CLIENT_NAMES[cid],
-                              "group": group, "shipment": shipment["po"], "question": why, "need": need,
-                              "tracking": [shipment["tracking"]] if shipment.get("tracking") else [],
-                              "carrier": "", "carrier_date": "", "opened": "", "urgency": "", "status": "open",
-                              "answer": "", "answered_by": "", "answered_date": "", "row": None, "auto": True,
-                              "products": products, "urgent": False, "days_open": None, "opened_ok": True})
+            flags = [(group, why, need, True) for flag, (group, why, need) in AUTO_FLAGS.items()
+                     if flag in shipment.get("flags", [])]
+            followup = _receipt_followup(shipment, today)
+            if followup:
+                flags.append(followup)
+            if not flags:
+                continue
+            group = "needs_answer" if any(it[0] == "needs_answer" for it in flags) else "not_arrived"
+            why = " ".join(dict.fromkeys(it[1] for it in flags))
+            need = "; ".join(dict.fromkeys(part.strip() for it in flags for part in it[2].split(";") if part.strip()))
+            products = sorted({line["product"] for line in shipment["lines"] if line.get("product")})
+            items.append({"client": CLIENT_NAMES[cid], "client_id": cid, "client_name": CLIENT_NAMES[cid],
+                          "group": group, "shipment": shipment["po"], "question": why, "need": need,
+                          "tracking": [shipment["tracking"]] if shipment.get("tracking") else [],
+                          "carrier": "", "carrier_date": "", "opened": "", "urgency": "", "status": "open",
+                          "answer": "", "answered_by": "", "answered_date": "", "row": None, "auto": True,
+                          "products": products, "urgent": any(it[3] for it in flags), "days_open": None,
+                          "opened_ok": True})
     return items
 
 
@@ -156,11 +196,13 @@ def aggregate(items: list[dict], problems: list[dict]) -> dict:
                         "oldest_days": max((c["oldest_days"] for c in ordered), default=0)}}
 
 
-def with_auto(result: dict, incoming_sources: list[dict]) -> dict:
+def with_auto(result: dict, incoming_sources: list[dict], today: date) -> dict:
     """The Sheet's questions plus automatic ones, skipping an automatic item the Sheet already covers."""
-    covered = {(it["client_id"], it["shipment"].strip().lower()) for it in result["items"] if it["shipment"]}
-    extra = [it for it in auto_items(incoming_sources)
-             if (it["client_id"], it["shipment"].strip().lower()) not in covered]
+    covered = {(it["client_id"], it["shipment"].strip().lower(), tracking)
+               for it in result["items"] if it["shipment"] for tracking in it["tracking"]}
+    extra = [it for it in auto_items(incoming_sources, today)
+             if (it["client_id"], it["shipment"].strip().lower(),
+                 it["tracking"][0] if it["tracking"] else "") not in covered]
     return aggregate(result["items"] + extra, result["problems"])
 
 
