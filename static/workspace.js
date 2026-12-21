@@ -265,20 +265,20 @@ function exportDaily(){
 async function loadEvidence(){
   // #86 slice A: each source separate. Never adds incoming; on-hand stays unknown until reconciled.
   const client=state.client;if(client==="all")return;
-  const fmt=n=>n==null?"—":Number(n).toLocaleString(), cell=v=>v&&v.state==="UNAVAILABLE"?`<span class="muted">Unavailable</span><small>${esc(v.reason)}</small>`:"";
+  const fmt=n=>n==null?"—":Number(n).toLocaleString(), when=v=>v&&v!=="unknown"?date(v,true):"unknown", cell=v=>v&&v.state==="UNAVAILABLE"?`<span class="muted">Unavailable</span><small>${esc(v.reason)}</small>`:"";
   $("evidence-load").disabled=true;$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Loading…</td></tr>';
   try{
     const r=await api("/api/inventory/evidence?client_id="+encodeURIComponent(client));
     if(client!==state.client)return;
     const unavailable=Object.entries(r.sources||{}).filter(([,v])=>v!=="loaded").map(([,v])=>v);
-    const notes=(r.note?[r.note]:[]).concat(unavailable);
+    const notes=(r.note?[r.note]:[]).concat(r.mapping?.note?[r.mapping.note]:[]).concat(unavailable);
     $("evidence-notes").innerHTML=notes.map(n=>`<div class="source-problem">${esc(n)}</div>`).join("");$("evidence-notes").hidden=!notes.length;
-    $("evidence-rows").innerHTML=r.skus.length?r.skus.map(x=>`<tr><td><strong>${esc(x.sku)}</strong><small>${esc(x.label)}</small></td>`+
-      `<td>${cell(x.sheet)||`${fmt(x.sheet.remaining)}<small>Sheet as of ${esc(x.sheet.as_of||"unknown")}${x.sheet.report_status==="REVIEW"?" · REVIEW":""}</small>`}</td>`+
-      `<td>${cell(x.ssk)||`${fmt(x.ssk.available)} available<small>${fmt(x.ssk.committed)} committed</small>`}</td>`+
+    $("evidence-rows").innerHTML=r.skus.length?r.skus.map(x=>`<tr><td><strong>${esc(x.sku)}</strong><small>${esc(x.label)}</small>${x.mapping?.provisional?'<small class="finding">Provisional mapping</small>':""}</td>`+
+      `<td>${cell(x.sheet)||`${fmt(x.sheet.remaining)}<small>Sheet as of ${esc(x.sheet.as_of)} · read ${esc(when(x.sheet.read_at))}${x.sheet.report_status==="REVIEW"?" · REVIEW":""}</small>`}</td>`+
+      `<td>${cell(x.ssk)||`${fmt(x.ssk.available)} available<small>${fmt(x.ssk.committed)} committed · read ${esc(when(x.ssk.read_at))}</small>`}</td>`+
       `<td>${x.last_count?`${fmt(x.last_count.quantity)}<small>Counted ${esc(x.last_count.date)}</small>`:'<span class="muted">No approved count</span>'}</td>`+
-      `<td>${cell(x.calculated)||`${fmt(x.calculated.value)}<small>Provisional · ${x.calculated.ledger_status==="VERIFIED"?"ledger checks pass, not reconciled":esc(String(x.calculated.ledger_status||"").toLowerCase())}</small>`}</td>`+
-      `<td>${x.incoming_verified_units==null?'<span class="muted">—</span>':fmt(x.incoming_verified_units)}<small>${esc(x.incoming_note)}</small></td>`+
+      `<td>${cell(x.calculated)||`${fmt(x.calculated.value)}<small>Provisional · ${x.calculated.ledger_status==="VERIFIED"?"ledger checks pass, not reconciled":esc(String(x.calculated.ledger_status||"").toLowerCase())} · data through ${esc(x.calculated.data_through)} · read ${esc(when(x.calculated.read_at))}</small>`}</td>`+
+      `<td>${x.incoming_verified_units==null?'<span class="muted">—</span>':fmt(x.incoming_verified_units)}<small>${esc(x.incoming_note)}${x.incoming_read_at?" Read "+esc(when(x.incoming_read_at))+".":""}</small></td>`+
       `<td><span class="badge watch">Unknown</span><small>${esc(x.physical_on_hand.reason)}</small></td>`+
       `<td>${x.issues.slice(0,6).map(i=>`<small class="finding">${esc(i)}</small>`).join("")}${x.issues.length>6?`<small>…and ${x.issues.length-6} more</small>`:""}</td></tr>`).join(""):'<tr><td colspan="8" class="empty-cell">No SKUs to show for this client.</td></tr>';
   }catch(e){$("evidence-rows").innerHTML="";$("evidence-notes").textContent=e.message;$("evidence-notes").hidden=false}

@@ -61,6 +61,57 @@ class CombineTests(unittest.TestCase):
         self.assertNotIn(": 0", json.dumps(row))
 
 
+class ReviewFixTests(unittest.TestCase):
+    """Exact-head review of 3353bec: completeness, mapping status and read times."""
+
+    def run_combine(self, **changes):
+        args = dict(compare=COMPARE, sheet=SHEET, ssk_error=None, ledger=LEDGER, incoming=INCOMING, rule_status="APPROVED")
+        args.update(changes)
+        return evidence.combine("puravita", ["SKU-A"], {"SKU-A": "Sample"}, **args)
+
+    def test_truncated_or_unverified_incoming_is_never_loaded(self):
+        for incoming, text in ((dict(INCOMING, truncated=True), "more rows than were read"),
+                               (dict(INCOMING, unverified_lines=7), "7 line(s) left out")):
+            with self.subTest(text=text):
+                result = self.run_combine(incoming=incoming)
+                self.assertNotEqual(result["sources"]["incoming"], "loaded")
+                self.assertIn(text, result["sources"]["incoming"])
+                self.assertIn(text, result["skus"][0]["incoming_note"])
+                self.assertTrue(any(text in issue for issue in result["skus"][0]["issues"]))
+        self.assertEqual(self.run_combine()["sources"]["incoming"], "loaded")
+
+    def test_unapproved_mapping_is_labelled_provisional(self):
+        for status, text in (("PROPOSED", "proposed, not approved"), ("APPROVAL_RECORD_MISSING", "no approval record")):
+            with self.subTest(status=status):
+                result = self.run_combine(rule_status=status)
+                self.assertEqual(result["mapping"]["provisional"], True)
+                self.assertIn(text, result["mapping"]["note"])
+                self.assertIn(text, result["skus"][0]["issues"][0])
+        approved = self.run_combine(rule_status="APPROVED")
+        self.assertEqual((approved["mapping"]["provisional"], approved["mapping"]["note"]), (False, None))
+
+    def test_every_source_carries_its_read_time_or_says_unknown(self):
+        ledger = dict(LEDGER, fetched_at="2026-12-21T07:02:00+00:00", data_through="2026-12-20")
+        row = self.run_combine(ledger=ledger, incoming=dict(INCOMING, read_at="2026-12-21T07:03:00+00:00"))["skus"][0]
+        self.assertEqual((row["sheet"]["read_at"], row["ssk"]["read_at"]),
+                         ("2026-12-21T07:00:00+00:00", "2026-12-21T07:01:00+00:00"))
+        self.assertEqual((row["calculated"]["read_at"], row["calculated"]["data_through"]),
+                         ("2026-12-21T07:02:00+00:00", "2026-12-20"))
+        self.assertEqual(row["incoming_read_at"], "2026-12-21T07:03:00+00:00")
+        bare = self.run_combine(sheet={"report_status": "SOURCE VALUES"}, compare={"skus": COMPARE["skus"]})["skus"][0]
+        self.assertEqual((bare["sheet"]["as_of"], bare["sheet"]["read_at"], bare["ssk"]["read_at"],
+                          bare["calculated"]["read_at"], bare["incoming_read_at"]), ("unknown",) * 5)
+
+    def test_route_passes_the_real_rule_status(self):
+        with patch.dict("os.environ", RouteTests.ENV, clear=True), \
+                patch("app.read_dashboards", return_value=[dict(SHEET, rows=[])]), \
+                patch("app.read_incoming", return_value=[dict(INCOMING, id="puravita", truncated=True)]):
+            data = app_module.app.test_client().get("/api/inventory/evidence?client_id=puravita",
+                                                    headers=RouteTests.AUTH).get_json()
+        self.assertTrue(data["mapping"]["provisional"])  # PuraVita's rules are PROPOSED today
+        self.assertIn("incomplete", data["sources"]["incoming"])
+
+
 class RouteTests(unittest.TestCase):
     ENV = {"SECRET_KEY": "k", "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD": "pw", "INVENTORY_SHEETS_ENABLED": "true",
            "INVENTORY_SHEETS_JSON": json.dumps({"puravita": "S" * 25}),
@@ -107,6 +158,9 @@ class PageTests(unittest.TestCase):
         js = open("static/workspace.js").read()
         block = js[js.index("async function loadEvidence"):js.index("async function loadInventory")]
         self.assertNotIn("innerHTML=r.", block.replace("innerHTML=r.skus", ""))  # every value passes through esc()
+        self.assertIn("Provisional mapping", block)
+        for field in ("x.sheet.read_at", "x.ssk.read_at", "x.calculated.read_at", "x.calculated.data_through", "x.incoming_read_at"):
+            self.assertIn(field, block)
         self.assertNotIn("verified", block.replace("incoming_verified_units", "").replace('==="VERIFIED"', "").lower())
 
 

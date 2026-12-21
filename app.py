@@ -467,7 +467,7 @@ def inventory_evidence():
     if not ssk_error:
         compare["fetched_at"] = store.get("fetched_at")
     result = evidence.combine(client_id, list(rules.skus), getattr(rules, "labels", {}) or {}, compare, sheet,
-                              ssk_error, ledger_result, incoming_result)
+                              ssk_error, ledger_result, incoming_result, registry.rule_status(client_id))
     return {**result, "rule_status": registry.rule_status(client_id), "as_of": utcnow().isoformat(),
             "writes": "disabled"}
 
