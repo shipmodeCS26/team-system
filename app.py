@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from flask import Flask, Response, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash
 
+import evidence
 import inbound_policy
 import inbound_queue
 import registry
@@ -431,6 +432,44 @@ def inbound_queue_view():
     queue = inbound_queue.build_queue(sources, names, today, inbound_policy.load())
     return {**queue, "as_of": utcnow().isoformat(), "writes": "disabled", "sends": "none",
             "access": "Owner-only view: one shared sign-in sees every client."}
+
+
+@app.get("/api/inventory/evidence")
+@protected
+def inventory_evidence():
+    """#86 slice A: one client's per-SKU evidence, each source separate and labelled. Read-only.
+    Physical on-hand stays UNKNOWN; incoming is never added; a missing source is UNAVAILABLE."""
+    client_id = request.args.get("client_id", "")
+    if registry.get(client_id) is None:
+        return jsonify(error="Choose one client."), 400
+    rules = client_rules.package(client_id)
+    if rules is None:
+        return {"client_id": client_id, "skus": [], "rule_status": "NONE", "writes": "disabled",
+                "note": "No SKU rules for this client yet, so no SKU can be matched. Nothing is shown as zero."}
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    sheet = ssk_error = ledger_result = incoming_result = compare = None
+    try:
+        if inventory_enabled():
+            sheet = read_dashboards([client_id])[0]
+            incoming_result = read_incoming([client_id], today)[0]
+        if ledger_enabled():
+            ledger_result = calculate_clients([client_id])[0]
+    except (ValueError, KeyError, json.JSONDecodeError):
+        return jsonify(error="Inventory configuration is invalid or incomplete."), 503
+    store = ssk_source.read_stores([client_id])[0] if ssk_source.enabled() else None
+    if store is None:
+        ssk_error = "ShipSidekick is not connected."
+    elif "error_code" in store:
+        ssk_error = "ShipSidekick did not load: " + store["error"]
+    usable_sheet = sheet if sheet and not sheet.get("error") else None
+    compare = ssk_check.compare(client_id, [] if ssk_error else store["levels"], usable_sheet,
+                                False if ssk_error else store["truncated"])
+    if not ssk_error:
+        compare["fetched_at"] = store.get("fetched_at")
+    result = evidence.combine(client_id, list(rules.skus), getattr(rules, "labels", {}) or {}, compare, sheet,
+                              ssk_error, ledger_result, incoming_result, registry.rule_status(client_id))
+    return {**result, "rule_status": registry.rule_status(client_id), "as_of": utcnow().isoformat(),
+            "writes": "disabled"}
 
 
 @app.get("/api/daily-update")

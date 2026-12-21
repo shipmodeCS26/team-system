@@ -262,6 +262,28 @@ function exportDaily(){
   const url=URL.createObjectURL(new Blob([data.map(row=>row.map(cell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
   const a=document.createElement("a");a.href=url;a.download=`shipmode-shopify-vs-shipped-${r.date}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+async function loadEvidence(){
+  // #86 slice A: each source separate. Never adds incoming; on-hand stays unknown until reconciled.
+  const client=state.client;if(client==="all")return;
+  const fmt=n=>n==null?"—":Number(n).toLocaleString(), when=v=>v&&v!=="unknown"?date(v,true):"unknown", cell=v=>v&&v.state==="UNAVAILABLE"?`<span class="muted">Unavailable</span><small>${esc(v.reason)}</small>`:"";
+  $("evidence-load").disabled=true;$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Loading…</td></tr>';
+  try{
+    const r=await api("/api/inventory/evidence?client_id="+encodeURIComponent(client));
+    if(client!==state.client)return;
+    const unavailable=Object.entries(r.sources||{}).filter(([,v])=>v!=="loaded").map(([,v])=>v);
+    const notes=(r.note?[r.note]:[]).concat(r.mapping?.note?[r.mapping.note]:[]).concat(unavailable);
+    $("evidence-notes").innerHTML=notes.map(n=>`<div class="source-problem">${esc(n)}</div>`).join("");$("evidence-notes").hidden=!notes.length;
+    $("evidence-rows").innerHTML=r.skus.length?r.skus.map(x=>`<tr><td><strong>${esc(x.sku)}</strong><small>${esc(x.label)}</small>${x.mapping?.provisional?'<small class="finding">Provisional mapping</small>':""}</td>`+
+      `<td>${cell(x.sheet)||`${fmt(x.sheet.remaining)}<small>Sheet as of ${esc(x.sheet.as_of)} · read ${esc(when(x.sheet.read_at))}${x.sheet.report_status==="REVIEW"?" · REVIEW":""}</small>`}</td>`+
+      `<td>${cell(x.ssk)||`${fmt(x.ssk.available)} available<small>${fmt(x.ssk.committed)} committed · read ${esc(when(x.ssk.read_at))}</small>`}</td>`+
+      `<td>${x.last_count?`${fmt(x.last_count.quantity)}<small>Counted ${esc(x.last_count.date)}</small>`:'<span class="muted">No approved count</span>'}</td>`+
+      `<td>${cell(x.calculated)||`${fmt(x.calculated.value)}<small>Provisional · ${x.calculated.ledger_status==="VERIFIED"?"ledger checks pass, not reconciled":esc(String(x.calculated.ledger_status||"").toLowerCase())} · data through ${esc(x.calculated.data_through)} · read ${esc(when(x.calculated.read_at))}</small>`}</td>`+
+      `<td>${x.incoming_verified_units==null?'<span class="muted">—</span>':fmt(x.incoming_verified_units)}<small>${esc(x.incoming_note)}${x.incoming_read_at?" Read "+esc(when(x.incoming_read_at))+".":""}</small></td>`+
+      `<td><span class="badge watch">Unknown</span><small>${esc(x.physical_on_hand.reason)}</small></td>`+
+      `<td>${x.issues.slice(0,6).map(i=>`<small class="finding">${esc(i)}</small>`).join("")}${x.issues.length>6?`<small>…and ${x.issues.length-6} more</small>`:""}</td></tr>`).join(""):'<tr><td colspan="8" class="empty-cell">No SKUs to show for this client.</td></tr>';
+  }catch(e){$("evidence-rows").innerHTML="";$("evidence-notes").textContent=e.message;$("evidence-notes").hidden=false}
+  finally{$("evidence-load").disabled=state.client==="all"}
+}
 async function loadInventory(){
   if(!state.data)return;
   const request=++state.inventoryRequest,client=state.client;
@@ -371,7 +393,7 @@ async function load(){
       for(const c of state.data.clients){$("client-select").add(new Option(c.name,c.id));$("import-client").add(new Option(c.name,c.id))}
       const known=new Set(state.data.clients.map(c=>c.id));
       try{const saved=localStorage.getItem("shipmode-client");if(known.has(saved)||saved==="all")state.client=saved}catch{}
-      $("client-select").value=state.client;
+      $("client-select").value=state.client;$("evidence-load").disabled=state.client==="all";
     }
     if(state.data.mode==="ssk"){
       const sources=state.data.sources||[], ok=sources.filter(s=>!s.error_code&&!s.loading), waiting=sources.filter(s=>s.loading);
@@ -404,7 +426,7 @@ function exportQueue(){
 }
 document.querySelectorAll("[data-section]").forEach(el=>el.addEventListener("click",()=>section(el.dataset.section)));
 document.querySelectorAll("[data-tier],[data-filter]").forEach(el=>el.addEventListener("click",()=>{state.filter=el.dataset.tier||el.dataset.filter;state.page=1;render()}));
-$("client-select").addEventListener("change",e=>{if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
+$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
 $("search").addEventListener("input",e=>{state.search=e.target.value;state.page=1;render()});
 $("carrier-filter").addEventListener("change",e=>{state.carrier=e.target.value;state.page=1;render()});
 $("previous").addEventListener("click",()=>{state.page--;render()});$("next").addEventListener("click",()=>{state.page++;render()});
@@ -437,4 +459,5 @@ $("confirm-import").addEventListener("click",async()=>{
   $("confirm-import").disabled=true;
   try{const result=await api("/api/import",{method:"POST",body:JSON.stringify({client_id:$("import-client").value,csv:await file.text()})});$("import-result").textContent=`${result.inserted} added, ${result.updated} updated.`;await load()}catch(e){$("import-result").textContent=e.message}finally{$("confirm-import").disabled=false}
 });
+$("evidence-load").addEventListener("click",loadEvidence);
 load();setInterval(()=>{if(!document.hidden && !$("detail-dialog").open && !$("import-dialog").open && !$("update-dialog").open && !$("eod-dialog").open){load();if(state.section==="inventory")loadInventory()}},60000);
