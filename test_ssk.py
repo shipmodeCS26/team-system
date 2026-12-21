@@ -1,6 +1,8 @@
 import base64
 import json
 import unittest
+import threading
+import time
 from unittest.mock import patch
 
 import requests
@@ -705,6 +707,35 @@ class BackgroundQueueTests(unittest.TestCase):
                 patch("ssk_source.read_shipment_stores", side_effect=RuntimeError("boom")), \
                 patch("ssk_source._spawn", lambda target, args: self.assertRaises(RuntimeError, target, *args)):
             self.assertEqual(ssk_source.queue_snapshot(["muravai"], 30), [{"id": "muravai", "loading": True}])
+        self.assertEqual(ssk_source._refreshing, set())
+
+    def test_each_store_is_served_as_soon_as_its_own_read_finishes(self):
+        fast = {"id": "muravai", "rows": [], "truncated": False, "skipped_statuses": [],
+                "environment": "production", "fetched_at": "x"}
+        slow_started, release = threading.Event(), threading.Event()
+
+        def read(client_ids, days):
+            if client_ids == ["claritymd"]:
+                slow_started.set()
+                release.wait(5)
+                return [{**fast, "id": "claritymd"}]
+            return [fast]
+
+        with patch.dict("os.environ", {**KEYS, "SSK_API_KEY_CLARITYMD": "k"}, clear=True), \
+                patch("ssk_source.read_shipment_stores", side_effect=read):
+            worker = threading.Thread(target=ssk_source._refresh, args=(["claritymd", "muravai"], 30))
+            ssk_source._refreshing.update({("claritymd", 30), ("muravai", 30)})
+            worker.start()
+            slow_started.wait(5)
+            for _ in range(100):
+                if ("muravai", 30) in ssk_source._snapshots:
+                    break
+                time.sleep(0.01)
+            with patch("ssk_source._spawn", lambda target, args: None):
+                during = ssk_source.queue_snapshot(["claritymd", "muravai"], 30)
+            release.set()
+            worker.join(5)
+        self.assertEqual(during, [{"id": "claritymd", "loading": True}, fast])
         self.assertEqual(ssk_source._refreshing, set())
 
     def test_workspace_reports_loading_stores(self):

@@ -39,5 +39,14 @@ class InventoryProblemKindTests(unittest.TestCase):
         self.assertIn(".source-problem.unmapped strong", CSS)
 
 
+class LoadingStateTests(unittest.TestCase):
+    def test_stores_still_loading_never_show_zero(self):
+        # After a restart every store is re-read in the background; until then the page
+        # must say it is loading, not show 0 shipments as if nothing were stalled.
+        self.assertIn("const stillLoading", JS)
+        self.assertIn('busy?"…":rows.filter(exception).length', JS)
+        self.assertIn("Loading shipments from ShipSidekick", JS)
+
+
 if __name__ == "__main__":
     unittest.main()

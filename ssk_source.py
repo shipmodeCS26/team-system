@@ -343,14 +343,23 @@ def _spawn(target, args):
     threading.Thread(target=target, args=args, daemon=True).start()
 
 
-def _refresh(client_ids, days):
+def _refresh_one(client_id, days):
     try:
-        for store in read_shipment_stores(client_ids, days):
+        for store in read_shipment_stores([client_id], days):
             with _lock:
                 _snapshots[(store["id"], days)] = (time.monotonic(), store)
     finally:
         with _lock:
-            _refreshing.difference_update((cid, days) for cid in client_ids)
+            _refreshing.discard((client_id, days))
+
+
+def _refresh(client_ids, days):
+    """Publish each store as soon as its own read finishes, so a large store never holds back
+    the others (after a restart every store is read again)."""
+    with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
+        futures = [pool.submit(_refresh_one, cid, days) for cid in client_ids]
+    for future in futures:
+        future.result()  # an unexpected error still surfaces (the running marker is already cleared)
 
 
 def queue_snapshot(client_ids, days):
