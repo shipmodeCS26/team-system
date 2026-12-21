@@ -196,16 +196,20 @@ def aggregate(items: list[dict], problems: list[dict]) -> dict:
                         "oldest_days": max((c["oldest_days"] for c in ordered), default=0)}}
 
 
+def _followup_key(item: dict, tracking: str) -> tuple[str, str, str]:
+    """Match one client, PO and tracking; blank tracking is an explicit unknown key."""
+    return (item["client_id"], item["shipment"].strip().casefold(), tracking.strip().casefold())
+
+
 def with_auto(result: dict, incoming_sources: list[dict], today: date) -> dict:
     """The Sheet's questions plus automatic ones, skipping an automatic item the Sheet already covers."""
     # An answer is not a verified receipt. Only an open, matching manual question
     # stands in for an automatic one; answered/closed rows cannot silently stop checks.
-    covered = {(it["client_id"], it["shipment"].strip().lower(), tracking)
+    covered = {_followup_key(it, tracking)
                for it in result["items"] if it["status"] == "open" and it["shipment"]
-               for tracking in it["tracking"]}
+               for tracking in (it["tracking"] or [""])}
     extra = [it for it in auto_items(incoming_sources, today)
-             if (it["client_id"], it["shipment"].strip().lower(),
-                 it["tracking"][0] if it["tracking"] else "") not in covered]
+             if _followup_key(it, it["tracking"][0] if it["tracking"] else "") not in covered]
     return aggregate(result["items"] + extra, result["problems"])
 
 
