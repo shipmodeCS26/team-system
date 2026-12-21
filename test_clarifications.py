@@ -152,6 +152,24 @@ class AutoTests(unittest.TestCase):
         self.assertEqual(result["summary"]["open"], 1)
         self.assertTrue(any(it["auto"] and it["status"] == "open" for it in result["clients"][0]["needs_answer"]))
 
+    def test_open_manual_missing_tracking_suppresses_same_auto_question(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Which box is this?",
+                                                  shipment="PO-SYN")], date(2026, 12, 21))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 21))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
+
+    def test_matching_tracking_and_po_ignore_case_and_outer_spaces(self):
+        source = [{"id": "onset", "available": True, "shipments": [{"po": "PO-SYN", "tracking": "TRACK-A",
+                   "flags": [], "lines": [{"product": "Sample", "expected_date": "12/21/2026"}]}]}]
+        manual = clarifications.parse([HEADER, row("Onset", "Needs your answer", "Confirm box",
+                                                  shipment=" po-syn ", tracking="track-a")], date(2026, 12, 21))
+        result = clarifications.with_auto(manual, source, date(2026, 12, 21))
+        self.assertEqual(result["summary"]["open"], 1)
+        self.assertFalse(result["clients"][0]["needs_answer"][0]["auto"])
+
 
 class SlackTextTests(unittest.TestCase):
     def test_lists_open_items_only(self):
