@@ -198,8 +198,11 @@ def aggregate(items: list[dict], problems: list[dict]) -> dict:
 
 def with_auto(result: dict, incoming_sources: list[dict], today: date) -> dict:
     """The Sheet's questions plus automatic ones, skipping an automatic item the Sheet already covers."""
+    # An answer is not a verified receipt. Only an open, matching manual question
+    # stands in for an automatic one; answered/closed rows cannot silently stop checks.
     covered = {(it["client_id"], it["shipment"].strip().lower(), tracking)
-               for it in result["items"] if it["shipment"] for tracking in it["tracking"]}
+               for it in result["items"] if it["status"] == "open" and it["shipment"]
+               for tracking in it["tracking"]}
     extra = [it for it in auto_items(incoming_sources, today)
              if (it["client_id"], it["shipment"].strip().lower(),
                  it["tracking"][0] if it["tracking"] else "") not in covered]
