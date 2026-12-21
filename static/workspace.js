@@ -115,7 +115,7 @@ async function openDailyUpdate(){
     const result=await api(`/api/daily-update?client_id=${encodeURIComponent(client)}`);
     if(client!==state.client)return;  // the client changed while loading: never show another client's text
     $("update-text").value=result.text;
-    const notes=[result.draft?"The source is under review: the text starts with a DRAFT line. Check the Sheet before posting.":"",result.incoming_error?`Incoming shipments were left out: ${result.incoming_error}`:"",result.held_back?.length?`Not included (fully or partly) because no verified SKU or quantity: ${result.held_back.join(", ")}. Check them in the Incoming panel.`:"",result.incoming_truncated?"The Incoming Stocks tab is longer than ShipMode reads; later shipments may be missing from this text.":""].filter(Boolean);
+    const notes=[result.draft?"The text starts with an internal DRAFT line: check the Sheet, then remove that line before posting. Balances are labelled as Sheet estimates until they are reconciled with a verified count.":"",result.incoming_error?`Incoming shipments were left out: ${result.incoming_error}`:"",result.held_back?.length?`Not included (fully or partly) because no verified SKU or quantity: ${result.held_back.join(", ")}. Check them in the Incoming panel.`:"",result.incoming_truncated?"The Incoming Stocks tab is longer than ShipMode reads; later shipments may be missing from this text.":""].filter(Boolean);
     $("update-warning").textContent=notes.join(" ");$("update-warning").hidden=!notes.length;
     $("update-read-at").textContent=`Built from the Sheet as read ${result.sheet_read_at?date(result.sheet_read_at,true):"just now"}.`;
     $("update-dialog").showModal();

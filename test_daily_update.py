@@ -36,15 +36,36 @@ class BuildUpdateTests(unittest.TestCase):
         result = build_update("Muravai", dict(SOURCE, report_status="REVIEW",
                                               warnings=["1 row(s) contain pending or formula-error values"]))
         self.assertTrue(result["draft"])
-        self.assertTrue(result["text"].startswith("DRAFT (source under review): Report marked REVIEW; "
-                                                  "1 row(s) contain pending or formula-error values."))
-        self.assertFalse(build_update("Muravai", SOURCE)["draft"])
+        self.assertTrue(result["text"].startswith(
+            "DRAFT (internal, remove before posting): Balances are Sheet values, not reconciled with a verified "
+            "count; Report marked REVIEW; 1 row(s) contain pending or formula-error values. Check the Sheet first."))
+        self.assertTrue(build_update("Muravai", SOURCE)["draft"])  # unreconciled balances are always a draft
+        self.assertFalse(build_update("Muravai", SOURCE, balances_verified=True)["draft"])
 
     def test_pending_values_are_restated_not_computed(self):
         row = {"product": "Bundle", "remaining": "#REF!", "cover": "PENDING", "status": "MAPPING REVIEW"}
         text = build_update("Muravai", dict(SOURCE, rows=[row]))["text"]
-        self.assertIn("• Bundle: remaining: #REF!, days of cover: PENDING (MAPPING REVIEW)", text)
+        # An error or pending value never reaches client text; the row is named in the internal line.
+        client_text = text.split("\n", 2)[2]
+        self.assertNotIn("#REF!", client_text)
+        self.assertNotIn("Bundle", client_text)
+        self.assertIn("Left out because the Sheet shows an error or pending value: Bundle", text.split("\n")[0])
         self.assertNotIn("Earliest to run out", text)
+
+    def test_unreconciled_balances_are_labelled_estimates_with_their_source(self):
+        text = build_update("Muravai", SOURCE)["text"]
+        self.assertIn("These figures are estimates from our inventory Sheet as of 28 Sep 2026.", text)
+        self.assertIn("• Filtered Showerhead: 2,354 units", text)  # the number stays, labelled as an estimate
+        for anxious in ("pending verification", "count in progress", "waiting on the count"):
+            self.assertNotIn(anxious, text.lower())
+        verified = build_update("Muravai", SOURCE, balances_verified=True)["text"]
+        self.assertNotIn("estimates from our inventory Sheet", verified)
+        self.assertFalse(verified.startswith("DRAFT"))
+
+    def test_incoming_lines_are_kept_when_balances_are_not_reconciled(self):
+        result = build_update("Muravai", dict(SOURCE, report_status="REVIEW"),
+                              parse_incoming(columns(ROWS), TODAY) | {"id": "muravai"})
+        self.assertIn("Incoming, not yet in stock:", result["text"])
 
     def test_incoming_is_listed_separately_with_flags(self):
         result = build_update("Muravai", SOURCE, parse_incoming(columns(ROWS), TODAY) | {"id": "muravai"})
