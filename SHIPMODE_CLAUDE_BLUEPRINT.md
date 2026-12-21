@@ -516,8 +516,8 @@ checks. It touches no external system and needs no business decision to start.
 | C6 | #27: app is read-only to Slack | #28: optional internal alert post | Scope | Gly | `[OPEN]` Off by default until decided |
 | C7 | #11 and #26 each specify a Slack reader and alias table | One shared reader and alias table | Duplication risk | Gly | `[PROPOSED]` Build once, used by both |
 | C8 | Generic Build Rules Pack branch, merge and tag rules | `FACTORY_WORKFLOW.md` and builder skill | Process | Gly | `[CURRENT]` Pack is reference only |
-| C9 | `FACTORY_WORKFLOW.md` s.8 safety flags | App code | No code reads the flags | Gly | `[CURRENT]` after #70: `safety.py` fails closed and `test_safety.py` fails on any unguarded external write. Render values still not inspected |
-| C10 | `docs/V1_PLAN.md`: Muravai rules APPROVED | `docs/clients/muravai/RULES.md` header: source TSV, no approver, date or version | Missing approval record | Gly, Carlos | `[OPEN]` (D7). After #70 the code requires an approval record (`client_rules.approval_status`), so Muravai shows REVIEW until it is filled in |
+| C9 | `FACTORY_WORKFLOW.md` s.8 safety flags | App code | No code reads the flags | Gly | `[CURRENT]` after #70/#77: `safety.py` fails closed; `outbound.write()` is the one runtime-guarded path for outside writes; `test_safety.py` flags direct writes (aliases, generic requests, nested modules) as supplementary detection, not a proof. Render values still not inspected |
+| C10 | `docs/V1_PLAN.md`: Muravai rules APPROVED | `docs/clients/muravai/RULES.md` header: source TSV, no approver, date or version | Missing approval record | Gly, Carlos | `[OPEN]` (D7). After #70 the code requires an approval record (`client_rules.approval_status`), so Muravai shows REVIEW until it is filled in. After #77 the record's version must match `rule_version.digest` of the package settings, its code and `eod.py`; any change there needs a new approval |
 
 ## 15. Open decisions (ask Gly one at a time, with a recommendation)
 

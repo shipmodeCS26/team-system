@@ -7,12 +7,12 @@ is a separate, approval-gated step (FACTORY_WORKFLOW.md, section 8).
 """
 from __future__ import annotations
 
-import hashlib
-import pathlib
 import re
+import sys
 from collections import Counter
 
 import eod
+import rule_version
 from eod import OrderResult, parse_items
 
 ORGANIZATION = "Muravai"
@@ -134,18 +134,18 @@ def decompose_stock(matched: dict, components: list) -> dict:
     }
 
 
-VERSION = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()[:12]
-
-
 class _Rules:
     client_id = "muravai"
     organization = ORGANIZATION
     skus = SKUS
     labels = LABELS
     status = "APPROVED"
-    # Hash of this module: any change to the Muravai rules needs a new approval record in
-    # rule_approvals.py (Issue #70, blueprint C10/D7).
-    version = VERSION
+
+    @property
+    def version(self) -> str:
+        """Hash of this module and the shared EOD parsing (eod.py): any change to either needs a new
+        approval record in rule_approvals.py (Issues #70 and #77, blueprint C10/D7)."""
+        return rule_version.digest([self.client_id], [sys.modules[__name__], eod])
     source = "docs/clients/muravai/RULES.md"
     order_usage = staticmethod(lambda items: order_usage(items))
     shopify_match = staticmethod(lambda variant: shopify_match(variant))
