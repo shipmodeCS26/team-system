@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from flask import Flask, Response, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash
 
+import registry
 from tracking import CLIENTS, classify, parse_csv, parse_date, sample_shipments, tracker_update, utcnow
 from daily_update import build_update
 from dashboard_image import render_png
@@ -349,6 +350,7 @@ def workspace():
                             "truncated": store["truncated"], "skipped_statuses": store["skipped_statuses"],
                             "environment": store["environment"], "fetched_at": store["fetched_at"]})
         return {"mode": "ssk", "clients": CLIENTS, "sources": sources, "lookback_days": days,
+                "not_connected": [src["client_id"] for src in sources if src.get("error_code") == "not_configured"],
                 "loading": any(src.get("loading") for src in sources),
                 "shipments": [classify(dict(row, id=index + 1)) for index, row in enumerate(records)],
                 "as_of": utcnow().isoformat(), "writes": "disabled", "shopify_orders": shopify_order_clients(),
@@ -356,10 +358,20 @@ def workspace():
                 "integration": "ShipSidekick API (read-only)"}
     else:
         records = sample_shipments()
-    return {"mode": "live" if live() else "demo", "clients": CLIENTS,
+    # A client with no shipment source in this mode is "not connected", never an empty (zero) queue.
+    not_connected = [] if live() else [client.id for client in registry.ROSTER if not client.demo]
+    return {"mode": "live" if live() else "demo", "clients": CLIENTS, "not_connected": not_connected,
             "shipments": [classify(row) for row in records], "as_of": utcnow().isoformat(),
             "integration": "Awaiting verified ShipSidekick connection", "shopify_orders": shopify_order_clients(),
             "daily_orders": daily_order_clients()}
+
+
+@app.get("/api/registry")
+@protected
+def client_registry():
+    """#88: the client roster, each client's rule status, and which private sources are set up.
+    Read-only. Never returns a setting's value, ID, URL or secret."""
+    return {**registry.snapshot(), "as_of": utcnow().isoformat(), "writes": "disabled"}
 
 
 @app.get("/api/inventory")

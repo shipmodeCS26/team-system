@@ -3,14 +3,10 @@ from datetime import datetime, timezone, timedelta
 import csv
 import io
 
-CLIENTS = [
-    {"id": "claritymd", "name": "ClarityMD", "initials": "CM"},
-    {"id": "fascial-labs", "name": "Fascial. Labs", "initials": "FL"},
-    {"id": "muravai", "name": "Muravai", "initials": "MU"},
-    {"id": "nuerosmile", "name": "NeuroSmile", "initials": "NS"},
-    {"id": "puravita", "name": "PuraVita", "initials": "PV"},
-    {"id": "onset", "name": "Onset", "initials": "ON"},
-]
+import registry
+
+# A view of the registry (Issue #88); never a second client list.
+CLIENTS = registry.as_dicts()
 MOVEMENT = {"in_transit", "out_for_delivery", "available_for_pickup", "delivered", "return_to_sender"}
 STATUS = MOVEMENT | {"pre_transit", "unknown", "failure", "cancelled"}
 
@@ -175,7 +171,8 @@ def sample_shipments():
         (2, "in_transit", True, "fulfilled"), (1, "delivered", True, "fulfilled"),
     ]
     result = []
-    for client_index, client in enumerate(CLIENTS):
+    # Only the original demo clients get sample rows; a newer client is never shown invented shipments.
+    for client_index, client in enumerate(registry.as_dicts(demo_only=True)):
         for i, (days, status, moved, fulfillment) in enumerate(examples):
             days += client_index % 2 if status != "delivered" else 0
             number = "DEMO-%s-%04d" % (client["initials"], i + 1)

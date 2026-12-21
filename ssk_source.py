@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+import registry
+
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
 READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments"})
@@ -94,7 +96,8 @@ def api_key(client_id):
     if own:
         return own
     shared = os.getenv("SSK_API_KEY_ALL", "").strip()
-    if not shared:
+    client = registry.get(client_id)
+    if not shared or client is None or not client.shared_ssk:  # never a guessed store slug (#88)
         return ""
     key = StoreKey(shared)
     key.store = store_slug(client_id)
