@@ -32,6 +32,15 @@ shows, until the two match every day for two weeks (shadow mode).
 - `INVENTORY_BASELINES_JSON` — approved counts for clients without a Manual Counts tab:
   `{"fascial-labs": {"FAS001": {"quantity": 10990, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Carlos"}}}`
 
+- `INVENTORY_ESTIMATES_ENABLED` (default `false`) + estimate entries in `INVENTORY_BASELINES_JSON` (issue #86 slice E): a labelled starting balance for a SKU with no approved count. Synthetic example:
+  `{"client-x": {"SKU-A": {"basis": "ESTIMATE", "quantity": 1000, "cutoff_day": "2027-01-04", "timing": "before_processing", "aligned": "opening", "aligned_checked_by": "Name", "source": "system snapshot + warehouse receipts", "set_by": "Name", "included_receipts": ["Receipts:RC-11"], "receipts_reviewed_by": "Name"}}}`
+  - Only an opening (`before_processing`) or closing (`after_processing`) snapshot is accepted; a mid-day snapshot is rejected.
+  - The number is withheld (INCOMPLETE) when any receipt or adjustment for the SKU has no Record ID, is on or before the snapshot without being listed in `included_receipts`, shares a Record ID with a different row, or when a day from the snapshot through yesterday has no Daily Sales rows and no entry in `INVENTORY_ZERO_DAYS_JSON` (`{"client-x": {"2027-01-09": "Name"}}`).
+  - The result is labelled with the date it is calculated through (never today) and is never VERIFIED.
+  - An approved count for the SKU always replaces the estimate; the calculation restarts from the approved count's cutoff.
+  - Rollback: set `INVENTORY_ESTIMATES_ENABLED=false` or remove the entry; nothing is stored, so the next request returns "No approved count" again.
+  - Real values live only in private Render settings, never in Git.
+
 ## Client status
 
 | Client | Rules | Approved count | Blocking |
