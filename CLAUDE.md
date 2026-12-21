@@ -8,3 +8,11 @@ Technical plans are approved by Codex (`TECHNICAL PLAN APPROVED` on the Issue), 
 Read `docs/V1_PLAN.md`, `SHIPMODE_CLAUDE_BLUEPRINT.md`, `BRAND.md`, and the client rules in `docs/clients/` before editing.
 
 Read `SHIPMODE_CLAUDE_BLUEPRINT.md`, `BUILD_WORKFLOW.md`, and `README.md` before editing. Work on a separate branch or worktree, keep client Sheets read-only, and do not enable production writes. State acceptance criteria, run relevant tests, and report file-and-line findings or changes for Codex review. Never commit secrets or client exports.
+
+## Operational answers: complete context and one consistent answer
+
+Before answering an operational question, load the private `shipmode-ops` skill and check the relevant approved rules. Resolve the client, order/SKU or case, question, and as-of period. Read the available source records, current exceptions, commitments, and prior messages or reports that bear on the answer. Check whether Orlando or another ShipMode channel has already given a different answer. A message is evidence of what was said, not proof that its claim is true.
+
+If sources or prior answers disagree, show the conflict to Gly and mark the answer REVIEW; do not choose a convenient version or send a definitive client reply. State what each source says, its time, what has been verified, what remains unknown, who must resolve it, and the next action. Do not invent quantities, dates, causes, promises, approvals, or missing context. Unknown is not zero. If a required private skill or source is unavailable, say so and leave the affected claim unverified.
+
+Draft replies with the full material context the recipient needs: the verified answer, source and as-of time, relevant history or exceptions, remaining uncertainty, and the owner and next step when action is pending. Keep one consistent factual basis across Gly, Orlando, Slack, WhatsApp, Sheets, and client reports. Do not impersonate Gly or send as her. Correct a previously sent answer with a new, traceable correction; never silently rewrite it. Keep private records and message text out of this public repository.
