@@ -19,7 +19,7 @@ SOURCE = {"id": "muravai", "as_of": "28 Sep 2026", "report_status": "SOURCE VALU
 
 class BuildUpdateTests(unittest.TestCase):
     def test_every_product_is_stated_separately_with_sheet_values(self):
-        text = build_update("Muravai", SOURCE)["text"]
+        text = build_update("Muravai", SOURCE, balances_verified=True)["text"]
         self.assertIn("Hi @channel! Here is the Muravai Inventory Update as of 28 Sep 2026.", text)
         self.assertIn("• Replacement Filters, 3-Pack: 12 units, less than 1 day of cover (REORDER NOW)", text)
         self.assertIn("• Filtered Showerhead: 2,354 units, 10.9 days of cover (REORDER NOW)", text)
@@ -27,7 +27,7 @@ class BuildUpdateTests(unittest.TestCase):
         self.assertNotIn("days left", text)
 
     def test_earliest_stockout_and_out_of_stock(self):
-        text = build_update("Muravai", SOURCE)["text"]
+        text = build_update("Muravai", SOURCE, balances_verified=True)["text"]
         self.assertIn("Out of stock now: Shower Hose.", text)
         self.assertIn("Earliest to run out: Replacement Filters, 3-Pack (less than 1 day of cover at the Sheet's "
                       "current daily demand of 481.8/day). This is an estimate.", text)
@@ -36,18 +36,28 @@ class BuildUpdateTests(unittest.TestCase):
         result = build_update("Muravai", dict(SOURCE, report_status="REVIEW",
                                               warnings=["1 row(s) contain pending or formula-error values"]))
         self.assertTrue(result["draft"])
-        self.assertTrue(result["text"].startswith("DRAFT (source under review): Report marked REVIEW; "
+        self.assertTrue(result["text"].startswith("DRAFT (source under review): Physical on-hand is pending independent verification; Report marked REVIEW; "
                                                   "1 row(s) contain pending or formula-error values."))
-        self.assertFalse(build_update("Muravai", SOURCE)["draft"])
+        self.assertNotIn("12 units", result["text"])
+        self.assertFalse(build_update("Muravai", SOURCE, balances_verified=True)["draft"])
+
+    def test_unreconciled_sheet_never_becomes_stock_claim_in_draft(self):
+        result = build_update("Muravai", SOURCE)
+        self.assertTrue(result["draft"])
+        self.assertIn("Physical on-hand and stock coverage are pending verification", result["text"])
+        for unsupported in ("12 units", "2,354 units", "Out of stock now", "Earliest to run out", "REORDER NOW", "9,000"):
+            self.assertNotIn(unsupported, result["text"])
 
     def test_pending_values_are_restated_not_computed(self):
         row = {"product": "Bundle", "remaining": "#REF!", "cover": "PENDING", "status": "MAPPING REVIEW"}
         text = build_update("Muravai", dict(SOURCE, rows=[row]))["text"]
-        self.assertIn("• Bundle: remaining: #REF!, days of cover: PENDING (MAPPING REVIEW)", text)
+        self.assertNotIn("#REF!", text)
+        self.assertNotIn("PENDING (MAPPING REVIEW)", text)
         self.assertNotIn("Earliest to run out", text)
 
     def test_incoming_is_listed_separately_with_flags(self):
-        result = build_update("Muravai", SOURCE, parse_incoming(columns(ROWS), TODAY) | {"id": "muravai"})
+        result = build_update("Muravai", SOURCE, parse_incoming(columns(ROWS), TODAY) | {"id": "muravai"},
+                              balances_verified=True)
         text = result["text"]
         self.assertEqual(result["held_back"], ["PO7"])
         incoming = text.split("Incoming, not yet in stock:")[1]
@@ -62,7 +72,8 @@ class BuildUpdateTests(unittest.TestCase):
     def test_partly_held_back_po_is_reported(self):
         rows = [line("PO40", "T40", "Filtered Showerhead", "MUR002", "60", "In Transit", "NOT ARRIVED"),
                 line("PO40", "T40", "Nozzle", "REVIEW", "5", "In Transit", "REVIEW — NOT COUNTED")]
-        result = build_update("Muravai", SOURCE, parse_incoming(columns(rows), TODAY) | {"id": "muravai"})
+        result = build_update("Muravai", SOURCE, parse_incoming(columns(rows), TODAY) | {"id": "muravai"},
+                              balances_verified=True)
         self.assertEqual(result["held_back"], ["PO40"])
         self.assertIn("• PO40: Filtered Showerhead 60", result["text"])
         self.assertNotIn("Nozzle", result["text"])
@@ -71,7 +82,8 @@ class BuildUpdateTests(unittest.TestCase):
 
     def test_blank_product_name_uses_sku(self):
         rows = [line("PO41", "T41", "", "MUR002", "60", "In Transit", "NOT ARRIVED")]
-        result = build_update("Muravai", SOURCE, parse_incoming(columns(rows), TODAY) | {"id": "muravai"})
+        result = build_update("Muravai", SOURCE, parse_incoming(columns(rows), TODAY) | {"id": "muravai"},
+                              balances_verified=True)
         self.assertEqual(result["held_back"], [])
         self.assertIn("• PO41: MUR002 60", result["text"])
 
@@ -111,6 +123,9 @@ class DailyUpdateApiTests(unittest.TestCase):
         self.assertNotIn("Incoming, not yet in stock", body["text"])
         self.assertEqual(body["incoming_error"], "No workbook")
         self.assertIn("sheet_read_at", body)  # the dialog names which Sheet read the text came from
+        self.assertTrue(body["draft"])
+        self.assertNotIn("2,354 units", body["text"])
+        self.assertNotIn("Earliest to run out", body["text"])
 
     def test_missing_incoming_tab_is_reported(self):
         with patch.dict("os.environ", self.ENV), patch("app.read_dashboards", return_value=[SOURCE]), \
