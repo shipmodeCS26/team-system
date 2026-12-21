@@ -7,6 +7,7 @@ const GROUPS = [
   ["received", "Received: thank you"],
 ];
 let slackText = "";
+let loading = false;
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -124,6 +125,8 @@ function render(data) {
 }
 
 async function load(fresh) {
+  if (loading) return;
+  loading = true;
   $("error").hidden = true;
   $("checked").textContent = "Loading…";
   try {
@@ -138,6 +141,8 @@ async function load(fresh) {
     $("summary").hidden = true;
     $("clients").replaceChildren();
     $("copy").disabled = true;
+  } finally {
+    loading = false;
   }
 }
 
@@ -148,3 +153,4 @@ $("copy").addEventListener("click", async () => {
   catch (_) { toast("Copy is blocked in this browser. Select the text from the printout instead."); }
 });
 load(false);
+setInterval(() => { if (!document.hidden) load(false); }, 60000);
