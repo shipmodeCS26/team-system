@@ -69,14 +69,25 @@ def incoming_lines(incoming: dict | None) -> tuple[list[str], list[str]]:
     return listed, held_back
 
 
-def build_update(client_name: str, source: dict, incoming: dict | None = None) -> dict:
+def build_update(client_name: str, source: dict, incoming: dict | None = None,
+                 balances_verified: bool = False) -> dict:
     rows = source.get("rows") or []
     lines = []
     reasons = review_reasons(source)
+    # A Dashboard status is a statement from the Sheet, not an independently
+    # reconciled physical balance. The caller must explicitly supply the result
+    # of the ledger/report gate before any balance or forecast enters a draft.
+    if not balances_verified:
+        reasons.insert(0, "Physical on-hand is pending independent verification")
     if reasons:
-        lines += [f"DRAFT (source under review): {'; '.join(reasons)}. Remove this line only after checking the Sheet.", ""]
+        lines += [f"DRAFT (source under review): {'; '.join(reasons)}.", ""]
     lines.append(f"Hi @channel! Here is the {client_name} Inventory Update as of {source.get('as_of') or 'an unknown date'}.")
     lines.append("")
+    if not balances_verified or reasons:
+        lines.append("Physical on-hand and stock coverage are pending verification. The current Sheet values and incoming records need review before we can give a stock figure.")
+        _, held_back = incoming_lines(incoming)
+        return {"text": "\n".join(lines), "draft": True, "held_back": held_back,
+                "incoming_truncated": bool(incoming and incoming.get("truncated"))}
     lines += [_product_line(row) for row in rows] or ["• No products are listed on the Dashboard."]
 
     out_now = [row["product"] for row in rows
