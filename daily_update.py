@@ -74,7 +74,7 @@ ESTIMATE_LINE = "These figures are estimates from our inventory Sheet as of {as_
 
 def _readable(row: dict) -> bool:
     """A product line may reach client text only with no #REF!/PENDING-style value in it."""
-    return not any(ERROR_VALUE.search(str(row.get(key) or "")) for key in ("product", "remaining", "cover", "status"))
+    return not any(ERROR_VALUE.search(str(row.get(key) or "")) for key in ("product", "remaining", "cover", "status", "demand"))
 
 
 def build_update(client_name: str, source: dict, incoming: dict | None = None,
@@ -91,13 +91,16 @@ def build_update(client_name: str, source: dict, incoming: dict | None = None,
     rows = [row for row in rows if _readable(row)]
     if held_rows:
         reasons.append("Left out because the Sheet shows an error or pending value: " + ", ".join(held_rows))
+    as_of = str(source.get("as_of") or "").strip()
+    if not as_of or ERROR_VALUE.search(as_of):
+        reasons.append("Dashboard as-of date is missing or shows an error; it is left out of the text")
+        as_of = ""
     if reasons:
         lines += [f"DRAFT (internal, remove before posting): {'; '.join(reasons)}. Check the Sheet first.", ""]
-    as_of = source.get("as_of") or "an unknown date"
-    lines.append(f"Hi @channel! Here is the {client_name} Inventory Update as of {as_of}.")
+    lines.append(f"Hi @channel! Here is the {client_name} Inventory Update" + (f" as of {as_of}." if as_of else "."))
     lines.append("")
     if not balances_verified:
-        lines += [ESTIMATE_LINE.format(as_of=as_of), ""]
+        lines += [ESTIMATE_LINE.format(as_of=as_of) if as_of else "These figures are estimates from our inventory Sheet.", ""]
     lines += [_product_line(row) for row in rows] or ["• No products are listed on the Dashboard."]
 
     out_now = [row["product"] for row in rows

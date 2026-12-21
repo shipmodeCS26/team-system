@@ -62,6 +62,20 @@ class BuildUpdateTests(unittest.TestCase):
         self.assertNotIn("estimates from our inventory Sheet", verified)
         self.assertFalse(verified.startswith("DRAFT"))
 
+    def test_an_error_in_demand_or_as_of_never_reaches_client_text(self):
+        row = {"product": "A", "remaining": "5", "cover": "2", "demand": "#N/A"}
+        for as_of in ("#REF!", "", None):
+            with self.subTest(as_of=as_of):
+                text = build_update("Muravai", {"as_of": as_of, "rows": [row]})["text"]
+                internal, client = text.split("\n", 1)
+                self.assertNotIn("#N/A", client)
+                self.assertNotIn("#REF!", client)
+                self.assertNotIn("unknown date", client)
+                self.assertIn("Hi @channel! Here is the Muravai Inventory Update.", client)
+                self.assertIn("These figures are estimates from our inventory Sheet.", client)
+                self.assertIn("as-of date is missing or shows an error", internal)
+                self.assertIn("Left out because the Sheet shows an error or pending value: A", internal)
+
     def test_incoming_lines_are_kept_when_balances_are_not_reconciled(self):
         result = build_update("Muravai", dict(SOURCE, report_status="REVIEW"),
                               parse_incoming(columns(ROWS), TODAY) | {"id": "muravai"})
