@@ -131,7 +131,11 @@ class CountStatusTests(unittest.TestCase):
         self.assertEqual(row["physical_on_hand"]["reason"], "No approved physical count is on file.")
 
     def test_count_note_names_the_specific_reason(self):
-        self.assertEqual(combine(ledger=None)["count_note"], "Count records could not be read")
+        self.assertEqual(combine(ledger=None)["count_note"], "Count records are not connected on this site")
+        self.assertEqual(combine(ledger={"error_code": "not_configured", "error": "x"})["count_note"],
+                         "No count Sheet is set up for this store")
+        self.assertEqual(combine(ledger={"error_code": "read_failed", "error": "x"})["count_note"],
+                         "Count records could not be read")
         missing = combine(ledger={"skus": []})
         self.assertFalse(missing["count_known"])
         self.assertEqual(missing["count_note"], "No count record for this SKU")
