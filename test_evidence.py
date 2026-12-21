@@ -112,6 +112,31 @@ class ReviewFixTests(unittest.TestCase):
         self.assertIn("incomplete", data["sources"]["incoming"])
 
 
+class CountStatusTests(unittest.TestCase):
+    """An unreadable ledger is 'count unavailable', never 'no approved count'."""
+
+    def test_unavailable_ledger_is_not_no_count(self):
+        for ledger in (None, {"error_code": "read_failed", "error": "Could not read."}):
+            with self.subTest(ledger=ledger):
+                row = combine(ledger=ledger)
+                self.assertFalse(row["count_known"])
+                self.assertIsNone(row["last_count"])
+                self.assertIn("whether an approved count exists is unknown", row["physical_on_hand"]["reason"])
+                self.assertNotIn("No approved physical count", row["physical_on_hand"]["reason"])
+
+    def test_a_loaded_ledger_without_a_baseline_is_no_count(self):
+        ledger = {"skus": [{"sku": "SKU-A", "calculated": None, "status": "INCOMPLETE", "baseline": None, "reasons": []}]}
+        row = combine(ledger=ledger)
+        self.assertTrue(row["count_known"])
+        self.assertEqual(row["physical_on_hand"]["reason"], "No approved physical count is on file.")
+
+    def test_card_shows_count_unavailable(self):
+        js = open("static/workspace.js").read()
+        block = js[js.index("async function loadEvidence"):js.index("async function loadInventory")]
+        self.assertIn("x.count_known?", block)
+        self.assertIn("Count unavailable", block)
+
+
 class RouteTests(unittest.TestCase):
     ENV = {"SECRET_KEY": "k", "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD": "pw", "INVENTORY_SHEETS_ENABLED": "true",
            "INVENTORY_SHEETS_JSON": json.dumps({"puravita": "S" * 25}),
