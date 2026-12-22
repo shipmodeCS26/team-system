@@ -411,7 +411,7 @@ async function load(){
     if(state.data.mode==="ssk"){
       const sources=state.data.sources||[], ok=sources.filter(s=>!s.error_code&&!s.loading), waiting=sources.filter(s=>s.loading);
       const bad=sources.filter(s=>s.error_code&&s.error_code!=="not_configured"), nokey=sources.filter(s=>s.error_code==="not_configured");
-      const partial=s=>s.truncated?" (INCOMPLETE: newest shipments not listed)":s.skipped_statuses&&s.skipped_statuses.length?` (INCOMPLETE: ${s.skipped_statuses.join(", ")} not read)`:"";
+      const partial=s=>s.truncated?" (INCOMPLETE: some shipments not listed)":s.skipped_statuses&&s.skipped_statuses.length?` (INCOMPLETE: ${s.skipped_statuses.join(", ")} not read)`:"";
       const leftOut=ok.reduce((n,s)=>n+(s.left_out||0),0), unknown=ok.reduce((n,s)=>n+(s.order_date_unknown||0),0);
       const test=ok.some(s=>s.environment==="test");
       $("mode-notice").querySelector("strong").textContent=test?"ShipSidekick TEST environment — not production shipments":"ShipSidekick shipments (read-only)";

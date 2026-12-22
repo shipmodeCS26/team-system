@@ -697,6 +697,23 @@ class ShipmentReaderTests(unittest.TestCase):
         kept, left_out, _ = self.queue([shipment("1", label=None)], {})
         self.assertEqual((kept, left_out), (["TRK1"], 0))
 
+    def test_a_full_refresh_never_exceeds_the_request_ceiling(self):
+        lock, running, peak = threading.Lock(), 0, 0
+
+        def get(url, params=None, headers=None, timeout=None):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.01)
+            with lock:
+                running -= 1
+            return FakeResponse(200, {"data": [], "hasMore": False})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
+            ssk_source._refresh(registry.ids())
+        self.assertEqual(set(ssk_source._snapshots), set(registry.ids()))
+        self.assertLessEqual(peak, 6 * ssk_source.STATUS_WORKERS)  # 6 stores at once, 4 reads each
+
     def test_a_refresh_reuses_unchanged_rows_and_replaces_changed_ones(self):
         same, moved = shipment("1"), shipment("2")
         with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.SHIPMENT_CACHE_SECONDS", 0):

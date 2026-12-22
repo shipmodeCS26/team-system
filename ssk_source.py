@@ -285,8 +285,9 @@ def open_shipments(key, client_id, last_rows=()):
     """Queue rows for every shipment that is not delivered, oldest first. GET only.
 
     ShipSidekick ignores a date filter here (checked 2026-12-22: same rows and total with and without
-    one), so none is sent. Oldest first means a list cut off at MAX_PAGES loses its newest shipments,
-    never the longest-stalled ones this queue exists to show.
+    one), so none is sent. Oldest first is asked for so that a list cut off at MAX_PAGES should lose its
+    newest shipments, not the longest-stalled ones. The order is not verified, so the page only says
+    that some shipments are missing (#107).
 
     A row that is unchanged since `last_rows` is reused, so a refresh doesn't hold every row twice
     (staging has 512 MB)."""
