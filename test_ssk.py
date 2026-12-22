@@ -29,8 +29,9 @@ def level(sku, title, available, committed=0, variant_id=None, aliases=(), **ext
 
 
 class FakeResponse:
-    def __init__(self, status, body=None):
+    def __init__(self, status, body=None, headers=None):
         self.status_code = status
+        self.headers = headers or {}
         self._body = body if body is not None else {}
 
     def json(self):
@@ -696,6 +697,26 @@ class ShipmentReaderTests(unittest.TestCase):
     def test_a_shipment_without_any_date_stays(self):
         kept, left_out, _ = self.queue([shipment("1", label=None)], {})
         self.assertEqual((kept, left_out), (["TRK1"], 0))
+
+    def test_a_throttled_read_is_retried_once_then_that_store_fails_alone(self):
+        calls = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            store = headers["X-SSK-Client"]
+            calls.append((store, params["trackingStatus"]))
+            once = store == "onset" and calls.count((store, params["trackingStatus"])) == 1
+            if store == "muravai" or once:
+                return FakeResponse(429, headers={"Retry-After": "2"})
+            return FakeResponse(200, {"data": [], "hasMore": False})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get), \
+                patch("ssk_source.time.sleep") as sleep:
+            muravai, onset, puravita = ssk_source.read_shipment_stores(["muravai", "onset", "puravita"])
+        self.assertEqual(muravai["error_code"], "unavailable")
+        self.assertEqual((onset["rows"], puravita["rows"]), ([], []))
+        self.assertLessEqual(max(calls.count(c) for c in calls), 2)
+        self.assertEqual({c.args for c in sleep.call_args_list}, {(2,)})
+        self.assertEqual([ssk_source._retry_wait(v) for v in (None, "", "soon", "-3", "0", "3", "600")],
+                         [1, 1, 1, 1, 0, 3, ssk_source.RETRY_WAIT_MAX])
 
     def test_a_full_refresh_never_exceeds_the_request_ceiling(self):
         lock, running, peak = threading.Lock(), 0, 0

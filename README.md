@@ -201,6 +201,9 @@ ShipSidekick's own hosts can be sent. Private Render settings:
 - `SSK_API_KEY_ALL`: the one main organisation key, used for every store (Issue #56). Each
   request names its store with an `X-SSK-Client` header (NeuroSmile as `neurosmile`). Per-store
   keys (`SSK_API_KEY_<CLIENT>`) are not read; any still set are listed as unused on `/api/registry`.
+- Limits: at most 24 ShipSidekick reads at once (6 stores, 4 status reads each). A 429 waits for
+  `Retry-After` (1 second if absent, never more than 5) and is retried once; then only that store fails.
+  `python memory_check.py` checks the No Movement page against the 512 MB instance with synthetic data.
 - optional `SSK_API_BASE=https://test.shipsidekick.com/api/v1` to read the test environment
 
 Without the key every store shows "not configured"; if one store's read fails, the others still load. Which

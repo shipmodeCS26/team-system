@@ -8,6 +8,7 @@ from staging's read-only field probe of real Muravai shipments (6 Oct 2026).
 """
 from __future__ import annotations
 
+import sys
 from datetime import timedelta
 
 from tracking import STATUS, is_physical, parse_date, utcnow
@@ -48,6 +49,7 @@ def to_row(shipment, client_id, now=None):
             continue
         state = status(detail.get("status"))
         description = str(detail.get("message") or detail.get("statusDetail") or state)[:200]
+        description = sys.intern(description)  # the same few scan texts repeat on thousands of shipments
         events.append({"at": at.isoformat(), "status": state, "description": description,
                        "movement": is_physical(state, description)})
     events.sort(key=lambda e: e["at"])

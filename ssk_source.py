@@ -31,6 +31,7 @@ PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
 READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments"})
 PAGE_SIZE = 100
+RETRY_WAIT_MAX = 5  # seconds; the longest one refused read waits before its single retry
 MAX_PAGES = 50  # 5,000 rows per store; more is reported as a warning, never silently dropped.
 CACHE_SECONDS = 55  # stock moves all day; the Inventory tab refreshes every minute
 SHIPMENT_CACHE_SECONDS = 150  # the No Movement queue is refreshed in the background every 2 minutes
@@ -112,15 +113,25 @@ def _status_error(status):
     return "read_failed"
 
 
+def _retry_wait(value):
+    """Seconds to wait after a 429: ShipSidekick's Retry-After when it is a number, else 1; never above the maximum."""
+    text = str(value or "").strip()
+    return min(int(text), RETRY_WAIT_MAX) if text.isdecimal() else 1
+
+
 def _get(key, path, params=None, method="GET"):
     """The single path to the ShipSidekick API. Reads only."""
     if method != "GET" or path not in READ_PATHS:
         raise ReadOnlyViolation("Only allowlisted ShipSidekick GET requests may be sent.")
-    try:
-        response = requests.get(base_url() + path, params=params or {}, timeout=20,
-                                headers=_headers(key))
-    except requests.RequestException:
-        raise SourceError("unavailable")
+    for attempt in (1, 2):
+        try:
+            response = requests.get(base_url() + path, params=params or {}, timeout=20,
+                                    headers=_headers(key))
+        except requests.RequestException:
+            raise SourceError("unavailable")
+        if response.status_code != 429 or attempt == 2:
+            break
+        time.sleep(_retry_wait(response.headers.get("Retry-After")))  # throttled: one retry, then the store fails alone
     if response.status_code != 200:
         raise SourceError(_status_error(response.status_code), response.status_code)
     body = response.json()
