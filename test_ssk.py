@@ -656,6 +656,7 @@ class ShipmentReaderTests(unittest.TestCase):
         ssk_source._shipment_cache.clear()
         with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
             store = ssk_source.read_shipments("muravai")
+        self.unknown = store["order_date_unknown"]
         return [r["tracking_number"] for r in store["rows"]], store["left_out"], looked_up
 
     def test_orders_from_before_2026_are_left_out(self):
@@ -668,6 +669,7 @@ class ShipmentReaderTests(unittest.TestCase):
             {"#3": [{"name": "#3", "orderDate": "2025-12-27T15:00:00Z"}],
              "#4": [{"name": "#4", "orderDate": "2026-01-02T15:00:00Z"}]})
         self.assertEqual((kept, left_out), (["TRK4", "TRK5"], 3))
+        self.assertEqual(self.unknown, 0)
         self.assertEqual(looked_up, ["#3", "#4"])  # only labels made just after New Year
 
     def test_an_uncertain_order_date_keeps_the_shipment(self):
@@ -676,9 +678,35 @@ class ShipmentReaderTests(unittest.TestCase):
         orders = {"#1": 503, "#2": [{"name": "#22", **old}], "#3": [{"name": "#3", **old}, {"name": "#3", **old}]}
         kept, left_out, _ = self.queue(early, orders)  # lookup failed, only a similar name, two matches
         self.assertEqual((kept, left_out), (["TRK1", "TRK2", "TRK3"], 0))
+        self.assertEqual(self.unknown, 3)  # kept, and counted for the banner
         kept, left_out, looked_up = self.queue(early, {**orders, "#1": [{"name": "#1", **old}]})
         self.assertEqual((kept, left_out), (["TRK2", "TRK3"], 1))
+        self.assertEqual(self.unknown, 2)
         self.assertEqual(looked_up, ["#1"])  # a failed lookup is retried; settled ones are remembered
+
+    def test_the_eastern_cutoff_and_the_end_of_the_order_check(self):
+        old = "2025-12-27T15:00:00Z"
+        kept, left_out, looked_up = self.queue([
+            shipment("1", label="2026-01-01T04:59:59Z"), shipment("2", label="2026-01-01T05:00:00Z"),
+            shipment("3", label="2026-03-01T15:00:00Z"), shipment("4", label="2026-03-02T15:00:00Z")],
+            {n: [{"name": n, "orderDate": old}] for n in ("#2", "#3", "#4")})
+        # A 2025 order shipped after the check window is judged like any other shipment.
+        self.assertEqual((kept, left_out, looked_up), (["TRK4"], 3, ["#2", "#3"]))
+
+    def test_a_shipment_without_any_date_stays(self):
+        kept, left_out, _ = self.queue([shipment("1", label=None)], {})
+        self.assertEqual((kept, left_out), (["TRK1"], 0))
+
+    def test_a_cut_off_list_is_marked_and_repeated_rows_count_once(self):
+        def get(url, params=None, headers=None, timeout=None):
+            if params["trackingStatus"] != "in-transit":
+                return FakeResponse(200, {"data": [], "hasMore": False})
+            page = params["page"]  # each page repeats the last shipment of the page before
+            return FakeResponse(200, {"data": [shipment(str(page)), shipment(str(page + 1))], "hasMore": True})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
+            store = ssk_source.read_shipments("muravai")
+        self.assertTrue(store["truncated"])
+        self.assertEqual(len(store["rows"]), ssk_source.MAX_PAGES + 1)
 
     def test_ignored_filter_refuses_partial_queue(self):
         get, _ = self.fake({"in-transit": [shipment("1", "delivered")]})

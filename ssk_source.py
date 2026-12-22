@@ -36,6 +36,7 @@ CACHE_SECONDS = 55  # stock moves all day; the Inventory tab refreshes every min
 SHIPMENT_CACHE_SECONDS = 150  # the No Movement queue is refreshed in the background every 2 minutes
 REFRESH_SECONDS = 120
 STATUS_WORKERS = 4
+STORE_WORKERS = 2  # stores refreshed at once: keeps memory down on the 512 MB staging instance
 
 log = logging.getLogger(__name__)
 _cache = {}
@@ -239,7 +240,8 @@ _last_counts = {}
 # a rolling rule would drop December's orders while they can still be tracked.
 QUEUE_START = date(2026, 1, 1)
 # An order can ship after New Year, and a shipment carries no order date. For labels made this soon
-# after QUEUE_START the order itself is looked up.
+# after QUEUE_START the order itself is looked up. An older order shipped later than that stays in the
+# queue: its label is recent enough to be judged like any other.
 ORDER_CHECK_DAYS = 60
 _order_dates = {}  # (client_id, order name) -> date placed; it never changes
 
@@ -269,15 +271,15 @@ def order_day(key, client_id, name):
 
 
 def before_queue_start(key, client_id, row):
-    """True only when the shipment or its order is known to be from before QUEUE_START.
-    Anything uncertain stays in the queue."""
+    """True when the shipment or its order is known to be from before QUEUE_START, None when the order
+    date is needed but can't be confirmed, else False. Only True leaves the queue."""
     label = _eastern_day(row["label_created_at"]) if row["label_created_at"] else None
     if label is None or label >= QUEUE_START + timedelta(days=ORDER_CHECK_DAYS):
         return False
     if label < QUEUE_START:
         return True
     placed = order_day(key, client_id, row["order_number"]) if row["order_number"] else None
-    return placed is not None and placed < QUEUE_START
+    return None if placed is None else placed < QUEUE_START
 
 
 def open_shipments(key, client_id):
@@ -333,13 +335,14 @@ def read_shipments(client_id):
         if cached and time.monotonic() - cached[0] < SHIPMENT_CACHE_SECONDS:
             return cached[1]
     everything, truncated, counts, rejected = open_shipments(key, client_id)
-    rows = [row for row in everything if not before_queue_start(key, client_id, row)]
+    checked = [(row, before_queue_start(key, client_id, row)) for row in everything]
+    rows = [row for row, before in checked if not before]
     # Counts only (no shipment data), logged when they change so staging shows what each status filter returned.
     if _last_counts.get(client_id) != counts:
         _last_counts[client_id] = counts
         log.warning("ssk shipments client=%s counts=%s", client_id, counts)
     result = {"id": client_id, "rows": rows, "truncated": truncated, "skipped_statuses": rejected,
-              "left_out": len(everything) - len(rows),
+              "left_out": len(everything) - len(rows), "order_date_unknown": sum(before is None for _, before in checked),
               "environment": "test" if base_url() == TEST else "production",
               "fetched_at": datetime.now(timezone.utc).isoformat()}
     with _lock:
@@ -392,7 +395,7 @@ def _refresh_one(client_id):
 def _refresh(client_ids):
     """Publish each store as soon as its own read finishes, so a large store never holds back
     the others (after a restart every store is read again)."""
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
+    with ThreadPoolExecutor(max_workers=STORE_WORKERS) as pool:
         futures = [pool.submit(_refresh_one, cid) for cid in client_ids]
     for future in futures:
         future.result()  # an unexpected error still surfaces (the running marker is already cleared)

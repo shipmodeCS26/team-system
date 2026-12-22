@@ -211,8 +211,10 @@ No Movement from ShipSidekick (#17): with `SSK_API_ENABLED=true` (and not
 `APP_MODE=live`), the No Movement queue shows each store's real shipments
 instead of sample data. For each store it reads, GET only, every shipment
 whose tracking status is not delivered, one status at a time, oldest first (ShipSidekick
-ignores a date filter on this list). Orders from before 2026 (`QUEUE_START` in
-`ssk_source.py`) are left out, because carriers no longer show their tracking; the page says how many. Each status is checked against
+ignores a date filter on this list). Shipments made before 2026 (`QUEUE_START` in
+`ssk_source.py`), or made in the next 60 days for an order placed before 2026, are left out,
+because carriers no longer show their tracking. The page says how many, and how many it kept
+because the order date could not be confirmed. Each status is checked against
 what comes back: if the status filter is ignored, the store shows an error
 instead of a partial queue. The existing aging rules apply unchanged: only
 physical carrier scans reset the clock, and label-only shipments fall back to

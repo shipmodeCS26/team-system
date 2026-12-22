@@ -353,7 +353,8 @@ def workspace():
                 continue
             records.extend(store["rows"])
             sources.append({"client_id": store["id"], "shipments": len(store["rows"]),
-                            "truncated": store["truncated"], "left_out": store.get("left_out", 0), "skipped_statuses": store["skipped_statuses"],
+                            "truncated": store["truncated"], "skipped_statuses": store["skipped_statuses"],
+                            "left_out": store.get("left_out", 0), "order_date_unknown": store.get("order_date_unknown", 0),
                             "environment": store["environment"], "fetched_at": store["fetched_at"]})
         return {"mode": "ssk", "clients": CLIENTS, "sources": sources, "queue_start": ssk_source.QUEUE_START.isoformat(),
                 "not_connected": [src["client_id"] for src in sources if src.get("error_code") == "not_configured"],
