@@ -95,22 +95,23 @@ class ConfigReportTests(unittest.TestCase):
         self.assertEqual(report["clients"]["muravai"], {"sheets": "CONFIGURED", "shopify": "CONFIGURED",
                                                         "slack": "CONFIGURED", "shipsidekick": "CONFIGURED"})
         self.assertEqual(report["clients"]["vitalia"], {"sheets": "NOT_CONFIGURED", "shopify": "NOT_CONFIGURED",
-                                                        "slack": "NOT_CONFIGURED", "shipsidekick": "NOT_CONFIGURED"})
+                                                        "slack": "NOT_CONFIGURED", "shipsidekick": "CONFIGURED"})
         self.assertEqual(report["findings"], [])
 
-    def test_vitalia_never_uses_the_shared_key_under_a_guessed_store(self):
-        with patch.dict("os.environ", {"SSK_API_KEY_ALL": MARKERS[4]}, clear=True):
-            self.assertEqual(ssk_source.api_key("vitalia"), "")
-            self.assertTrue(ssk_source.api_key("onset"))  # existing stores keep the shared key
-        with patch.dict("os.environ", {"SSK_API_KEY_VITALIA": MARKERS[5]}, clear=True):
-            self.assertEqual(ssk_source.api_key("vitalia"), MARKERS[5])  # its own key, once set
+    def test_a_store_with_an_unchecked_slug_never_uses_the_main_key(self):
+        new = registry.Client("zz-new", "New", "ZZ", shared_ssk=False)
+        with patch.dict("os.environ", {"SSK_API_KEY_ALL": MARKERS[4]}, clear=True), \
+                patch.dict(registry._BY_ID, {"zz-new": new}):
+            self.assertEqual(ssk_source.api_key("zz-new"), "")
+            self.assertTrue(all(ssk_source.api_key(cid) for cid in registry.ids()))
+            self.assertEqual(ssk_source._headers(ssk_source.api_key("vitalia"))["X-SSK-Client"], "vitalia")
 
-    def test_unknown_keys_are_findings(self):
+    def test_unknown_clients_and_unused_keys_are_findings(self):
         env = settings(INVENTORY_SHEETS_JSON=json.dumps({"muravai": MARKERS[0], "zz-not-a-client": MARKERS[0]}),
-                       SSK_API_KEY_ZZ_NOT_A_CLIENT=MARKERS[5])
+                       SSK_API_KEY_MURAVAI=MARKERS[5])
         findings = self.report(env)["findings"]
         self.assertIn('INVENTORY_SHEETS_JSON has an entry for "zz-not-a-client", which is not a registered client.', findings)
-        self.assertIn("SSK_API_KEY_ZZ_NOT_A_CLIENT is set, but it does not name a registered client.", findings)
+        self.assertIn("SSK_API_KEY_MURAVAI is set but not used: every store is read with SSK_API_KEY_ALL.", findings)
         self.assertEqual(len(findings), 2)
 
     def test_a_malformed_entry_is_an_error_not_connected(self):
@@ -152,7 +153,8 @@ class RouteTests(unittest.TestCase):
         data = self.get("/api/registry").get_json()
         self.assertEqual([c["id"] for c in data["clients"]], registry.ids())
         vitalia = data["clients"][-1]
-        self.assertEqual((vitalia["rule_status"], set(vitalia["sources"].values())), ("NONE", {"NOT_CONFIGURED"}))
+        self.assertEqual(vitalia["rule_status"], "NONE")
+        self.assertEqual({k for k, v in vitalia["sources"].items() if v != "NOT_CONFIGURED"}, {"shipsidekick"})
         for marker in MARKERS:
             self.assertNotIn(marker, json.dumps(data))
 
@@ -188,20 +190,22 @@ class RouteTests(unittest.TestCase):
             data = self.get("/api/workspace", {**live, "SSK_WEBHOOK_SECRET_VITALIA": "x"}).get_json()
             self.assertEqual(data["not_connected"], ["vitalia"])
 
-    def test_ssk_mode_shows_vitalia_not_connected(self):
-        def snapshot(client_ids, days):
+    def test_ssk_mode_connects_every_client_with_the_main_key_and_none_without_it(self):
+        def snapshot(client_ids):
             return [{"id": cid, "error_code": "not_configured", "error": "x"} if not ssk_source.api_key(cid)
                     else {"id": cid, "rows": [], "truncated": False, "skipped_statuses": [],
                           "environment": "production", "fetched_at": "t"} for cid in client_ids]
         with patch("ssk_source.queue_snapshot", side_effect=snapshot):
-            data = self.get("/api/workspace").get_json()
-        self.assertEqual(data["not_connected"], ["vitalia"])
+            self.assertEqual(self.get("/api/workspace").get_json()["not_connected"], [])
+            data = self.get("/api/workspace", settings(SSK_API_KEY_ALL="", SSK_API_KEY_MURAVAI="old")).get_json()
+        self.assertEqual(data["not_connected"], registry.ids())
 
-    def test_every_vitalia_data_route_is_unavailable_never_zero(self):
-        """No source and no rules: each signed-in data route says so, and no Sheet, Shopify or
-        ShipSidekick request is made for Vitalia."""
+    def test_every_vitalia_data_route_without_a_source_is_unavailable_never_zero(self):
+        """No Sheet, Shopify store or rules, and ShipSidekick down: each signed-in data route says so,
+        and no Sheet or Shopify request is made for Vitalia."""
         no_network = patch("requests.Session.request", side_effect=AssertionError("no request for vitalia"))
-        with no_network, patch("google.auth.transport.requests.AuthorizedSession.request",
+        ssk_down = patch("ssk_source.requests.get", side_effect=ssk_source.requests.ConnectionError("down"))
+        with no_network, ssk_down, patch("google.auth.transport.requests.AuthorizedSession.request",
                                side_effect=AssertionError("no Sheet read for vitalia")):
             inventory = self.get("/api/inventory?client_id=vitalia").get_json()
             self.assertEqual(inventory["sources"][0]["error_code"], "not_configured")
@@ -214,8 +218,8 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(sku["clients"][0]["error_code"], "not_configured")
             self.assertEqual(self.get("/api/shopify/daily-orders?client_id=vitalia&date=2026-12-20").status_code, 503)
             ssk = self.get("/api/ssk/inventory?client_id=vitalia").get_json()
-            self.assertEqual(ssk["clients"][0]["error_code"], "not_configured")
-            self.assertEqual(self.get("/api/ssk/shipment-fields?client_id=vitalia").status_code, 503)
+            self.assertEqual(ssk["clients"][0]["error_code"], "unavailable")
+            self.assertEqual(self.get("/api/ssk/shipment-fields?client_id=vitalia").status_code, 502)
             with patch.dict("os.environ", settings(), clear=True):
                 with self.client.session_transaction() as session:
                     session["csrf"] = "token"

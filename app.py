@@ -342,8 +342,7 @@ def workspace():
             records = [dict(record, id=identity) for identity, record in conn.execute("SELECT id,record FROM shipments ORDER BY id").fetchall()]
     elif ssk_source.enabled():
         # Issue #17: real shipments pulled read-only from each store's ShipSidekick account; no database.
-        days = ssk_source.lookback_days()
-        stores = ssk_source.queue_snapshot([client["id"] for client in CLIENTS], days)
+        stores = ssk_source.queue_snapshot([client["id"] for client in CLIENTS])
         records, sources = [], []
         for store in stores:
             if store.get("loading"):
@@ -354,9 +353,9 @@ def workspace():
                 continue
             records.extend(store["rows"])
             sources.append({"client_id": store["id"], "shipments": len(store["rows"]),
-                            "truncated": store["truncated"], "skipped_statuses": store["skipped_statuses"],
+                            "truncated": store["truncated"], "left_out": store.get("left_out", 0), "skipped_statuses": store["skipped_statuses"],
                             "environment": store["environment"], "fetched_at": store["fetched_at"]})
-        return {"mode": "ssk", "clients": CLIENTS, "sources": sources, "lookback_days": days,
+        return {"mode": "ssk", "clients": CLIENTS, "sources": sources, "queue_start": ssk_source.QUEUE_START.isoformat(),
                 "not_connected": [src["client_id"] for src in sources if src.get("error_code") == "not_configured"],
                 "loading": any(src.get("loading") for src in sources),
                 "shipments": [classify(dict(row, id=index + 1)) for index, row in enumerate(records)],
@@ -712,7 +711,7 @@ def shopify_order():
     if client_id not in [client["id"] for client in CLIENTS] or not shipment_id or len(shipment_id) > 64:
         return jsonify(error="Choose one shipment."), 400
     try:
-        store = ssk_source.read_shipments(client_id, ssk_source.lookback_days())
+        store = ssk_source.read_shipments(client_id)
     except ssk_source.SourceError as error:
         return jsonify(error=ssk_source.ERRORS.get(error.code, ssk_source.ERRORS["read_failed"])), 502
     # ShipSidekick's own shipment id: unique, unlike a tracking number reused across carriers.
@@ -958,7 +957,7 @@ def warm_shipsidekick():
     SSK_WARM_ON_START=true), so No Movement has data before anyone opens it and each store's
     result shows in the logs right after a deploy. Same background GET reads as the page."""
     if os.getenv("SSK_WARM_ON_START", "").lower() == "true" and ssk_source.enabled():
-        ssk_source.queue_snapshot([client["id"] for client in CLIENTS], ssk_source.lookback_days())
+        ssk_source.queue_snapshot([client["id"] for client in CLIENTS])
 
 
 warm_shipsidekick()

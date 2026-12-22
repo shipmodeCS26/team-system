@@ -19,7 +19,7 @@ class Client:
     id: str
     name: str
     initials: str
-    # The shared ShipSidekick key may be used with this store's slug. Off for a store whose slug
+    # The main ShipSidekick key may be used with this store's slug. Off for a store whose slug
     # has not been verified, so its data is never read under a guessed store name.
     shared_ssk: bool = True
     # Demo mode makes sample shipments for this client. Off for clients added after the demo set,
@@ -34,9 +34,9 @@ ROSTER = (
     Client("nuerosmile", "NeuroSmile", "NS"),
     Client("puravita", "PuraVita", "PV"),
     Client("onset", "Onset", "ON"),
-    # Owner decision on #88 (2026-12-21): a current client. No rules and no sources yet, so every
-    # panel shows it as not connected / REVIEW, never a zero or sample data.
-    Client("vitalia", "Vitalia", "VI", shared_ssk=False, demo=False),
+    # Owner decision on #88 (2026-12-21): a current client. No rules yet, so its panels
+    # show REVIEW, never a zero or sample data. Its ShipSidekick slug was checked on 2026-12-22.
+    Client("vitalia", "Vitalia", "VI", demo=False),
 )
 
 # The order the warehouse questions page lists clients in.
@@ -94,13 +94,9 @@ def _valid_entry(source: str, value) -> bool:
     return isinstance(value, str) and bool(slack_draft.CHANNEL_ID.fullmatch(value))
 
 
-def _ssk_unknown_keys() -> list[str]:
-    import ssk_source
-    known = {client.id.upper().replace("-", "_") for client in ROSTER}
-    known |= {alias for aliases in ssk_source.KEY_ALIASES.values() for alias in aliases}
+def _ssk_unused_keys() -> list[str]:
     return sorted(name for name in os.environ
-                  if name.startswith("SSK_API_KEY_") and name != "SSK_API_KEY_ALL"
-                  and os.environ[name].strip() and name[len("SSK_API_KEY_"):] not in known)
+                  if name.startswith("SSK_API_KEY_") and name != "SSK_API_KEY_ALL" and os.environ[name].strip())
 
 
 def config_report() -> dict:
@@ -126,11 +122,11 @@ def config_report() -> dict:
         for key in sorted(mapping or {}):
             if key not in clients:
                 findings.append(f'{setting} has an entry for "{key}", which is not a registered client.')
-    sources["shipsidekick"] = {"setting": "SSK_API_KEY_*", "error": None}
+    sources["shipsidekick"] = {"setting": "SSK_API_KEY_ALL", "error": None}
     for client in ROSTER:
         clients[client.id]["shipsidekick"] = CONFIGURED if ssk_source.api_key(client.id) else NOT_CONFIGURED
-    for name in _ssk_unknown_keys():
-        findings.append(f"{name} is set, but it does not name a registered client.")
+    for name in _ssk_unused_keys():
+        findings.append(f"{name} is set but not used: every store is read with SSK_API_KEY_ALL.")
     return {"sources": sources, "clients": clients, "findings": findings}
 
 

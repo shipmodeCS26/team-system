@@ -34,7 +34,7 @@ settings, never in this public repository:
 - `WORKSPACE_USER`, `WORKSPACE_PASSWORD_HASH`, `SECRET_KEY` = private workspace
   authentication settings. The inventory connection fails closed without them.
 
-`nuerosmile` is the existing app's internal ID; its display name is NeuroSmile. Its ShipSidekick key may be saved as `SSK_API_KEY_NUEROSMILE` or `SSK_API_KEY_NEUROSMILE`.
+`nuerosmile` is the existing app's internal ID; its display name is NeuroSmile.
 `APP_MODE` may remain `demo` for shipment tracking while Inventory reads Sheets.
 When inventory is enabled, the whole workspace requires Basic authentication.
 The server fetches only bounded `Dashboard!A1:S39` displayed values via the
@@ -191,29 +191,28 @@ require sign-in.
 
 ## ShipSidekick API stock (read-only, off by default)
 
-`ssk_source.py` reads each store's `GET /inventory/levels` with that store's own
-API key and shows ShipSidekick available / committed / incoming / damaged next to
+`ssk_source.py` reads each store's `GET /inventory/levels` with the
+main API key and shows ShipSidekick available / committed / incoming / damaged next to
 the Sheet's Remaining (Inventory tab, "ShipSidekick stock vs. Sheet"). ShipMode
 never writes to ShipSidekick: only GET requests to an allowlist of read paths on
 ShipSidekick's own hosts can be sent. Private Render settings:
 
 - `SSK_API_ENABLED=true` (also makes the whole workspace require sign-in)
-- either one shared organisation key `SSK_API_KEY_ALL` (Issue #56; each request
-  names its store with an `X-SSK-Client` header, NeuroSmile as `neurosmile`), or
-  per-store keys `SSK_API_KEY_CLARITYMD`, `SSK_API_KEY_FASCIAL_LABS`, `SSK_API_KEY_MURAVAI`,
-  `SSK_API_KEY_NUEROSMILE`, `SSK_API_KEY_PURAVITA`, `SSK_API_KEY_ONSET`.
-  A per-store key wins over the shared key for that store.
+- `SSK_API_KEY_ALL`: the one main organisation key, used for every store (Issue #56). Each
+  request names its store with an `X-SSK-Client` header (NeuroSmile as `neurosmile`). Per-store
+  keys (`SSK_API_KEY_<CLIENT>`) are not read; any still set are listed as unused on `/api/registry`.
 - optional `SSK_API_BASE=https://test.shipsidekick.com/api/v1` to read the test environment
 
-A store without a key shows "not configured"; the others still load. Which
+Without the key every store shows "not configured"; if one store's read fails, the others still load. Which
 ShipSidekick number should equal the Sheet's Remaining is undecided (#16), so
 both differences are shown.
 
 No Movement from ShipSidekick (#17): with `SSK_API_ENABLED=true` (and not
 `APP_MODE=live`), the No Movement queue shows each store's real shipments
-instead of sample data. For each store with a key it reads, GET only, shipments
-created in the last `SSK_SHIPMENT_DAYS` days (default 30, max 90) whose tracking
-status is not delivered, one status at a time. Each status is checked against
+instead of sample data. For each store it reads, GET only, every shipment
+whose tracking status is not delivered, one status at a time, oldest first (ShipSidekick
+ignores a date filter on this list). Orders from before 2026 (`QUEUE_START` in
+`ssk_source.py`) are left out, because carriers no longer show their tracking; the page says how many. Each status is checked against
 what comes back: if the status filter is ignored, the store shows an error
 instead of a partial queue. The existing aging rules apply unchanged: only
 physical carrier scans reset the clock, and label-only shipments fall back to

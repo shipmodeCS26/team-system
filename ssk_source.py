@@ -6,9 +6,9 @@ to the API, it only issues GET requests, only to the fixed `READ_PATHS`, and
 only to ShipSidekick's own production or test host. Anything else raises
 `ReadOnlyViolation` before a request is sent.
 
-One API key per store, from private settings `SSK_API_KEY_<CLIENT>`, or one shared
-organisation key `SSK_API_KEY_ALL` for every store (Issue #56). The shared key is sent
-with an `X-SSK-Client: <store slug>` header so ShipSidekick knows which store is meant.
+Every store is read with the one main organisation key, `SSK_API_KEY_ALL` (Issue #56);
+per-store keys are not used. Each request carries an `X-SSK-Client: <store slug>` header,
+which decides whose data comes back (ShipSidekick refuses an unknown slug with 401).
 Keys never appear in logs or responses.
 """
 from __future__ import annotations
@@ -20,7 +20,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -42,7 +43,7 @@ _lock = threading.Lock()
 
 # Shown to signed-in staff. Messages never include keys.
 ERRORS = {
-    "not_configured": "No ShipSidekick API key is set for this store in the private deployment settings.",
+    "not_configured": "The main ShipSidekick key (SSK_API_KEY_ALL) is not set in the private deployment settings, or this store is not enabled for it.",
     "access_denied": "ShipSidekick refused the API key for this store. Check the key is current.",
     "unavailable": "ShipSidekick did not respond. Try again shortly.",
     "read_failed": "The ShipSidekick data could not be read.",
@@ -71,17 +72,12 @@ def base_url():
     return TEST if os.getenv("SSK_API_BASE", "").rstrip("/") == TEST else PRODUCTION
 
 
-# The internal ID "nuerosmile" is a historical typo; the store is NeuroSmile, so a key saved under
-# the correct spelling is found too.
-KEY_ALIASES = {"nuerosmile": ("NEUROSMILE",)}
-
-
-# ShipSidekick store slugs for the shared key; every other store's slug is its app ID.
+# ShipSidekick store slugs; every other store's slug is its app ID ("nuerosmile" is a historical typo).
 STORE_SLUGS = {"nuerosmile": "neurosmile"}
 
 
 class StoreKey(str):
-    """The shared organisation key, remembering which store it is being used for."""
+    """The main organisation key, remembering which store it is being used for."""
     store = ""
 
 
@@ -90,11 +86,7 @@ def store_slug(client_id):
 
 
 def api_key(client_id):
-    """The store's own key if set, else the shared key tagged with the store's slug, else ""."""
-    names = (client_id.upper().replace("-", "_"),) + KEY_ALIASES.get(client_id, ())
-    own = next((value for name in names if (value := os.getenv("SSK_API_KEY_" + name, "").strip())), "")
-    if own:
-        return own
+    """The main key tagged with the store's slug, else "". Per-store keys are never read."""
     shared = os.getenv("SSK_API_KEY_ALL", "").strip()
     client = registry.get(client_id)
     if not shared or client is None or not client.shared_ssk:  # never a guessed store slug (#88)
@@ -137,11 +129,12 @@ def _get(key, path, params=None, method="GET"):
     return body
 
 
-def get_all(key, path, params=None):
+def get_all(key, path, params=None, each=None):
+    """All pages. `each` turns one page's raw rows into the ones to keep, so full pages never pile up in memory."""
     rows, truncated = [], False
     for page in range(1, MAX_PAGES + 1):
         body = _get(key, path, {**(params or {}), "limit": PAGE_SIZE, "page": page})
-        rows.extend(body["data"])
+        rows.extend(each(body["data"]) if each else body["data"])
         # Prefer ShipSidekick's own hasMore; fall back to "short page = last page" if it is absent.
         more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
         if not more:
@@ -241,23 +234,70 @@ _shipment_cache = {}
 _last_counts = {}
 
 
-def lookback_days():
-    value = os.getenv("SSK_SHIPMENT_DAYS", "30").strip()
-    return min(max(int(value), 1), 90) if value.isdigit() else 30
+# Orders from before this day are left out of No Movement: carriers no longer show their tracking, so
+# "no movement" cannot be checked (owner decision, 2026-12-22). A fixed date, not "last calendar year": on Jan 1
+# a rolling rule would drop December's orders while they can still be tracked.
+QUEUE_START = date(2026, 1, 1)
+# An order can ship after New Year, and a shipment carries no order date. For labels made this soon
+# after QUEUE_START the order itself is looked up.
+ORDER_CHECK_DAYS = 60
+_order_dates = {}  # (client_id, order name) -> date placed; it never changes
 
 
 def _norm(value):
     return str(value or "unknown").strip().lower().replace("_", "-")
 
 
-def open_shipments(key, days):
-    """Shipments created in the last `days` days that are not delivered. GET only."""
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+def _eastern_day(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York")).date()
+    except ValueError:
+        return None
+
+
+def order_day(key, client_id, name):
+    """The day an order was placed, or None when it can't be told for certain. GET only."""
+    if (client_id, name) not in _order_dates:
+        try:
+            found = [o for o in _get(key, "/orders", {"search": name, "limit": 20, "page": 1})["data"]
+                     if isinstance(o, dict) and o.get("name") == name]
+        except SourceError:
+            return None  # not remembered: tried again on the next refresh
+        day = _eastern_day(found[0].get("orderDate") or found[0].get("createdAt")) if len(found) == 1 else None
+        _order_dates[(client_id, name)] = day
+    return _order_dates[(client_id, name)]
+
+
+def before_queue_start(key, client_id, row):
+    """True only when the shipment or its order is known to be from before QUEUE_START.
+    Anything uncertain stays in the queue."""
+    label = _eastern_day(row["label_created_at"]) if row["label_created_at"] else None
+    if label is None or label >= QUEUE_START + timedelta(days=ORDER_CHECK_DAYS):
+        return False
+    if label < QUEUE_START:
+        return True
+    placed = order_day(key, client_id, row["order_number"]) if row["order_number"] else None
+    return placed is not None and placed < QUEUE_START
+
+
+def open_shipments(key, client_id):
+    """Queue rows for every shipment that is not delivered, oldest first. GET only.
+
+    ShipSidekick ignores a date filter here (checked 2026-12-22: same rows and total with and without
+    one), so none is sent. Oldest first means a list cut off at MAX_PAGES loses its newest shipments,
+    never the longest-stalled ones this queue exists to show."""
+    from ssk_shipments import to_row
     found, truncated, counts, rejected = {}, False, {}, []
 
     def fetch(state):
+        def keep(page):
+            # If ShipSidekick ignored the filter, other statuses would come back; refuse rather than show a partial queue.
+            if any(_norm((raw.get("tracker") or {}).get("status") if isinstance(raw, dict) else None) != state
+                   for raw in page):
+                raise SourceError("filter_ignored")
+            return [row for row in (to_row(raw, client_id) for raw in page) if row]
         try:
-            return get_all(key, "/shipments", {"trackingStatus": state, "dateRange[from]": since})
+            return get_all(key, "/shipments", {"trackingStatus": state, "sortOrder": "asc"}, keep)
         except SourceError as error:
             if error.status != 400:
                 raise
@@ -274,36 +314,32 @@ def open_shipments(key, days):
             rejected.append(state)
             continue
         rows, cut = result
-        # If ShipSidekick ignored the filter, other statuses would come back; refuse rather than show a partial queue.
-        if any(_norm((row.get("tracker") or {}).get("status") if isinstance(row, dict) else None) != state
-               for row in rows):
-            raise SourceError("filter_ignored")
         counts[state] = len(rows)
         truncated = truncated or cut
         for row in rows:
-            found[str(row.get("id") or len(found))] = row
+            found[row["ssk_id"] or len(found)] = row
     if all(value == "rejected" for value in counts.values()):
         raise SourceError("filter_ignored")
     return list(found.values()), truncated, counts, rejected
 
 
-def read_shipments(client_id, days):
-    from ssk_shipments import to_row
+def read_shipments(client_id):
     key = api_key(client_id)
     if not key:
         raise SourceError("not_configured")
-    cache_key = (client_id, days, hashlib.sha256(key.encode()).hexdigest())
+    cache_key = (client_id, hashlib.sha256(key.encode()).hexdigest())
     with _lock:
         cached = _shipment_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < SHIPMENT_CACHE_SECONDS:
             return cached[1]
-    raw, truncated, counts, rejected = open_shipments(key, days)
-    rows = [row for row in (to_row(s, client_id) for s in raw) if row]
+    everything, truncated, counts, rejected = open_shipments(key, client_id)
+    rows = [row for row in everything if not before_queue_start(key, client_id, row)]
     # Counts only (no shipment data), logged when they change so staging shows what each status filter returned.
     if _last_counts.get(client_id) != counts:
         _last_counts[client_id] = counts
-        log.warning("ssk shipments client=%s days=%s counts=%s", client_id, days, counts)
+        log.warning("ssk shipments client=%s counts=%s", client_id, counts)
     result = {"id": client_id, "rows": rows, "truncated": truncated, "skipped_statuses": rejected,
+              "left_out": len(everything) - len(rows),
               "environment": "test" if base_url() == TEST else "production",
               "fetched_at": datetime.now(timezone.utc).isoformat()}
     with _lock:
@@ -311,10 +347,10 @@ def read_shipments(client_id, days):
     return result
 
 
-def read_shipment_stores(client_ids, days):
-    """Each store with its own key; one failure never hides another store. Missing keys are not logged."""
+def read_shipment_stores(client_ids):
+    """Each store separately; one failure never hides another store. Missing keys are not logged."""
     with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
-        futures = {cid: pool.submit(read_shipments, cid, days) for cid in client_ids}
+        futures = {cid: pool.submit(read_shipments, cid) for cid in client_ids}
         out = []
         for cid in client_ids:
             try:
@@ -335,7 +371,7 @@ def read_shipment_stores(client_ids, days):
 # page gets the latest finished read of each store (or "loading" until the first one finishes).
 # A request that waited for six stores could pass the web server's time limit and be killed.
 
-_snapshots = {}   # (client_id, days) -> (finished monotonic time, store result or error dict)
+_snapshots = {}   # client_id -> (finished monotonic time, store result or error dict)
 _refreshing = set()
 
 
@@ -343,26 +379,26 @@ def _spawn(target, args):
     threading.Thread(target=target, args=args, daemon=True).start()
 
 
-def _refresh_one(client_id, days):
+def _refresh_one(client_id):
     try:
-        for store in read_shipment_stores([client_id], days):
+        for store in read_shipment_stores([client_id]):
             with _lock:
-                _snapshots[(store["id"], days)] = (time.monotonic(), store)
+                _snapshots[store["id"]] = (time.monotonic(), store)
     finally:
         with _lock:
-            _refreshing.discard((client_id, days))
+            _refreshing.discard(client_id)
 
 
-def _refresh(client_ids, days):
+def _refresh(client_ids):
     """Publish each store as soon as its own read finishes, so a large store never holds back
     the others (after a restart every store is read again)."""
     with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
-        futures = [pool.submit(_refresh_one, cid, days) for cid in client_ids]
+        futures = [pool.submit(_refresh_one, cid) for cid in client_ids]
     for future in futures:
         future.result()  # an unexpected error still surfaces (the running marker is already cleared)
 
 
-def queue_snapshot(client_ids, days):
+def queue_snapshot(client_ids):
     """Latest read of each store, never blocking. Stale or missing stores are refreshed in the
     background; a store with no finished read yet is returned as {"id", "loading": True}."""
     todo = []
@@ -370,19 +406,19 @@ def queue_snapshot(client_ids, days):
         for cid in client_ids:
             if not api_key(cid):
                 continue
-            snap = _snapshots.get((cid, days))
-            if (snap is None or time.monotonic() - snap[0] >= REFRESH_SECONDS) and (cid, days) not in _refreshing:
+            snap = _snapshots.get(cid)
+            if (snap is None or time.monotonic() - snap[0] >= REFRESH_SECONDS) and cid not in _refreshing:
                 todo.append(cid)
-        _refreshing.update((cid, days) for cid in todo)
+        _refreshing.update(todo)
     if todo:
-        _spawn(_refresh, (todo, days))
+        _spawn(_refresh, (todo,))
     out = []
     with _lock:
         for cid in client_ids:
             if not api_key(cid):
                 out.append({"id": cid, "error_code": "not_configured", "error": ERRORS["not_configured"]})
                 continue
-            snap = _snapshots.get((cid, days))
+            snap = _snapshots.get(cid)
             out.append(snap[1] if snap else {"id": cid, "loading": True})
     return out
 
@@ -411,7 +447,7 @@ def failure(client_id, code, status=None):
 
 
 def read_stores(client_ids):
-    """Each store is read with its own key; one failure never hides another store."""
+    """Each store is read separately; one failure never hides another store."""
     with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
         futures = {cid: pool.submit(read_store, cid) for cid in client_ids}
         out = []
