@@ -402,6 +402,10 @@ async function saveCase(){
 async function load(){
   try{
     const first=!state.data;state.data=await api("/api/workspace");$("load-error").hidden=true;
+    const clientCount=state.data.clients.length;
+    $("owner-client-count").textContent=`${clientCount} client ${clientCount===1?"store":"stores"}`;
+    $("client-select").options[0].textContent=`All ${clientCount} ${clientCount===1?"client":"clients"}`;
+    $("footer-client-count").textContent=`One workspace. ${clientCount} ${clientCount===1?"client":"clients"}.`;
     if(first){
       for(const c of state.data.clients){$("client-select").add(new Option(c.name,c.id));$("import-client").add(new Option(c.name,c.id))}
       const known=new Set(state.data.clients.map(c=>c.id));
