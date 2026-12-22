@@ -13,7 +13,7 @@ import ssk_sales
 import ssk_source
 from app import app
 
-KEY_ENV = {"SSK_API_ENABLED": "true", "SSK_API_KEY_PURAVITA": "ssk_secret_puravita"}
+KEY_ENV = {"SSK_API_ENABLED": "true", "SSK_API_KEY_ALL": "ssk_secret_puravita"}
 NOW = datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)      # 10 AM ET on Dec 21
 CODE = "CAP-MAGNESIUM-360"                                      # PuraVita's rule-package code
 

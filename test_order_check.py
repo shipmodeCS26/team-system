@@ -319,7 +319,7 @@ class OrderEndpointTests(unittest.TestCase):
             workspace_clients = __import__("app").shopify_order_clients()
         self.assertEqual(unlinked["flags"], ["unlinked"])
         self.assertEqual(workspace_clients, ["fascial-labs", "muravai"])
-        shipments.assert_called_with("muravai", 30)
+        shipments.assert_called_with("muravai")
         self.assertEqual(body["order"]["address"]["address1"], "1 Main St")
         self.assertEqual(body["flags"], ["items_unverified", "several_shipments"])
         self.assertEqual(body["writes"], "disabled")

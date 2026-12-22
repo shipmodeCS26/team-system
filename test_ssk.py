@@ -9,11 +9,15 @@ import requests
 from werkzeug.security import generate_password_hash
 
 from app import app
+import registry
 import ssk_check
 import ssk_source
 
-KEYS = {"SSK_API_KEY_MURAVAI": "ssk_secret_muravai", "SSK_API_KEY_FASCIAL_LABS": "ssk_secret_fascial",
-        "SSK_API_KEY_PURAVITA": "ssk_secret_puravita", "SSK_API_KEY_NUEROSMILE": "ssk_secret_neuro"}
+KEYS = {"SSK_API_KEY_ALL": "ssk_secret_main"}
+
+
+# Onset stands in for a store that is not enabled for the main key.
+ONSET_OFF = patch.dict(registry._BY_ID, {"onset": registry.Client("onset", "Onset", "ON", shared_ssk=False)})
 
 
 def level(sku, title, available, committed=0, variant_id=None, aliases=(), **extra):
@@ -25,8 +29,9 @@ def level(sku, title, available, committed=0, variant_id=None, aliases=(), **ext
 
 
 class FakeResponse:
-    def __init__(self, status, body=None):
+    def __init__(self, status, body=None, headers=None):
         self.status_code = status
+        self.headers = headers or {}
         self._body = body if body is not None else {}
 
     def json(self):
@@ -34,16 +39,15 @@ class FakeResponse:
 
 
 class FakeSsk:
-    """Answers per API key; records every request so tests can prove only GETs are sent."""
+    """Answers per store slug; records every request so tests can prove only GETs are sent."""
 
-    def __init__(self, by_key):
-        self.by_key = by_key
+    def __init__(self, by_store):
+        self.by_store = by_store
         self.calls = []
 
     def get(self, url, params=None, headers=None, timeout=None):
         self.calls.append({"url": url, "params": params, "headers": headers})
-        key = headers["Authorization"].removeprefix("Bearer ")
-        answer = self.by_key[key]
+        answer = self.by_store[headers["X-SSK-Client"]]
         if isinstance(answer, Exception):
             raise answer
         if isinstance(answer, int):
@@ -103,13 +107,6 @@ class SourceTests(SskTestCase):
         snapshot.assert_called_once()
         self.assertEqual(snapshot.call_args[0][0], [client["id"] for client in app_module.CLIENTS])
 
-    def test_neurosmile_key_is_found_under_either_spelling(self):
-        for name in ("SSK_API_KEY_NUEROSMILE", "SSK_API_KEY_NEUROSMILE"):
-            with patch.dict("os.environ", {name: "k-123"}, clear=True):
-                self.assertEqual(ssk_source.api_key("nuerosmile"), "k-123", name)
-        with patch.dict("os.environ", {"SSK_API_KEY_NEUROSMILE": "k-123"}, clear=True):
-            self.assertEqual(ssk_source.api_key("onset"), "")
-
     def test_password_hash_with_stray_spaces_or_quotes_still_signs_in(self):
         import app as app_module
         good = generate_password_hash("pw")
@@ -128,14 +125,14 @@ class SourceTests(SskTestCase):
                 self.assertEqual(key, "org-key")
                 self.assertEqual(ssk_source._headers(key)["X-SSK-Client"], slug)
 
-    def test_store_key_wins_over_shared_key_and_sends_no_store_header(self):
-        with patch.dict("os.environ", {"SSK_API_KEY_ALL": "org-key", "SSK_API_KEY_MURAVAI": "own"}, clear=True):
-            key = ssk_source.api_key("muravai")
-            self.assertEqual(key, "own")
-            self.assertNotIn("X-SSK-Client", ssk_source._headers(key))
-            self.assertEqual(ssk_source._headers(ssk_source.api_key("onset"))["X-SSK-Client"], "onset")
-        with patch.dict("os.environ", {}, clear=True):
-            self.assertEqual(ssk_source.api_key("muravai"), "")
+    def test_per_store_keys_are_never_used(self):
+        old = {"SSK_API_KEY_MURAVAI": "own", "SSK_API_KEY_NEUROSMILE": "own"}
+        with patch.dict("os.environ", old, clear=True):
+            for cid in ("muravai", "nuerosmile"):
+                self.assertEqual(ssk_source.api_key(cid), "")
+        with patch.dict("os.environ", {**old, "SSK_API_KEY_ALL": "org-key"}, clear=True):
+            self.assertEqual(ssk_source.api_key("muravai"), "org-key")
+            self.assertEqual(ssk_source._headers(ssk_source.api_key("muravai"))["X-SSK-Client"], "muravai")
 
     def test_shared_key_reads_each_store_separately(self):
         seen = []
@@ -154,31 +151,33 @@ class SourceTests(SskTestCase):
         self.assertEqual(stores["onset"]["levels"][0]["available"], 9)
         self.assertNotIn("org-key", json.dumps(stores))
 
-    def test_each_store_uses_its_own_key_and_fails_alone(self):
-        fake = FakeSsk({"ssk_secret_muravai": [[level("MV-SH", "Filtered Showerhead", 5)]],
-                        "ssk_secret_fascial": 401, "ssk_secret_puravita": requests.Timeout("slow"),
-                        "ssk_secret_neuro": 503})
+    @ONSET_OFF
+    def test_each_store_is_asked_for_by_name_and_fails_alone(self):
+        fake = FakeSsk({"muravai": [[level("MV-SH", "Filtered Showerhead", 5)]],
+                        "fascial-labs": 401, "puravita": requests.Timeout("slow"),
+                        "neurosmile": 503})
         result = self.read(fake, ["muravai", "fascial-labs", "puravita", "nuerosmile", "onset"])
         self.assertEqual(result["muravai"]["levels"][0]["available"], 5)
         self.assertEqual(result["fascial-labs"]["error_code"], "access_denied")
         self.assertEqual(result["puravita"]["error_code"], "unavailable")
         self.assertEqual(result["nuerosmile"]["error_code"], "unavailable")
         self.assertEqual(result["onset"]["error_code"], "not_configured")
-        # Every configured store was asked with its own key only; onset (no key) was never contacted.
-        self.assertEqual({c["headers"]["Authorization"] for c in fake.calls},
-                         {"Bearer " + k for k in KEYS.values()})
+        # Every request used the main key and named its store; onset (not enabled for it) was never contacted.
+        self.assertEqual({c["headers"]["Authorization"] for c in fake.calls}, {"Bearer ssk_secret_main"})
+        self.assertEqual({c["headers"]["X-SSK-Client"] for c in fake.calls},
+                         {"muravai", "fascial-labs", "puravita", "neurosmile"})
 
     def test_bundle_flag_is_read_from_the_api(self):
         row = level("SET", "Premium Shower Hose", 5)
         row["productVariant"]["product"] = {"name": "Premium Shower Hose", "isBundle": True}
-        result = self.read(FakeSsk({"ssk_secret_muravai": [[row, level("H", "Shower Hose", 3)]]}), ["muravai"])
+        result = self.read(FakeSsk({"muravai": [[row, level("H", "Shower Hose", 3)]]}), ["muravai"])
         flags = {v["sku"]: v["bundle"] for v in result["muravai"]["levels"]}
         self.assertEqual(flags, {"SET": True, "H": False})
 
     def test_warehouses_summed_per_variant_and_shared_skus_kept_apart(self):
         rows = [level("A1", "Thing", 3, 1, variant_id="v1"), level("A1", "Thing", 4, 0, variant_id="v1"),
                 level("A1", "Other thing", 2, 0, variant_id="v2")]
-        result = self.read(FakeSsk({"ssk_secret_muravai": [rows]}), ["muravai"])
+        result = self.read(FakeSsk({"muravai": [rows]}), ["muravai"])
         levels = sorted(result["muravai"]["levels"], key=lambda v: v["title"])
         self.assertEqual([(v["title"], v["available"], v["committed"], v["locations"]) for v in levels],
                          [("Other thing", 2, 0, 1), ("Thing", 7, 1, 2)])
@@ -186,7 +185,7 @@ class SourceTests(SskTestCase):
     def test_pagination_and_truncation(self):
         pages = [[level(f"S{p}-{i}", "x", 1) for i in range(ssk_source.PAGE_SIZE)] for p in range(3)]
         with patch("ssk_source.MAX_PAGES", 2):
-            result = self.read(FakeSsk({"ssk_secret_muravai": pages}), ["muravai"])
+            result = self.read(FakeSsk({"muravai": pages}), ["muravai"])
         self.assertEqual(len(result["muravai"]["levels"]), 2 * ssk_source.PAGE_SIZE)
         self.assertTrue(result["muravai"]["truncated"])
 
@@ -195,7 +194,7 @@ class SourceTests(SskTestCase):
 
         class Paged(FakeSsk):
             def __init__(self, pages, last_has_more):
-                super().__init__({"ssk_secret_muravai": pages})
+                super().__init__({"muravai": pages})
                 self.last_has_more = last_has_more
 
             def get(self, url, params=None, headers=None, timeout=None):
@@ -212,10 +211,10 @@ class SourceTests(SskTestCase):
         self.assertTrue(more["truncated"])
 
     def test_unexpected_body_is_read_failed_and_not_cached(self):
-        answers = {"ssk_secret_muravai": 500}
+        answers = {"muravai": 500}
         fake = FakeSsk(answers)
         self.assertEqual(self.read(fake, ["muravai"])["muravai"]["error_code"], "unavailable")
-        answers["ssk_secret_muravai"] = [[level("MV-SH", "Filtered Showerhead", 9)]]
+        answers["muravai"] = [[level("MV-SH", "Filtered Showerhead", 9)]]
         self.assertEqual(self.read(fake, ["muravai"])["muravai"]["levels"][0]["available"], 9)
 
 
@@ -512,10 +511,12 @@ class ShipmentFieldsTests(unittest.TestCase):
                 "order": {"id": "o1", "orderNumber": "#1001", "customerName": "Jane Doe"}}
 
     def test_reports_names_and_status_words_but_no_private_values(self):
-        fake = FakeSsk({"k": [[self.SHIPMENT]]})
+        key = ssk_source.StoreKey("k")
+        key.store = "muravai"
+        fake = FakeSsk({"muravai": [[self.SHIPMENT]]})
         with patch("ssk_source.requests.get", fake.get), \
                 patch("ssk_source.requests.post", side_effect=AssertionError("POST sent")):
-            result = ssk_source.shipment_fields("k")
+            result = ssk_source.shipment_fields(key)
         self.assertEqual(fake.calls[0]["url"], ssk_source.PRODUCTION + "/shipments")
         self.assertEqual(result["sampled"], 1)
         self.assertEqual(result["fields"]["createdAt"], ["date"])
@@ -533,7 +534,7 @@ class ShipmentFieldsTests(unittest.TestCase):
         auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
         env = {"SSK_API_ENABLED": "true", "WORKSPACE_USER": "owner", "SECRET_KEY": "s",
                "WORKSPACE_PASSWORD_HASH": generate_password_hash("pw", method="pbkdf2:sha256"), **KEYS}
-        fake = FakeSsk({"ssk_secret_muravai": [[self.SHIPMENT]]})
+        fake = FakeSsk({"muravai": [[self.SHIPMENT]]})
         with patch.dict("os.environ", env, clear=True), patch("ssk_source.requests.get", fake.get):
             self.assertEqual(client.get("/api/ssk/shipment-fields?client_id=muravai").status_code, 401)
             self.assertEqual(client.get("/api/ssk/shipment-fields?client_id=all", headers=auth).status_code, 400)
@@ -612,7 +613,8 @@ def run_now(target, args):
 
 class ShipmentReaderTests(unittest.TestCase):
     def setUp(self):
-        for store in (ssk_source._shipment_cache, ssk_source._snapshots, ssk_source._refreshing):
+        for store in (ssk_source._shipment_cache, ssk_source._snapshots, ssk_source._refreshing,
+                      ssk_source._order_dates):
             store.clear()
             self.addCleanup(store.clear)
 
@@ -627,25 +629,142 @@ class ShipmentReaderTests(unittest.TestCase):
             return FakeResponse(200, {"data": by_status.get(state, []) if params["page"] == 1 else [], "hasMore": False})
         return get, calls
 
+    @ONSET_OFF
     def test_reads_only_open_statuses_get_only(self):
         get, calls = self.fake({"in-transit": [shipment("1", "in-transit")], "pre-transit": [shipment("2", "pre-transit")]},
                                reject=("error",))
         with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get), \
                 patch("ssk_source.requests.post", side_effect=AssertionError("POST sent")):
-            result = ssk_source.read_shipment_stores(["muravai", "onset"], 30)
+            result = ssk_source.read_shipment_stores(["muravai", "onset"])
         self.assertEqual(sorted(r["tracking_number"] for r in result[0]["rows"]), ["TRK1", "TRK2"])
         self.assertEqual(result[1]["error_code"], "not_configured")
         self.assertNotIn("delivered", {c["trackingStatus"] for c in calls})
         self.assertEqual(result[0]["skipped_statuses"], ["error"])
         self.assertEqual(result[0]["environment"], "production")
-        self.assertTrue(all(c["dateRange[from]"] for c in calls))
+        # ShipSidekick ignores a date filter here, so none is sent; oldest first keeps stalled shipments if cut off.
+        self.assertTrue(all(c["sortOrder"] == "asc" and "dateRange[from]" not in c for c in calls))
+
+    def queue(self, shipments, orders):
+        """The tracking numbers kept, the number left out, and the order names looked up."""
+        looked_up = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            if url.endswith("/orders"):
+                looked_up.append(params["search"])
+                answer = orders.get(params["search"], [])
+                return FakeResponse(answer) if isinstance(answer, int) else FakeResponse(200, {"data": answer})
+            return FakeResponse(200, {"data": shipments if params["trackingStatus"] == "in-transit" else [], "hasMore": False})
+        ssk_source._shipment_cache.clear()
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
+            store = ssk_source.read_shipments("muravai")
+        self.unknown = store["order_date_unknown"]
+        return [r["tracking_number"] for r in store["rows"]], store["left_out"], looked_up
+
+    def test_orders_from_before_2026_are_left_out(self):
+        kept, left_out, looked_up = self.queue([
+            shipment("1", label="2025-12-16T15:00:00Z"),
+            shipment("2", label="2026-01-01T04:30:00Z"),   # still Dec 31 in Eastern time
+            shipment("3", label="2026-01-03T15:00:00Z"),   # shipped in 2026, ordered in 2025
+            shipment("4", label="2026-01-03T15:00:00Z"),   # shipped and ordered in 2026
+            shipment("5", label="2026-09-04T15:00:00Z")],  # old, but this year: still flagged
+            {"#3": [{"name": "#3", "orderDate": "2025-12-27T15:00:00Z"}],
+             "#4": [{"name": "#4", "orderDate": "2026-01-02T15:00:00Z"}]})
+        self.assertEqual((kept, left_out), (["TRK4", "TRK5"], 3))
+        self.assertEqual(self.unknown, 0)
+        self.assertEqual(looked_up, ["#3", "#4"])  # only labels made just after New Year
+
+    def test_an_uncertain_order_date_keeps_the_shipment(self):
+        early = [shipment(sid, label="2026-01-03T15:00:00Z") for sid in ("1", "2", "3")]
+        old = {"orderDate": "2025-12-27T15:00:00Z"}
+        orders = {"#1": 503, "#2": [{"name": "#22", **old}], "#3": [{"name": "#3", **old}, {"name": "#3", **old}]}
+        kept, left_out, _ = self.queue(early, orders)  # lookup failed, only a similar name, two matches
+        self.assertEqual((kept, left_out), (["TRK1", "TRK2", "TRK3"], 0))
+        self.assertEqual(self.unknown, 3)  # kept, and counted for the banner
+        kept, left_out, looked_up = self.queue(early, {**orders, "#1": [{"name": "#1", **old}]})
+        self.assertEqual((kept, left_out), (["TRK2", "TRK3"], 1))
+        self.assertEqual(self.unknown, 2)
+        self.assertEqual(looked_up, ["#1"])  # a failed lookup is retried; settled ones are remembered
+
+    def test_the_eastern_cutoff_and_the_end_of_the_order_check(self):
+        old = "2025-12-27T15:00:00Z"
+        kept, left_out, looked_up = self.queue([
+            shipment("1", label="2026-01-01T04:59:59Z"), shipment("2", label="2026-01-01T05:00:00Z"),
+            shipment("3", label="2026-03-01T15:00:00Z"), shipment("4", label="2026-03-02T15:00:00Z")],
+            {n: [{"name": n, "orderDate": old}] for n in ("#2", "#3", "#4")})
+        # A 2025 order shipped after the check window is judged like any other shipment.
+        self.assertEqual((kept, left_out, looked_up), (["TRK4"], 3, ["#2", "#3"]))
+
+    def test_a_shipment_without_any_date_stays(self):
+        kept, left_out, _ = self.queue([shipment("1", label=None)], {})
+        self.assertEqual((kept, left_out), (["TRK1"], 0))
+
+    def test_a_throttled_read_is_retried_once_then_that_store_fails_alone(self):
+        calls = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            store = headers["X-SSK-Client"]
+            calls.append((store, params["trackingStatus"]))
+            once = store == "onset" and calls.count((store, params["trackingStatus"])) == 1
+            if store == "muravai" or once:
+                return FakeResponse(429, headers={"Retry-After": "2"})
+            return FakeResponse(200, {"data": [], "hasMore": False})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get), \
+                patch("ssk_source.time.sleep") as sleep:
+            muravai, onset, puravita = ssk_source.read_shipment_stores(["muravai", "onset", "puravita"])
+        self.assertEqual(muravai["error_code"], "unavailable")
+        self.assertEqual((onset["rows"], puravita["rows"]), ([], []))
+        self.assertLessEqual(max(calls.count(c) for c in calls), 2)
+        self.assertEqual({c.args for c in sleep.call_args_list}, {(2,)})
+        self.assertEqual([ssk_source._retry_wait(v) for v in (None, "", "soon", "-3", "0", "3", "600")],
+                         [1, 1, 1, 1, 0, 3, ssk_source.RETRY_WAIT_MAX])
+
+    def test_a_full_refresh_never_exceeds_the_request_ceiling(self):
+        lock, running, peak = threading.Lock(), 0, 0
+
+        def get(url, params=None, headers=None, timeout=None):
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.01)
+            with lock:
+                running -= 1
+            return FakeResponse(200, {"data": [], "hasMore": False})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
+            ssk_source._refresh(registry.ids())
+        self.assertEqual(set(ssk_source._snapshots), set(registry.ids()))
+        self.assertLessEqual(peak, 6 * ssk_source.STATUS_WORKERS)  # 6 stores at once, 4 reads each
+
+    def test_a_refresh_reuses_unchanged_rows_and_replaces_changed_ones(self):
+        same, moved = shipment("1"), shipment("2")
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.SHIPMENT_CACHE_SECONDS", 0):
+            with patch("ssk_source.requests.get", self.fake({"in-transit": [same, moved]})[0]):
+                first = ssk_source.read_shipments("muravai")["rows"]
+            moved = shipment("2", details=[("in-transit", "2026-10-05T10:00:00Z", "Arrived at carrier facility")])
+            with patch("ssk_source.requests.get", self.fake({"in-transit": [same, moved]})[0]):
+                second = ssk_source.read_shipments("muravai")["rows"]
+        self.assertIs(second[0], first[0])
+        self.assertIsNone(first[1]["last_movement_at"])
+        self.assertEqual(second[1]["last_movement_at"], "2026-10-05T10:00:00+00:00")
+
+    def test_a_cut_off_list_is_marked_and_repeated_rows_count_once(self):
+        def get(url, params=None, headers=None, timeout=None):
+            if params["trackingStatus"] != "in-transit":
+                return FakeResponse(200, {"data": [], "hasMore": False})
+            page = params["page"]  # each page repeats the last shipment of the page before
+            return FakeResponse(200, {"data": [shipment(str(page)), shipment(str(page + 1))], "hasMore": True})
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
+            store = ssk_source.read_shipments("muravai")
+        self.assertTrue(store["truncated"])
+        self.assertEqual(len(store["rows"]), ssk_source.MAX_PAGES + 1)
 
     def test_ignored_filter_refuses_partial_queue(self):
         get, _ = self.fake({"in-transit": [shipment("1", "delivered")]})
         with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.requests.get", get):
-            result = ssk_source.read_shipment_stores(["muravai"], 30)
+            result = ssk_source.read_shipment_stores(["muravai"])
         self.assertEqual(result[0]["error_code"], "filter_ignored")
 
+    @ONSET_OFF
     def test_workspace_uses_ssk_when_enabled(self):
         client = app.test_client()
         auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
@@ -671,20 +790,22 @@ class BackgroundQueueTests(unittest.TestCase):
     """The No Movement page never waits on ShipSidekick (a slow read once killed the web worker)."""
 
     def setUp(self):
-        for store in (ssk_source._shipment_cache, ssk_source._snapshots, ssk_source._refreshing):
+        for store in (ssk_source._shipment_cache, ssk_source._snapshots, ssk_source._refreshing,
+                      ssk_source._order_dates):
             store.clear()
             self.addCleanup(store.clear)
 
+    @ONSET_OFF
     def test_first_request_returns_loading_and_starts_one_refresh(self):
         started = []
         with patch.dict("os.environ", KEYS, clear=True), \
                 patch("ssk_source._spawn", lambda target, args: started.append(args)):
-            first = ssk_source.queue_snapshot(["muravai", "onset"], 30)
-            again = ssk_source.queue_snapshot(["muravai", "onset"], 30)
+            first = ssk_source.queue_snapshot(["muravai", "onset"])
+            again = ssk_source.queue_snapshot(["muravai", "onset"])
         self.assertEqual(first[0], {"id": "muravai", "loading": True})
         self.assertEqual(first[1]["error_code"], "not_configured")
         self.assertEqual(again[0], {"id": "muravai", "loading": True})
-        self.assertEqual(started, [(["muravai"], 30)])  # a refresh already running is not started twice
+        self.assertEqual(started, [(["muravai"],)])  # a refresh already running is not started twice
 
     def test_finished_read_is_served_and_refreshed_only_when_stale(self):
         store = {"id": "muravai", "rows": [], "truncated": False, "skipped_statuses": [],
@@ -693,12 +814,12 @@ class BackgroundQueueTests(unittest.TestCase):
         with patch.dict("os.environ", KEYS, clear=True), \
                 patch("ssk_source.read_shipment_stores", return_value=[store]), \
                 patch("ssk_source._spawn", lambda target, args: (started.append(args), target(*args))):
-            self.assertEqual(ssk_source.queue_snapshot(["muravai"], 30), [store])
-            self.assertEqual(ssk_source.queue_snapshot(["muravai"], 30), [store])
+            self.assertEqual(ssk_source.queue_snapshot(["muravai"]), [store])
+            self.assertEqual(ssk_source.queue_snapshot(["muravai"]), [store])
             self.assertEqual(len(started), 1)
             stale = ssk_source.time.monotonic() - ssk_source.REFRESH_SECONDS - 1  # not 0: monotonic can be small
-            ssk_source._snapshots[("muravai", 30)] = (stale, store)
-            ssk_source.queue_snapshot(["muravai"], 30)
+            ssk_source._snapshots["muravai"] = (stale, store)
+            ssk_source.queue_snapshot(["muravai"])
         self.assertEqual(len(started), 2)
         self.assertEqual(ssk_source._refreshing, set())
 
@@ -706,7 +827,7 @@ class BackgroundQueueTests(unittest.TestCase):
         with patch.dict("os.environ", KEYS, clear=True), \
                 patch("ssk_source.read_shipment_stores", side_effect=RuntimeError("boom")), \
                 patch("ssk_source._spawn", lambda target, args: self.assertRaises(RuntimeError, target, *args)):
-            self.assertEqual(ssk_source.queue_snapshot(["muravai"], 30), [{"id": "muravai", "loading": True}])
+            self.assertEqual(ssk_source.queue_snapshot(["muravai"]), [{"id": "muravai", "loading": True}])
         self.assertEqual(ssk_source._refreshing, set())
 
     def test_each_store_is_served_as_soon_as_its_own_read_finishes(self):
@@ -714,25 +835,25 @@ class BackgroundQueueTests(unittest.TestCase):
                 "environment": "production", "fetched_at": "x"}
         slow_started, release = threading.Event(), threading.Event()
 
-        def read(client_ids, days):
+        def read(client_ids):
             if client_ids == ["claritymd"]:
                 slow_started.set()
                 release.wait(5)
                 return [{**fast, "id": "claritymd"}]
             return [fast]
 
-        with patch.dict("os.environ", {**KEYS, "SSK_API_KEY_CLARITYMD": "k"}, clear=True), \
+        with patch.dict("os.environ", KEYS, clear=True), \
                 patch("ssk_source.read_shipment_stores", side_effect=read):
-            worker = threading.Thread(target=ssk_source._refresh, args=(["claritymd", "muravai"], 30))
-            ssk_source._refreshing.update({("claritymd", 30), ("muravai", 30)})
+            worker = threading.Thread(target=ssk_source._refresh, args=(["claritymd", "muravai"],))
+            ssk_source._refreshing.update({"claritymd", "muravai"})
             worker.start()
             slow_started.wait(5)
             for _ in range(100):
-                if ("muravai", 30) in ssk_source._snapshots:
+                if "muravai" in ssk_source._snapshots:
                     break
                 time.sleep(0.01)
             with patch("ssk_source._spawn", lambda target, args: None):
-                during = ssk_source.queue_snapshot(["claritymd", "muravai"], 30)
+                during = ssk_source.queue_snapshot(["claritymd", "muravai"])
             release.set()
             worker.join(5)
         self.assertEqual(during, [{"id": "claritymd", "loading": True}, fast])
@@ -740,7 +861,7 @@ class BackgroundQueueTests(unittest.TestCase):
 
     def test_health_ping_refreshes_stores_only_when_warming_is_on(self):
         calls = []
-        with patch("app.ssk_source.queue_snapshot", side_effect=lambda ids, days: calls.append(ids) or []):
+        with patch("app.ssk_source.queue_snapshot", side_effect=lambda ids: calls.append(ids) or []):
             with patch.dict("os.environ", {**KEYS, "SSK_API_ENABLED": "true"}, clear=True):
                 self.assertEqual(app.test_client().get("/api/health").status_code, 200)
             self.assertEqual(calls, [])

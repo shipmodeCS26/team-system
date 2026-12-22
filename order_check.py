@@ -84,7 +84,7 @@ def check(client_id, shipment, orders, shipments_for_order=1, unlinked=False, co
         elif shopify != shipped:
             flags.append("items_differ")
     # Shopify's own fulfillments also count: a sibling package may already be delivered or older
-    # than the No Movement lookback, so it is not in the queue.
+    # than the No Movement start date, so it is not in the queue.
     if split:
         flags.append("several_shipments")
     return {"flags": flags, "flag_text": [FLAG_TEXT[f] for f in flags]}
