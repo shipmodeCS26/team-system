@@ -36,7 +36,6 @@ CACHE_SECONDS = 55  # stock moves all day; the Inventory tab refreshes every min
 SHIPMENT_CACHE_SECONDS = 150  # the No Movement queue is refreshed in the background every 2 minutes
 REFRESH_SECONDS = 120
 STATUS_WORKERS = 4
-STORE_WORKERS = 2  # stores refreshed at once: keeps memory down on the 512 MB staging instance
 
 log = logging.getLogger(__name__)
 _cache = {}
@@ -282,14 +281,22 @@ def before_queue_start(key, client_id, row):
     return None if placed is None else placed < QUEUE_START
 
 
-def open_shipments(key, client_id):
+def open_shipments(key, client_id, last_rows=()):
     """Queue rows for every shipment that is not delivered, oldest first. GET only.
 
     ShipSidekick ignores a date filter here (checked 2026-12-22: same rows and total with and without
     one), so none is sent. Oldest first means a list cut off at MAX_PAGES loses its newest shipments,
-    never the longest-stalled ones this queue exists to show."""
+    never the longest-stalled ones this queue exists to show.
+
+    A row that is unchanged since `last_rows` is reused, so a refresh doesn't hold every row twice
+    (staging has 512 MB)."""
     from ssk_shipments import to_row
     found, truncated, counts, rejected = {}, False, {}, []
+    known = {row["ssk_id"]: row for row in last_rows}
+
+    def reuse(row):
+        old = known.get(row["ssk_id"])
+        return old if old == row else row
 
     def fetch(state):
         def keep(page):
@@ -297,7 +304,7 @@ def open_shipments(key, client_id):
             if any(_norm((raw.get("tracker") or {}).get("status") if isinstance(raw, dict) else None) != state
                    for raw in page):
                 raise SourceError("filter_ignored")
-            return [row for row in (to_row(raw, client_id) for raw in page) if row]
+            return [reuse(row) for row in (to_row(raw, client_id) for raw in page) if row]
         try:
             return get_all(key, "/shipments", {"trackingStatus": state, "sortOrder": "asc"}, keep)
         except SourceError as error:
@@ -334,7 +341,7 @@ def read_shipments(client_id):
         cached = _shipment_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < SHIPMENT_CACHE_SECONDS:
             return cached[1]
-    everything, truncated, counts, rejected = open_shipments(key, client_id)
+    everything, truncated, counts, rejected = open_shipments(key, client_id, cached[1]["rows"] if cached else ())
     checked = [(row, before_queue_start(key, client_id, row)) for row in everything]
     rows = [row for row, before in checked if not before]
     # Counts only (no shipment data), logged when they change so staging shows what each status filter returned.
@@ -395,7 +402,7 @@ def _refresh_one(client_id):
 def _refresh(client_ids):
     """Publish each store as soon as its own read finishes, so a large store never holds back
     the others (after a restart every store is read again)."""
-    with ThreadPoolExecutor(max_workers=STORE_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(6, len(client_ids)))) as pool:
         futures = [pool.submit(_refresh_one, cid) for cid in client_ids]
     for future in futures:
         future.result()  # an unexpected error still surfaces (the running marker is already cleared)

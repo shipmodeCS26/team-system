@@ -697,6 +697,18 @@ class ShipmentReaderTests(unittest.TestCase):
         kept, left_out, _ = self.queue([shipment("1", label=None)], {})
         self.assertEqual((kept, left_out), (["TRK1"], 0))
 
+    def test_a_refresh_reuses_unchanged_rows_and_replaces_changed_ones(self):
+        same, moved = shipment("1"), shipment("2")
+        with patch.dict("os.environ", KEYS, clear=True), patch("ssk_source.SHIPMENT_CACHE_SECONDS", 0):
+            with patch("ssk_source.requests.get", self.fake({"in-transit": [same, moved]})[0]):
+                first = ssk_source.read_shipments("muravai")["rows"]
+            moved = shipment("2", details=[("in-transit", "2026-10-05T10:00:00Z", "Arrived at carrier facility")])
+            with patch("ssk_source.requests.get", self.fake({"in-transit": [same, moved]})[0]):
+                second = ssk_source.read_shipments("muravai")["rows"]
+        self.assertIs(second[0], first[0])
+        self.assertIsNone(first[1]["last_movement_at"])
+        self.assertEqual(second[1]["last_movement_at"], "2026-10-05T10:00:00+00:00")
+
     def test_a_cut_off_list_is_marked_and_repeated_rows_count_once(self):
         def get(url, params=None, headers=None, timeout=None):
             if params["trackingStatus"] != "in-transit":
