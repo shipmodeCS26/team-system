@@ -6,3 +6,4 @@ __pycache__/
 OPS_PRIVATE_REFERENCE.md
 ops/nightly/*.json
 ops/nightly/*.out
+.claude/settings.local.json
