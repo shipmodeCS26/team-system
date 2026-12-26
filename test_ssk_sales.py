@@ -31,7 +31,7 @@ def window_api(by_window, truncated=()):
 
     def get_all(key, path, params=None):
         calls.append((path, dict(params)))
-        day = date.fromisoformat(params["dateRange[from]"])
+        day = date.fromisoformat(params["from"][:10])
         return list(by_window.get(day, [])), day in truncated
     return get_all, calls
 
@@ -87,9 +87,9 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(out["covered"], [date(2026, 12, d) for d in (17, 18, 19, 20)])  # never today (21st)
         self.assertEqual([r["Created Date"] for r in out["rows"]], ["2026-12-17", "2026-12-19"])
         # Windows run from the start through the day after yesterday, so each ET day has two windows.
-        self.assertEqual([c[1]["dateRange[from]"] for c in calls],
+        self.assertEqual([c[1]["from"][:10] for c in calls],
                          ["2026-12-17", "2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"])
-        self.assertTrue(all(c[0] == "/shipments" and c[1]["dateRange[to]"] for c in calls))
+        self.assertTrue(all(c[0] == "/shipments" and c[1]["to"] for c in calls))
 
     def test_a_shipment_seen_in_two_windows_counts_once(self):
         late = shipment(7, "2026-12-18T02:00:00Z")      # Dec 17 ET, returned by both windows

@@ -37,3 +37,9 @@ What happened: a web upload added the `/knowledgebase` routes and tests but not 
 Root cause: files were added through the GitHub web upload, outside the PR, test and review flow.
 Guard now in place: templates added with a "guide not added yet" state (#70). The full suite must pass before any PR (builder skill §5).
 Check before: run the full test suite on the branch base and record what already fails.
+
+5. A balance from an approved count ignored missing days (found 2026-12-26)
+What happened: with a count of 1,000 and 100 sold on each of 3 days, one missing sales day gave 800 (correct: 700), and no sales data at all gave 1,000. Both could reach VERIFIED. Found on synthetic data; no approval is on file, so no client balance reached VERIFIED.
+Root cause: only the estimate path checked that every day was present, and nothing compared the result with ShipSidekick.
+Guard now in place: a missing day withholds the number and names the day; every balance stays REVIEW until a same-cutoff ShipSidekick comparison exists (`test_wrong_numbers.py`).
+Check before: for any total built from days, pages or rows, test what happens when one of them is missing.

@@ -642,7 +642,7 @@ class ShipmentReaderTests(unittest.TestCase):
         self.assertEqual(result[0]["skipped_statuses"], ["error"])
         self.assertEqual(result[0]["environment"], "production")
         # ShipSidekick ignores a date filter here, so none is sent; oldest first keeps stalled shipments if cut off.
-        self.assertTrue(all(c["sortOrder"] == "asc" and "dateRange[from]" not in c for c in calls))
+        self.assertTrue(all(c["sortOrder"] == "asc" and "from" not in c and "to" not in c for c in calls))
 
     def queue(self, shipments, orders):
         """The tracking numbers kept, the number left out, and the order names looked up."""

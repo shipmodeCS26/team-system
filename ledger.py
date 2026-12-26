@@ -5,6 +5,10 @@ Calculated on hand = approved physical baseline
                      - EOD usage after the baseline
                      ± approved adjustments after the baseline
 
+Every day from the count through yesterday must have Daily Sales rows or a named zero-activity
+confirmation; otherwise the number is withheld. No balance is VERIFIED yet: that also needs a
+comparison with ShipSidekick at the same cutoff, which is not built (NOT_RECONCILED).
+
 Nothing here is written anywhere. Missing inputs produce INCOMPLETE, never a
 guessed number. Negative results are kept and flagged, never raised to zero.
 
@@ -23,6 +27,8 @@ from client_rules import approval_status
 
 AFTER = "after_processing"    # e.g. a closing count: that day's orders are already reflected
 BEFORE = "before_processing"  # e.g. an opening count: that day's orders still need subtracting
+NOT_RECONCILED = ("Not yet compared with ShipSidekick stock at the same cutoff, so this balance is calculated, "
+                  "not verified.")
 
 
 @dataclass
@@ -130,6 +136,25 @@ def _snapshot_label(day: date, timing: str) -> dict:
     return {"date": day.isoformat(), "moment": "start of day" if timing == BEFORE else "end of day"}
 
 
+def _coverage(day: date, timing: str, eod_reports: dict, zero_days: dict, today: date | None,
+              data_through: date | None) -> tuple[date | None, list[date]]:
+    """The last full day a balance starting here can cover (None: only the start itself), and every
+    day on the way with neither Daily Sales rows nor a zero-activity confirmation."""
+    first = day if timing == BEFORE else day + timedelta(days=1)
+    last = (today - timedelta(days=1)) if today else data_through
+    if last is None or last < first:
+        return None, []
+    days = (first + timedelta(days=i) for i in range((last - first).days + 1))
+    return last, [d for d in days if d not in eod_reports and d not in zero_days]
+
+
+def _missing_reason(missing: list[date]) -> str:
+    return ("No Daily Sales rows and no zero-activity confirmation for " +
+            ", ".join(d.strftime("%m/%d") for d in missing[:10]) +
+            (f" and {len(missing) - 10} more day(s)" if len(missing) > 10 else "") +
+            " (zero orders or missing data: never assumed zero).")
+
+
 def _estimate_row(row: SkuBalance, est: Estimate, eod_reports: dict, movements: list[Movement],
                   zero_days: dict, today: date | None, data_through: date | None) -> None:
     """Fills an estimate-based row. Any unresolved input withholds the number (INCOMPLETE)."""
@@ -140,25 +165,13 @@ def _estimate_row(row: SkuBalance, est: Estimate, eod_reports: dict, movements: 
     base = Baseline(est.sku, est.quantity, est.day, est.timing, "", est.source)
     row.baseline = base
     held = []
-    first = est.day if est.timing == BEFORE else est.day + timedelta(days=1)
-    last = (today - timedelta(days=1)) if today else data_through
     if today and est.day > today:
         held.append("The estimate's cutoff day is in the future.")
     if data_through is None or data_through < est.day:
         held.append("Daily Sales has no rows on or after the estimate's cutoff day, so nothing can be rolled forward.")
-    missing = []
-    if last is not None:
-        day = first
-        while day <= last:
-            if day not in eod_reports and day not in zero_days:
-                missing.append(day)
-            day += timedelta(days=1)
+    through, missing = _coverage(est.day, est.timing, eod_reports, zero_days, today, data_through)
     if missing:
-        held.append("No Daily Sales rows and no zero-activity confirmation for " +
-                    ", ".join(d.strftime("%m/%d") for d in missing[:10]) +
-                    (f" and {len(missing) - 10} more day(s)" if len(missing) > 10 else "") +
-                    " (zero orders or missing data: never assumed zero).")
-    through = last if (last is not None and last >= first) else None
+        held.append(_missing_reason(missing))
     row.calculated_through = ({"date": through.isoformat(), "moment": "end of day"} if through
                               else _snapshot_label(est.day, est.timing))
     review_days = []
@@ -212,7 +225,7 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
               estimates: dict[str, Estimate] | None = None, estimates_enabled: bool = False,
               zero_days: dict | None = None, today: date | None = None) -> dict:
     """Per-SKU balances for ONE client. Every input must already belong to this client.
-    `today` (ET) bounds an estimate row's calculation at the end of yesterday."""
+    `today` (ET) bounds every calculation at the end of yesterday."""
     source_errors = source_errors or []
     estimates = estimates or {}
     zero_days = zero_days or {}
@@ -263,15 +276,34 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
             results.append(row)
             continue
 
+        through, missing = _coverage(base.day, base.timing, eod_reports, zero_days, today, data_through)
+        held = []
+        if today and base.day > today:
+            held.append("The count's date is in the future.")
+        if today is None and (data_through is None or data_through < base.day):
+            held.append("Daily Sales has no rows on or after the count, so nothing can be rolled forward.")
+        if missing:
+            held.append(_missing_reason(missing))
+        if held:
+            row.reasons += held + collisions.get(sku, [])
+            results.append(row)
+            continue
+        row.calculated_through = ({"date": through.isoformat(), "moment": "end of day"} if through
+                                  else _snapshot_label(base.day, base.timing))
+
         review_days = []
         for day, report in sorted(eod_reports.items()):
-            if applies_after(base, day):
+            if through is not None and applies_after(base, day) and day <= through:
                 row.usage += report.usage.get(sku, 0)
                 if report.needs_review:
                     review_days.append(day)
         no_id = 0
         for move in movements:
             if move.sku != sku or not applies_after(base, move.day):
+                continue
+            if through is None or move.day > through:
+                row.notes.append(f"{move.identity or move.kind.lower()} ({move.day}) is after the calculation "
+                                 "through-date; not included yet.")
                 continue
             if not move.event_id:
                 no_id += 1
@@ -296,7 +328,8 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
             row.reasons.append("EOD audit needs review on " +
                                ", ".join(d.strftime("%m/%d") for d in review_days[-5:]) + ".")
         row.reasons += _rule_reasons(rule_status)
-        row.status = "REVIEW" if (row.reasons or source_errors) else "VERIFIED"
+        row.reasons.append(NOT_RECONCILED)
+        row.status = "REVIEW"
         results.append(row)
 
     return {

@@ -51,7 +51,7 @@ def column_letter(index: int) -> str:
 
 
 def parse_int(value) -> int | None:
-    text = str(value or "").replace(",", "").strip()
+    text = ("" if value is None else str(value)).replace(",", "").strip()
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
     try:
@@ -262,7 +262,7 @@ def zero_days(client_id: str) -> tuple[dict[date, str], list[str]]:
 def whole_number(value) -> int | None:
     """A whole quantity (negative allowed for adjustments), or None. '12.7' is never cut to 12."""
     number = parse_int(value)
-    text = str(value or "").replace(",", "").strip()
+    text = ("" if value is None else str(value)).replace(",", "").strip()
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
     try:
@@ -369,7 +369,7 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     reader = SheetReader(sheet_id, credentials)
     enabled = estimates_enabled()
     estimates = private_estimates(client_id)
-    zeros, zero_problems = zero_days(client_id) if enabled else ({}, [])
+    zeros, zero_problems = zero_days(client_id)  # a count's balance needs every day proven too
     counts, receipts, adjustments, tab_problems = reader.approved_records(
         bool(private_baselines(client_id)) or (enabled and bool(estimates)))
     baselines, movements, problems = build_inputs(client_id, counts, receipts, adjustments, skus=set(rules.skus))

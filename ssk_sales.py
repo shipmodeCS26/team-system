@@ -8,10 +8,9 @@ is reduced right away to the Daily Sales columns eod.build_eod needs; names and 
 copied into a row, so they cannot be cached, logged or returned.
 
 Coverage is proven, never assumed. The store is read one date window at a time
-(dateRange[from]=W, dateRange[to]=W+1). Whether ShipSidekick reads those dates in UTC or in the
-store's own time zone, and whether `to` is inclusive, windows W=E and W=E+1 together contain the
-whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
-full. A window that is cut off, refused or returns rows far outside its dates fails the whole
+(`from`=W 00:00 UTC, `to`=W+1 00:00 UTC, the documented GET /shipments filters; not yet confirmed
+against a live store). Windows W=E and W=E+1 together contain the whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
+full. A window that is cut off, short of ShipSidekick's own total, refused, or returns rows far outside its dates fails the whole
 read: the ledger then withholds the number instead of undercounting usage.
 """
 from __future__ import annotations
@@ -41,8 +40,10 @@ ERRORS = {
     "window_refused": "ShipSidekick did not accept a date window for shipments, so daily usage was not read.",
     "window_ignored": "ShipSidekick returned shipments outside the requested dates, so daily usage was not read "
                       "(it could be incomplete).",
-    "window_truncated": "One day had more shipments than a single read returns, so daily usage was not read "
-                        "(it would be incomplete).",
+    "window_truncated": "ShipSidekick returned fewer shipments for a day than it says exist, so daily usage was "
+                        "not read (it would be incomplete).",
+    "missing_id": "ShipSidekick sent a shipment without an ID, so repeats can't be told apart and daily usage "
+                  "was not read.",
     "too_old": "The count or estimate date is older than the ShipSidekick usage read allows, so usage since "
                "then can't be proven.",
 }
@@ -129,7 +130,7 @@ def read_window(key: str, day: date, organization: str) -> dict:
     """All shipments ShipSidekick returns for window `day`, as {shipment id: row}. GET only."""
     try:
         raw, truncated = ssk_source.get_all(key, "/shipments", {
-            "dateRange[from]": day.isoformat(), "dateRange[to]": (day + timedelta(days=1)).isoformat()})
+            "from": f"{day.isoformat()}T00:00:00Z", "to": f"{(day + timedelta(days=1)).isoformat()}T00:00:00Z"})
     except SourceError as error:
         if error.status == 400:
             raise SourceError("window_refused", 400)
@@ -146,7 +147,9 @@ def read_window(key: str, day: date, organization: str) -> dict:
         row = to_sales_row(shipment, organization)
         if row is None:
             raise SourceError("read_failed")     # a shipment without a created time can't be placed on a day
-        rows[str(shipment.get("id") or f"{day}-{len(rows)}")] = row
+        if not shipment.get("id"):
+            raise SourceError("missing_id")      # windows overlap: without an ID it would be counted twice
+        rows[str(shipment["id"])] = row
     return rows
 
 
