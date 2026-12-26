@@ -1,6 +1,8 @@
 """The app's existing read-only readers, behind one object so tests and the demo can replace them."""
 from __future__ import annotations
 
+import os
+
 import inventory
 import ssk_source
 from incoming import read_incoming
@@ -8,26 +10,45 @@ from ledger_sources import calculate_clients
 from ssk_shipments import to_row
 
 
+def _on(name) -> bool:
+    return os.getenv(name, "false").lower() == "true"
+
+
+def _off(ids, code, text):
+    return [{"id": cid, "client_id": cid, "error_code": code, "error": text} for cid in ids]
+
+
 class LiveSources:
+    """Obeys the same on/off switches as the pages, so switching a source off stops the agents too."""
+
     @staticmethod
-    def _sheets(ids, read):
+    def _sheets(ids, read, *switches):
+        if not all(map(_on, ("INVENTORY_SHEETS_ENABLED", *switches))):
+            return _off(ids, "not_configured", "Google Sheets is not connected.")
         try:
             return read(ids)
-        except (KeyError, ValueError):   # the Sheet settings are missing or not valid JSON
-            return [{"id": cid, "client_id": cid, "error_code": "not_configured",
-                     "error": "Google Sheets is not connected."} for cid in ids]
+        except KeyError:
+            return _off(ids, "not_configured", "Google Sheets is not connected.")
+        except ValueError:
+            return _off(ids, "settings_invalid", "The Google Sheets settings can't be read, so no Sheet was checked.")
+
+    @staticmethod
+    def _ssk(ids, read):
+        if not ssk_source.enabled():
+            return _off(ids, "not_configured", ssk_source.ERRORS["not_configured"])
+        return read(ids)
 
     def shipments(self, ids):
-        return ssk_source.read_shipment_stores(ids)
+        return self._ssk(ids, ssk_source.read_shipment_stores)
 
     def stock(self, ids):
-        return ssk_source.read_stores(ids)
+        return self._ssk(ids, ssk_source.read_stores)
 
     def sheets(self, ids):
         return self._sheets(ids, inventory.read_dashboards)
 
     def ledger(self, ids):
-        return self._sheets(ids, calculate_clients)
+        return self._sheets(ids, lambda ids: calculate_clients(ids, wait=True), "INVENTORY_LEDGER_ENABLED")
 
     def incoming(self, ids, today):
         return self._sheets(ids, lambda ids: read_incoming(ids, today))
@@ -35,7 +56,7 @@ class LiveSources:
     def order(self, client_id, name):
         """Everything ShipSidekick finds for one order name. Raises ssk_source.SourceError."""
         key = ssk_source.api_key(client_id)
-        if not key:
+        if not key or not ssk_source.enabled():
             raise ssk_source.SourceError("not_configured")
         shipments, cut = ssk_source.get_all(key, "/shipments", {"search": name})
         found, orders_cut = ssk_source.get_all(key, "/orders", {"search": name, "includeArchived": "true"})

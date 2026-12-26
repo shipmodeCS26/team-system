@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, abort, jsonify, redirect, render_template, request, session
 
+import registry
 from agents import gate, jobs, my_day, reship, schedule
 from agents.__main__ import make_sources
 from agents.store import Store, stamp
@@ -31,7 +32,8 @@ def _view(message="", code=200):
     for draft in store.drafts():
         if draft["ok"] and draft["created_at"] > stamp(now - timedelta(days=1)):
             drafts.append({**draft, "current": gate.check(store, draft["client_id"], draft["template"], now)["ok"]})
-    return render_template("my_day.html", day=my_day.build(store, now), job_names=my_day.JOB_NAMES, drafts=drafts,
+    names = {client.id: client.name for client in registry.ROSTER}
+    return render_template("my_day.html", names=names, day=my_day.build(store, now), job_names=my_day.JOB_NAMES, drafts=drafts,
                            cases=store.cases(), reasons=reship.REASONS, confirmations=reship.CONFIRMATIONS,
                            undecided=reship.UNDECIDED, message=message, csrf=session["csrf"],
                            demo=os.getenv("AGENTS_DEMO", "").lower() == "true"), code
@@ -76,14 +78,15 @@ def act(case_id, action):
     sources = make_sources(now)
     try:
         if action == "confirm":
-            reship.confirm(store, case_id, form.get("kind"), form.get("by"), form.get("note"), now)
+            reship.confirm(store, case_id, form.get("kind"), form.get("by"), form.get("note"), now,
+                           covers=[value for value in form.get("covers", "").split(",") if value])
             reship.check(store, sources, case_id, now)
         elif action == "check":
             reship.check(store, sources, case_id, now)
         elif action == "approve":
             reship.approve(store, sources, case_id, form.get("by"), now)
         elif action == "reject":
-            reship.reject(store, case_id, form.get("by"), form.get("note"), now)
+            reship.reject(store, sources, case_id, form.get("by"), form.get("note"), now)
         else:
             abort(404)
     except (reship.Refused, RuntimeError) as refused:

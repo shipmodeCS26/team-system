@@ -135,7 +135,10 @@ def _get(key, path, params=None, method="GET"):
         time.sleep(_retry_wait(response.headers.get("Retry-After")))  # throttled: one retry, then the store fails alone
     if response.status_code != 200:
         raise SourceError(_status_error(response.status_code), response.status_code)
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError:   # for example an HTML maintenance page sent with status 200
+        raise SourceError("read_failed")
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise SourceError("read_failed")
     return body

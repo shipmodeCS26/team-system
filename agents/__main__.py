@@ -5,6 +5,8 @@
   python -m agents tick | worker | run <job>           run what is due | keep running | run one job now
   python -m agents facts  --client puravita            facts on file and whether they can be quoted
   python -m agents order  --client puravita --order "#1001"
+  python -m agents compare --client puravita           each balance next to ShipSidekick at midnight, per day
+  python -m agents live-check [--client puravita]      read-only: does each connection behave as expected
   python -m agents draft  --client puravita --file draft.txt
   python -m agents reship open --client puravita --order "#1001" --shipment ID --sku CODE --quantity 1 --reason lost
   python -m agents reship check|show 3                 (confirm, approve and reject are only on the My Day page)
@@ -19,7 +21,7 @@ import sys
 from datetime import datetime, timezone
 
 import registry
-from agents import gate, jobs, my_day, orders, reship, schedule
+from agents import gate, jobs, live_check, my_day, orders, reship, schedule
 from agents.store import Store
 
 
@@ -38,7 +40,8 @@ def parser() -> argparse.ArgumentParser:
     for name in ("my-day", "health", "tick", "worker"):
         commands.add_parser(name)
     commands.add_parser("run").add_argument("job", choices=list(jobs.JOBS))
-    for name in ("facts", "order", "draft"):
+    commands.add_parser("live-check").add_argument("--client", choices=registry.ids())
+    for name in ("facts", "order", "draft", "compare"):
         command = commands.add_parser(name)
         command.add_argument("--client", required=True, choices=registry.ids())
         if name == "order":
@@ -67,12 +70,13 @@ def main(argv=None) -> int:
     try:
         if args.command == "my-day":
             day = my_day.build(store, now)
-            out = {"summary": day["summary"], "not_covered": day["not_covered"], "tasks": [
+            out = {"summary": day["summary"], "not_covered": day["not_covered"], "not_checked": day["unchecked"], "tasks": [
                 {name: task[name] for name in ("client", "title", "reason", "next_step")} for task in day["tasks"]]}
         elif args.command == "health":
             out = schedule.health(store, now)
             code = 0 if out["ok"] else 1
             for entry in out["jobs"].values():
+                entry.pop("clients")
                 entry["last_run"] = orders.eastern(entry["last_run"]) if entry["last_run"] else None
         elif args.command == "tick":
             out = schedule.tick(store, sources, now)
@@ -83,6 +87,13 @@ def main(argv=None) -> int:
             out = [{"id": fact["id"], "status": fact["status"], "statement": fact["statement"],
                     "expires_at": orders.eastern(fact["expires_at"])}
                    for fact in store.facts(args.client)]
+        elif args.command == "compare":
+            out = [{**found, "matches": [basis for basis, value in (
+                ("available", found["available"]), ("available + committed", found["available"] + found["committed"]))
+                if value == found["calculated"]]} for found in store.comparisons(args.client)]
+        elif args.command == "live-check":
+            out = live_check.run([args.client] if args.client else registry.ids(), now)
+            code = 1 if any(c["result"] == "FAIL" for checks in out.values() for c in checks) else 0
         elif args.command == "order":
             out = orders.lookup(store, sources, args.client, args.order, now)
         elif args.command == "draft":

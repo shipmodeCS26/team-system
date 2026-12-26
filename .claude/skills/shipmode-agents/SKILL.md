@@ -19,6 +19,8 @@ Run commands from the repo root. Each prints short JSON.
 | Run what is due | `python -m agents tick` |
 | Where is an order | `python -m agents order --client <id> --order "<name>"` |
 | Facts on file | `python -m agents facts --client <id>` |
+| Is a live connection trustworthy | `python -m agents live-check --client <id>` (read-only) |
+| Balance next to ShipSidekick at midnight | `python -m agents compare --client <id>` |
 | Check a reply | `python -m agents draft --client <id> --file <path>` |
 | Start a reship | `python -m agents reship open --client <id> --order "<name>" --shipment <id> --sku <code> --quantity <n> --reason <reason>` |
 | Recheck / see a reship | `python -m agents reship check <n>` / `python -m agents reship show <n>` |
@@ -39,12 +41,14 @@ Client IDs: claritymd, fascial-labs, muravai, nuerosmile (spelled that way), pur
    holding reply it prints. Never reword a number to get it past the gate.
 5. Read the newest messages in the thread, then show Gly the text. Gly sends it.
 
-Today no stock balance can reach VERIFIED (the ShipSidekick comparison is not built), so stock questions get
-the holding reply. That is correct, not a fault.
+Today no stock balance can reach VERIFIED: the midnight comparison is recorded, but ShipMode has not decided which
+ShipSidekick number must match. So stock questions get the holding reply. That is correct, not a fault.
 
 ## A reship request
 
-1. Run `order` to get the shipment ID and the items, then `reship open`. Reasons: lost, damaged, wrong_item,
+1. Run `my-day` and look for the order number. If it is in a "never scanned" batch, tell Gly how many orders are
+   stuck with it and to ask the warehouse about the batch before reshipping any single one.
+   Then run `order` to get the shipment ID and the items, then `reship open`. Reasons: lost, damaged, wrong_item,
    missing_item, wrong_address, never_shipped.
 2. Tell Gly what is marked ASK or BLOCK. Confirming, approving and rejecting happen only on the My Day page,
    by a person who is signed in. There is no command for them. Don't open that page to do it yourself.
@@ -53,9 +57,11 @@ the holding reply. That is correct, not a fault.
 ## When something is missing
 
 - `my-day` says the list is not complete: say so, and name the job. Never report "nothing to do".
+- `my-day` lists clients under `not_checked`: name them and the job. No task for them does not mean no problem.
 - `my-day` never covers WhatsApp or Slack. Repeat its `not_covered` line whenever you show the list.
 - `order` finds nothing: that is not proof nothing shipped. Tell Gly it could not be confirmed. The client text
   is the holding reply, then: `Could you double-check the order number for me?`
+- `order` shows `doubts` on a shipment: tell Gly each one. That shipment can't be quoted.
 - NOT_CONNECTED: the source is not set up on this machine. Say so; don't look for a key.
 - The same command fails twice: stop and show Gly the message.
 

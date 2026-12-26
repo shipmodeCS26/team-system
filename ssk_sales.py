@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import ssk_source
+from ssk_shipments import LIVE_VOIDS
 from ssk_source import SourceError
 from tracking import parse_date
 
@@ -118,7 +119,7 @@ def to_sales_row(shipment, organization: str) -> dict | None:
         "Organization": organization,
         "Order Name": str(_dict(shipment.get("order")).get("name") or "")[:100],
         "Tracking Status": str(tracker.get("status") or "")[:40],
-        "Voided": "yes" if shipment.get("voidStatus") else "",
+        "Voided": "" if str(shipment.get("voidStatus") or "").strip().lower() in LIVE_VOIDS else "yes",
         "Mission Num": "",
         "Items": items_text(shipment),
         # The origin field is not read (no verified field name); every row reports one origin.

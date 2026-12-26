@@ -357,7 +357,9 @@ def serialize(result: dict, reports: dict, rules) -> dict:
     }
 
 
-def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
+def calculate_client(client_id: str, sheet_id: str, credentials: dict, wait: bool = False) -> dict:
+    """`wait`: read ShipSidekick usage now instead of using the page's background read. A job that runs once
+    a day would otherwise get "loading", or yesterday's read."""
     with _lock:
         cached = _cache.get((client_id, sheet_id))
         if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
@@ -384,7 +386,7 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
                 raise ssk_source.SourceError("not_configured")
             if start < today - timedelta(days=ssk_sales.max_days()):
                 raise ssk_source.SourceError("too_old")
-            sales = ssk_sales.snapshot(client_id, start, rules.organization)
+            sales = (ssk_sales.read_sales if wait else ssk_sales.snapshot)(client_id, start, rules.organization)
         except ssk_source.SourceError as error:
             # No number without proven usage: the client shows a named source problem instead.
             return {"client_id": client_id, "error_code": "sales_" + error.code, "sales_source": "ssk",
@@ -410,12 +412,12 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     return result
 
 
-def calculate_clients(client_ids: list[str]) -> list[dict]:
+def calculate_clients(client_ids: list[str], wait: bool = False) -> list[dict]:
     """Each client is read and calculated separately; one failure never affects another."""
     sources, credentials = source_config()
     out = []
     with ThreadPoolExecutor(max_workers=max(1, min(4, len(client_ids)))) as pool:
-        futures = {cid: pool.submit(calculate_client, cid, sources[cid], credentials)
+        futures = {cid: pool.submit(calculate_client, cid, sources[cid], credentials, wait)
                    for cid in client_ids
                    if isinstance(sources.get(cid), str) and SHEET_ID.fullmatch(sources[cid])}
         for cid in client_ids:

@@ -33,6 +33,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_case ON cases(client_id, shipment_id,
   WHERE state NOT IN {CLOSED_CASES};
 CREATE TABLE IF NOT EXISTS case_events(id INTEGER PRIMARY KEY, case_id INTEGER NOT NULL, at TEXT NOT NULL,
   who TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS midnight_stock(client_id TEXT NOT NULL, day TEXT NOT NULL, read_at TEXT NOT NULL,
+  levels TEXT NOT NULL, PRIMARY KEY(client_id, day));
+CREATE TABLE IF NOT EXISTS comparisons(client_id TEXT NOT NULL, day TEXT NOT NULL, sku TEXT NOT NULL,
+  calculated INTEGER NOT NULL, available INTEGER NOT NULL, committed INTEGER NOT NULL, PRIMARY KEY(client_id, day, sku));
 CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY, client_id TEXT NOT NULL, template TEXT NOT NULL,
   text TEXT, ok INTEGER NOT NULL, problems TEXT NOT NULL, created_at TEXT NOT NULL);
 """ + "".join(
@@ -43,7 +47,8 @@ CREATE TABLE IF NOT EXISTS drafts(id INTEGER PRIMARY KEY, client_id TEXT NOT NUL
 
 def default_path() -> str:
     demo = os.getenv("AGENTS_DEMO", "").lower() == "true"
-    return os.getenv("AGENTS_DB_PATH") or ("private/agents-demo.db" if demo else "private/agents.db")
+    live = os.getenv("AGENTS_DB_PATH") or "private/agents.db"
+    return str(pathlib.Path(live).with_name("agents-demo.db")) if demo else live   # made-up data never meets real
 
 
 def stamp(value: datetime) -> str:
@@ -92,7 +97,9 @@ class Store:
                 db.execute("INSERT INTO runs(job,slot,started_at,status) VALUES(?,?,?,'RUNNING')",
                            (job, slot, stamp(now)))
                 return True
-            wait = {"RUNNING": STUCK, "FAILED": RETRY}.get(row["status"])
+            failed = row["status"] == "FAILED" or (row["status"] == "PARTIAL" and any(
+                client["state"] == "FAILED" for client in json.loads(row["clients"]).values()))
+            wait = STUCK if row["status"] == "RUNNING" else RETRY if failed else None
             if wait is None or row["attempts"] >= ATTEMPTS or row["started_at"] > stamp(now - wait):
                 return False
             db.execute("UPDATE runs SET status='RUNNING', started_at=?, finished_at=NULL, attempts=attempts+1 "
@@ -102,7 +109,8 @@ class Store:
     def finish(self, job: str, slot: str, status: str, clients: dict, tasks: list[dict], facts: list[dict],
                now: datetime) -> None:
         """Save a run with its tasks and facts together. A task closes only when this run read that
-        client completely (state OK) and no longer shows it."""
+        client completely (state OK) and no longer shows it. `now` is when the run started: anything saved
+        by a run that started later is left alone."""
         seen = {task["key"] for task in tasks}
         with self.write() as db:
             db.execute("UPDATE runs SET status=?, finished_at=?, clients=? WHERE job=? AND slot=?",
@@ -114,13 +122,14 @@ class Store:
                     "ON CONFLICT(key) DO UPDATE SET priority=excluded.priority, title=excluded.title, "
                     "reason=excluded.reason, next_step=excluded.next_step, seen_at=excluded.seen_at, "
                     "opened_at=CASE WHEN closed_at IS NULL THEN opened_at ELSE excluded.opened_at END, "
-                    "closed_at=NULL, proof=NULL", {**task, "job": job, "now": stamp(now)})
+                    "closed_at=NULL, proof=NULL WHERE excluded.seen_at >= tasks.seen_at "
+                    "AND excluded.seen_at >= COALESCE(tasks.closed_at, '')", {**task, "job": job, "now": stamp(now)})
             for client_id, result in clients.items():
-                if result["state"] != "OK":
+                if result["state"] not in ("OK", "NOT_CONNECTED"):
                     continue
-                for row in db.execute("SELECT id,key FROM tasks WHERE job=? AND client_id=? AND closed_at IS NULL",
-                                      (job, client_id)).fetchall():
-                    if row["key"] not in seen:
+                for row in db.execute("SELECT id,key,kind FROM tasks WHERE job=? AND client_id=? AND closed_at IS NULL "
+                                      "AND seen_at<=?", (job, client_id, stamp(now))).fetchall():
+                    if row["key"] not in seen and (result["state"] == "OK" or row["kind"] == "source_lost"):
                         db.execute("UPDATE tasks SET closed_at=?, proof=? WHERE id=?",
                                    (stamp(now), f"No longer shown by the complete {job} read of {stamp(now)}",
                                     row["id"]))
@@ -131,6 +140,53 @@ class Store:
         found = self.rows("SELECT * FROM runs WHERE job=? AND finished_at IS NOT NULL "
                           "ORDER BY started_at DESC, id DESC LIMIT 1", job)
         return found[0] if found else None
+
+    def last_ok(self, job: str, client_id: str, since: datetime) -> bool:
+        """Whether this job read this client completely at any time since then."""
+        return any((json.loads(run["clients"]).get(client_id) or {}).get("state") == "OK" for run in self.rows(
+            "SELECT clients FROM runs WHERE job=? AND started_at>=? ORDER BY id DESC", job, stamp(since)))
+
+    def backup(self, now: datetime, keep: int = 14) -> str | None:
+        """One checked copy a day next to the database, the newest `keep` kept. None if today's exists."""
+        folder = pathlib.Path(self.path).resolve().parent / "backups"
+        name = pathlib.Path(self.path).stem
+        target = folder / f"{name}-{stamp(now)[:10]}.db"
+        if target.exists():
+            return None
+        folder.mkdir(exist_ok=True)
+        part = target.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        with self._open() as db:
+            copy = sqlite3.connect(part)
+            try:
+                db.backup(copy)
+                if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise RuntimeError("The database copy did not pass its check.")
+            finally:
+                copy.close()
+        part.rename(target)
+        for old in sorted(folder.glob(f"{name}-????-??-??.db"))[:-keep]:
+            old.unlink()
+        return str(target)
+
+    # Midnight stock ------------------------------------------------------------------------------
+    def save_stock(self, client_id, day, levels, now) -> None:
+        with self.write() as db:
+            db.execute("INSERT OR IGNORE INTO midnight_stock VALUES(?,?,?,?)",
+                       (client_id, day, stamp(now), json.dumps(levels)))
+
+    def stock_at(self, client_id, day) -> dict | None:
+        """{sku: {"available", "committed"}} read just after this day ended, or None."""
+        found = self.rows("SELECT levels FROM midnight_stock WHERE client_id=? AND day=?", client_id, day)
+        return json.loads(found[0]["levels"]) if found else None
+
+    def save_comparison(self, client_id, day, sku, calculated, available, committed) -> None:
+        with self.write() as db:
+            db.execute("INSERT OR REPLACE INTO comparisons VALUES(?,?,?,?,?,?)",
+                       (client_id, day, sku, calculated, available, committed))
+
+    def comparisons(self, client_id) -> list[dict]:
+        return self.rows("SELECT * FROM comparisons WHERE client_id=? ORDER BY day, sku", client_id)
 
     def open_tasks(self) -> list[dict]:
         return self.rows("SELECT * FROM tasks WHERE closed_at IS NULL ORDER BY priority, opened_at, id")
@@ -149,6 +205,20 @@ class Store:
     def fact(self, fact_id: int) -> dict | None:
         found = self.rows("SELECT * FROM facts WHERE id=?", fact_id)
         return found[0] if found else None
+
+    def overtaken(self, fact: dict) -> bool:
+        """True when a later check of the same thing is on file, whatever it said. A later look at an order
+        replaces every fact from the earlier look, including shipments it no longer shows."""
+        order, _, shipment = fact["subject"].rpartition("/")
+        for newer in self.rows("SELECT subject,created_at FROM facts WHERE client_id=? AND topic=? AND id>?",
+                               fact["client_id"], fact["topic"], fact["id"]):
+            if newer["subject"] == fact["subject"]:
+                return True
+            if fact["topic"] == "order" and order:
+                name, _, other = newer["subject"].rpartition("/")
+                if other == shipment or (name == order and newer["created_at"] > fact["created_at"]):
+                    return True
+        return False
 
     def facts(self, client_id: str) -> list[dict]:
         """The newest fact per topic and subject."""
@@ -175,6 +245,13 @@ class Store:
     @staticmethod
     def _decode(row: dict) -> dict:
         return {**row, **{name: json.loads(row[name]) for name in ("checks", "confirmations", "others", "known")}}
+
+    def claimed(self, case: dict) -> dict:
+        """{shipment id: units of this case's SKU already counted as another case's reship}."""
+        return {row["new_shipment_id"]: row["units"] for row in self.rows(
+            "SELECT new_shipment_id, SUM(CASE WHEN sku=? THEN quantity ELSE 0 END) AS units FROM cases "
+            "WHERE client_id=? AND id<>? AND new_shipment_id IS NOT NULL GROUP BY new_shipment_id",
+            case["sku"], case["client_id"], case["id"])}
 
     def update_case(self, case: dict, who: str, event: str, detail: str, now: datetime, **changes) -> dict:
         """Change a case and record who did what. Refuses if the case changed since it was read."""

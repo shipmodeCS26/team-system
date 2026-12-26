@@ -14,6 +14,7 @@ from datetime import timedelta
 from tracking import STATUS, is_physical, parse_date, utcnow
 
 
+LIVE_VOIDS = ("", "pending", "denied")
 EVENTS_KEPT = 15  # the detail view's scan history; older scans never change the movement clock
 
 
@@ -70,7 +71,10 @@ def to_row(shipment, client_id, now=None):
             name = str(_dict(variant.get("product")).get("name") or variant.get("title") or "").strip()[:120]
             item = items.setdefault((sku, name), {"sku": sku, "name": name, "qty": 0})
             item["qty"] += qty
-    carrier_status = "cancelled" if shipment.get("voidStatus") else status(tracker.get("status"))
+    # A void can be pending or denied: that label is still live. Only a completed void cancels it.
+    void = str(shipment.get("voidStatus") or "").strip().lower()
+    carrier_status = "cancelled" if void not in LIVE_VOIDS else status(tracker.get("status"))
+    codes = {str(_dict(_dict(p).get("shippingLabel")).get("trackingCode") or "") for p in shipment.get("packages") or []}
     url = str(tracker.get("trackingUrl") or "")
     return {
         "client_id": client_id,
@@ -91,5 +95,8 @@ def to_row(shipment, client_id, now=None):
         "notes": "",
         "events": events[-EVENTS_KEPT:],
         "items_truncated": items_incomplete,
+        "label_count": len(codes - {""}),   # more than one: this row's tracking number covers only one box
+        "is_return": bool(shipment.get("returnOrder")),
+        "void_pending": void == "pending",
         "items": list(items.values()),  # all of them: a cut list would make a false "items differ"
     }

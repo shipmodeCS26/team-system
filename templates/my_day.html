@@ -18,7 +18,9 @@
     {% if demo %}<p class="md-demo"><strong>Demo.</strong> Everything on this page is made up.</p>{% endif %}
     <h1>My Day</h1>
     <p class="md-notice">{{ day.not_covered }}</p>
-    <p class="md-summary {{ 'ok' if day.health.complete else 'behind' }}">{{ day.summary }}</p>
+    <p class="md-summary {{ 'ok' if day.health.complete and not day.unchecked else 'behind' }}">{{ day.summary }}</p>
+    {% if day.unchecked %}<div class="md-notice"><strong>Not checked, so problems there won't show here:</strong>
+      <ul>{% for line in day.unchecked %}<li>{{ line }}</li>{% endfor %}</ul></div>{% endif %}
     {% if message %}<p class="cl-error" role="alert">{{ message }}</p>{% endif %}
     <ul class="md-jobs">
       {% for job, entry in day.health.jobs.items() %}
@@ -30,7 +32,7 @@
       <h2>Reships</h2>
       {% for case in cases %}
       <article class="md-card">
-        <h3>#{{ case.id }} · Order {{ case.order_name }} · {{ case.quantity }} × {{ case.sku }}</h3>
+        <h3>#{{ case.id }} · {{ names.get(case.client_id, case.client_id) }} · Order {{ case.order_name }} · {{ case.quantity }} × {{ case.sku }}</h3>
         <p>{{ reasons[case.reason] }} · <strong>{{ case.state|replace('_', ' ')|capitalize }}</strong>{% if case.approved_by %} · approved by {{ case.approved_by }}{% endif %}</p>
         <ul class="md-checks">
           {% for check in case.checks %}<li class="{{ check.state|lower }}"><strong>{{ {'PASS': 'OK', 'ASK': 'You check', 'BLOCK': 'Blocked', 'WARN': 'Note', 'STOP': 'Stop'}[check.state] }}</strong> {{ check.detail }}</li>{% endfor %}
@@ -39,6 +41,7 @@
         {% for check in case.checks if check.state == 'ASK' %}
         <form method="post" action="/my-day/reship/{{ case.id }}/confirm">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ check.name }}">
+          {% if check.name == 'other_shipments' %}<input type="hidden" name="covers" value="{{ case.others|join(',') }}">{% endif %}
           <span class="md-ask">{{ confirmations[check.name] }}</span>
           <label>Your name <input name="by" required maxlength="80"></label>
           <label>What you saw <input name="note" required maxlength="500"></label>
@@ -76,14 +79,14 @@
         <li class="{{ 'now' if task.priority <= 20 else '' }}"><span>{{ task.client }}</span><strong>{{ task.title }}</strong><p>{{ task.reason }}</p><p class="next">{{ task.next_step }}</p></li>
         {% endfor %}
       </ol>
-      {% if not day.tasks %}<p>{{ 'No open tasks.' if day.health.complete else 'No tasks found so far, but not every check has finished.' }}</p>{% endif %}
+      {% if not day.tasks %}<p>{{ 'No open tasks.' if day.health.complete and not day.unchecked else 'No tasks found so far, but not every check has finished.' }}</p>{% endif %}
     </section>
 
     <section>
       <h2>Drafts to copy</h2>
       <p>These passed the number check. Read the whole thread for newer messages before you send one.</p>
       {% for draft in drafts %}
-      <article class="md-card">{% if draft.current %}<pre>{{ draft.text }}</pre>{% else %}<p>Draft {{ draft.id }} is out of date. Ask for a new one.</p>{% endif %}</article>
+      <article class="md-card"><h3>For {{ names.get(draft.client_id, draft.client_id) }} only</h3>{% if draft.current %}<pre>{{ draft.text }}</pre>{% else %}<p>Draft {{ draft.id }} is out of date. Ask for a new one.</p>{% endif %}</article>
       {% else %}<p>No drafts from the last day.</p>{% endfor %}
     </section>
   </main>

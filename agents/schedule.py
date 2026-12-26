@@ -1,6 +1,7 @@
 """When each job runs (Eastern time) and whether it really did."""
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -26,6 +27,11 @@ def latest_slot(job: str, now: datetime) -> str:
 def tick(store, sources, now: datetime) -> list[dict]:
     """Run whatever is due. Safe to call as often as you like: each slot runs once."""
     done = []
+    for extra in (lambda: store.backup(now), lambda: jobs.take_midnight_stock(store, sources, now)):
+        try:
+            extra()
+        except Exception as error:  # noqa: BLE001 - never stops the jobs; both are tried again next time
+            jobs.log.warning("agent upkeep failed type=%s", type(error).__name__)
     for job in jobs.JOBS:
         slot = latest_slot(job, now)
         if store.claim(job, slot, now):
@@ -42,7 +48,8 @@ def health(store, now: datetime) -> dict:
         run = store.last_run(job)
         at = datetime.fromisoformat(run["started_at"].replace("Z", "+00:00")) if run else None
         state = "MISSED" if at is None or at < expected else run["status"]
-        result[job] = {"state": state, "last_run": run["started_at"] if run else None}
+        result[job] = {"state": state, "last_run": run["started_at"] if run else None,
+                       "clients": json.loads(run["clients"]) if run else {}}
     states = {entry["state"] for entry in result.values()}
     return {"ok": not states & {"MISSED", "FAILED"}, "complete": states == {"OK"}, "jobs": result}
 
