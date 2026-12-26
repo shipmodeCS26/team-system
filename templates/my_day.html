@@ -30,6 +30,7 @@
 
     <section id="reships">
       <h2>Reships</h2>
+      <p>{{ locked or 'Your decisions are saved under the sign-in "' ~ actor ~ '".' }}</p>
       {% for case in cases %}
       <article class="md-card">
         <h3>#{{ case.id }} · {{ names.get(case.client_id, case.client_id) }} · Order {{ case.order_name }} · {{ case.quantity }} × {{ case.sku }}</h3>
@@ -38,12 +39,11 @@
           {% for check in case.checks %}<li class="{{ check.state|lower }}"><strong>{{ {'PASS': 'OK', 'ASK': 'You check', 'BLOCK': 'Blocked', 'WARN': 'Note', 'STOP': 'Stop'}[check.state] }}</strong> {{ check.detail }}</li>{% endfor %}
         </ul>
         {% if case.state in undecided %}
-        {% for check in case.checks if check.state == 'ASK' %}
+        {% for check in case.checks if check.state == 'ASK' and not locked %}
         <form method="post" action="/my-day/reship/{{ case.id }}/confirm">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ check.name }}">
           {% if check.name == 'other_shipments' %}<input type="hidden" name="covers" value="{{ case.others|join(',') }}">{% endif %}
           <span class="md-ask">{{ confirmations[check.name] }}</span>
-          <label>Your name <input name="by" required maxlength="80"></label>
           <label>What you saw <input name="note" required maxlength="500"></label>
           <button class="cl-button secondary">Confirm</button>
         </form>
@@ -51,19 +51,17 @@
         <form method="post" action="/my-day/reship/{{ case.id }}/check">
           <input type="hidden" name="csrf" value="{{ csrf }}"><button class="cl-button secondary">Check again</button>
         </form>
-        {% if case.state == 'READY_FOR_APPROVAL' %}
+        {% if case.state == 'READY_FOR_APPROVAL' and not locked %}
         <form method="post" action="/my-day/reship/{{ case.id }}/approve">
           <input type="hidden" name="csrf" value="{{ csrf }}">
-          <label>Your name <input name="by" required maxlength="80"></label>
           <button class="cl-button primary">Approve reship</button>
           <small>Approving does not ship anything. You create it in ShipSidekick.</small>
         </form>
         {% endif %}
         {% endif %}
-        {% if case.state in undecided or case.state == 'APPROVED' %}
+        {% if (case.state in undecided or case.state == 'APPROVED') and not locked %}
         <form method="post" action="/my-day/reship/{{ case.id }}/reject">
           <input type="hidden" name="csrf" value="{{ csrf }}">
-          <label>Your name <input name="by" required maxlength="80"></label>
           <label>Why <input name="note" required maxlength="500"></label>
           <button class="cl-button secondary">Reject</button>
         </form>
@@ -74,6 +72,7 @@
 
     <section>
       <h2>To do</h2>
+      <p>The order is a suggestion. ShipMode has not approved priorities or due times.</p>
       <ol class="md-tasks">
         {% for task in day.tasks %}
         <li class="{{ 'now' if task.priority <= 20 else '' }}"><span>{{ task.client }}</span><strong>{{ task.title }}</strong><p>{{ task.reason }}</p><p class="next">{{ task.next_step }}</p></li>

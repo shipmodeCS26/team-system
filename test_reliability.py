@@ -546,5 +546,97 @@ class LiveCheckTests(unittest.TestCase):
         self.assertEqual(self.run_check(**{"/orders": []})["Only this store's orders come back"], "UNKNOWN")
 
 
+class StoreIdentityTests(unittest.TestCase):
+    """One main key opens every store, so each read must prove whose data came back."""
+
+    def setUp(self):
+        for patcher in (patch.dict("os.environ", {"SSK_API_ENABLED": "true"}), patch("ssk_source.api_key", return_value="k")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def orders(self, *slugs):
+        rows = [{"id": str(n), "name": "#1", "organizationSlug": slug} for n, slug in enumerate(slugs)]
+        return patch("ssk_source._get", return_value={"data": rows, "hasMore": False})
+
+    def test_an_order_from_another_store_is_refused(self):
+        from agents.sources import LiveSources
+        for slugs in (("muravai",), ("puravita", "muravai"), (None,), ()):
+            with self.subTest(slugs), self.orders(*slugs), self.assertRaises(ssk_source.SourceError) as caught:
+                LiveSources().order("puravita", "#1")
+            self.assertEqual(caught.exception.code, "wrong_store")
+
+    def test_a_search_that_strays_into_another_store_is_refused(self):
+        from agents.sources import LiveSources
+
+        def get(key, path, params=None, method="GET"):
+            slug = "muravai" if "search" in (params or {}) else "puravita"
+            return {"data": [{"id": "1", "name": "#1", "organizationSlug": slug}] if path == "/orders" else [], "hasMore": False}
+        with patch("ssk_source._get", side_effect=get), self.assertRaises(ssk_source.SourceError) as caught:
+            LiveSources().order("puravita", "#1")
+        self.assertEqual(caught.exception.code, "wrong_store")
+
+    def test_the_right_store_is_read(self):
+        from agents.sources import LiveSources
+        with self.orders("puravita"):
+            self.assertEqual(LiveSources().order("puravita", "#1")["orders"], 1)
+
+    def test_a_store_that_is_not_proven_is_left_out_of_the_lists(self):
+        from agents.sources import LiveSources
+        for name, reader in (("shipments", "read_shipment_stores"), ("stock", "read_stores")):
+            with self.subTest(name), self.orders("muravai"), \
+                    patch(f"ssk_source.{reader}", side_effect=lambda ids: [{"id": i, "rows": []} for i in ids]):
+                found = {s["id"]: s for s in getattr(LiveSources(), name)(["puravita", "muravai"])}
+                self.assertEqual(found["puravita"]["error_code"], "wrong_store")
+                self.assertNotIn("error_code", found["muravai"])
+
+
+class ApproverTests(base.WebTests):
+    """Who decided comes from the sign-in, and deciding is off until ShipMode says who may."""
+
+    ON = {"RESHIP_APPROVERS": "owner", "AGENTS_DB_IS_PERSISTENT": "true"}
+
+    def test_every_decision_is_off_by_default(self):
+        with patch.dict("os.environ", {name: "" for name in self.ON}):
+            case, token = self.ready_case(), self.token()
+            for action in ("confirm", "approve", "reject"):
+                sent = self.post(case, action, by="Gly", note="x", kind="address", csrf=token)
+                self.assertEqual(sent.status_code, 403, action)
+            self.assertEqual(self.store.case(case)["state"], "READY_FOR_APPROVAL")
+            page = self.web.get("/my-day", headers=self.auth).get_data(as_text=True)
+            self.assertNotIn("Approve reship</button>", page)
+
+    def test_a_person_not_on_the_list_or_storage_that_can_be_wiped_blocks_it(self):
+        for change in ({"RESHIP_APPROVERS": "someone-else"}, {"AGENTS_DB_IS_PERSISTENT": "false"}, {"AGENTS_DB_PATH": ""}):
+            with self.subTest(change), patch.dict("os.environ", {**self.ON, **change}), \
+                    patch("agents.web.Store", return_value=self.store):
+                case = self.store.cases()[0]["id"] if self.store.cases() else self.ready_case()
+                self.assertEqual(self.post(case, "approve", csrf=self.token()).status_code, 403)
+
+    def test_the_sign_in_is_recorded_not_a_typed_name(self):
+        with patch.dict("os.environ", self.ON):
+            case = self.ready_case()
+            self.assertEqual(self.post(case, "approve", by="Carlos", csrf=self.token()).status_code, 303)
+            self.assertEqual(self.store.case(case)["approved_by"], "owner")
+            self.assertNotIn('name="by"', self.web.get("/my-day", headers=self.auth).get_data(as_text=True))
+
+
+class RestoreTests(base.AgentCase):
+    def test_a_backup_brings_back_open_work_and_approvals(self):
+        import pathlib
+        import shutil
+        from agents.store import Store
+        self.sources.shipment_rows = [row(moved=12)]
+        self.run_job("shipments")
+        case = reship.open_case(self.store, client_id=CLIENT, order="#1001", shipment_id="S1", sku=CODE,
+                                quantity=1, reason="lost", now=NOW)
+        self.store.update_case(self.store.case(case), "owner", "APPROVED", "", NOW, state="APPROVED", approved_by="owner")
+        copy = self.store.backup(NOW)
+        pathlib.Path(self.path).write_bytes(b"damaged")
+        shutil.copy(copy, self.path)
+        after = Store(self.path)
+        self.assertEqual([t["kind"] for t in after.open_tasks()], ["late_shipments"])
+        self.assertEqual((after.case(case)["state"], after.case(case)["approved_by"]), ("APPROVED", "owner"))
+
+
 if __name__ == "__main__":
     unittest.main()

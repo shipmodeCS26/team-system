@@ -92,7 +92,7 @@ class CoverageTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "/shipments" and c[1]["to"] for c in calls))
 
     def test_a_shipment_seen_in_two_windows_counts_once(self):
-        late = shipment(7, "2026-12-18T02:00:00Z")      # Dec 17 ET, returned by both windows
+        late = shipment(7, "2026-12-18T00:00:00Z")      # Dec 17 ET, on the edge of both windows
         out, _ = self.read({date(2026, 12, 17): [late], date(2026, 12, 18): [late]})
         self.assertEqual(len(out["rows"]), 1)
 
@@ -109,6 +109,13 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaises(ssk_source.SourceError) as caught:
             self.read({date(2026, 12, 17): [shipment(1, "2026-11-01T15:00:00Z")]})
         self.assertEqual(caught.exception.code, "window_ignored")
+
+    def test_plausible_nearby_rows_also_mean_the_filter_was_ignored(self):
+        for created in ("2026-12-16T23:59:59Z", "2026-12-18T00:00:01Z"):
+            with self.subTest(created), patch("ssk_source.get_all", return_value=([shipment(1, created)], False)), \
+                    self.assertRaises(ssk_source.SourceError) as caught:
+                ssk_sales.read_window("k", date(2026, 12, 17), "Org")
+            self.assertEqual(caught.exception.code, "window_ignored")
 
     def test_a_refused_window_is_a_named_error(self):
         def refuse(key, path, params=None):

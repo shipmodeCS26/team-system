@@ -10,7 +10,7 @@ copied into a row, so they cannot be cached, logged or returned.
 Coverage is proven, never assumed. The store is read one date window at a time
 (`from`=W 00:00 UTC, `to`=W+1 00:00 UTC, the documented GET /shipments filters; not yet confirmed
 against a live store). Windows W=E and W=E+1 together contain the whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
-full. A window that is cut off, short of ShipSidekick's own total, refused, or returns rows far outside its dates fails the whole
+full. A window that is cut off, short of ShipSidekick's own total, refused, or returns any row outside its dates fails the whole
 read: the ledger then withholds the number instead of undercounting usage.
 """
 from __future__ import annotations
@@ -139,11 +139,13 @@ def read_window(key: str, day: date, organization: str) -> dict:
     if truncated:
         raise SourceError("window_truncated")
     rows = {}
-    low = datetime.combine(day - timedelta(days=1), datetime.min.time(), timezone.utc)
-    high = datetime.combine(day + timedelta(days=3), datetime.min.time(), timezone.utc)
+    # Exactly the requested window, both ends included as documented. Even one nearby row outside it means the
+    # filter works differently than assumed (#107), and then a missing row would prove nothing.
+    low = datetime.combine(day, datetime.min.time(), timezone.utc)
+    high = low + timedelta(days=1)
     for shipment in raw:
         stamp = created_at(shipment) if isinstance(shipment, dict) else None
-        if stamp is not None and not (low <= stamp < high):
+        if stamp is not None and not (low <= stamp <= high):
             raise SourceError("window_ignored")  # the date window was not applied: refuse, never guess
         row = to_sales_row(shipment, organization)
         if row is None:

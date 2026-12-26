@@ -47,6 +47,7 @@ ERRORS = {
     "not_configured": "The main ShipSidekick key (SSK_API_KEY_ALL) is not set in the private deployment settings, or this store is not enabled for it.",
     "access_denied": "ShipSidekick refused the API key for this store. Check the key is current.",
     "unavailable": "ShipSidekick did not respond. Try again shortly.",
+    "wrong_store": "ShipSidekick did not prove that this data belongs to this store, so nothing from it is shown.",
     "read_failed": "The ShipSidekick data could not be read.",
     "quantity_unreadable": "ShipSidekick sent a stock quantity that is missing or not a whole number, so this store's stock is not shown (it would be wrong).",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
@@ -174,6 +175,19 @@ def get_all(key, path, params=None, each=None):
         position = {"cursor": cursor} if cursor else {"page": number + 1}
     # The lowest total seen: a record added or removed while reading is not a gap.
     return rows, more or bool(totals and len(seen) + unnamed < min(totals))
+
+
+def belongs(orders, client_id) -> bool:
+    """True only when there is at least one order and every one names this client's own store."""
+    slug = store_slug(client_id)
+    return bool(orders) and all(isinstance(o, dict) and o.get("organizationSlug") == slug for o in orders)
+
+
+def prove_store(key, client_id) -> None:
+    """One key opens every store, and only a header picks which. Stock and shipment rows carry no store name,
+    so read a few orders the same way and refuse the store unless they are all its own."""
+    if not belongs(_get(key, "/orders", {"limit": 10, "page": 1})["data"], client_id):
+        raise SourceError("wrong_store")
 
 
 def _qty(value):

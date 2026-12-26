@@ -436,7 +436,8 @@ class WebTests(AgentCase):
         super().setUp()
         import app as app_module
         self.web = app_module.app.test_client()
-        env = {"AGENTS_ENABLED": "true", "AGENTS_DB_PATH": self.path, "WORKSPACE_USER": "owner",
+        env = {"AGENTS_ENABLED": "true", "AGENTS_DB_PATH": self.path, "RESHIP_APPROVERS": "owner",
+               "AGENTS_DB_IS_PERSISTENT": "true", "WORKSPACE_USER": "owner",
                "WORKSPACE_PASSWORD": "test-only", "SECRET_KEY": "test-only"}
         patcher = patch.dict("os.environ", env, clear=True)
         patcher.start()
@@ -471,14 +472,13 @@ class WebTests(AgentCase):
         with patch.dict("os.environ", {"AGENTS_ENABLED": "false"}):
             self.assertEqual(self.web.get("/my-day", headers=self.auth).status_code, 503)
 
-    def test_approval_needs_the_page_token_and_a_name(self):
+    def test_approval_needs_the_page_token(self):
         case, token = self.ready_case(), None
         self.assertEqual(self.post(case, "approve", by="Gly").status_code, 403)
         token = self.token()
-        self.assertEqual(self.post(case, "approve", by="", csrf=token).status_code, 409)
         self.assertEqual(self.store.case(case)["state"], "READY_FOR_APPROVAL")
         self.assertEqual(self.post(case, "approve", by="Gly", csrf=token).status_code, 303)
-        self.assertEqual((self.store.case(case)["state"], self.store.case(case)["approved_by"]), ("APPROVED", "Gly"))
+        self.assertEqual((self.store.case(case)["state"], self.store.case(case)["approved_by"]), ("APPROVED", "owner"))
 
     def test_the_list_is_current_right_after_an_approval(self):
         case = self.ready_case()

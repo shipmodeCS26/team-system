@@ -30,6 +30,8 @@ approves every reship and sends every message.
 | The reason must fit the carrier's record; confirmations last 24 hours | `reship.py` `_evaluate` |
 | Clients that were not checked are named on My Day | `my_day.py` |
 | The source on/off settings of the website also stop the agents | `sources.py` |
+| ShipSidekick data is used only after the store's own orders name that store | `ssk_source.py` `prove_store` |
+| Reship decisions are off until ShipMode names who may decide | `web.py` `why_not_decide` |
 | Nothing is sent, and nothing is written to ShipSidekick, Shopify or a Sheet | no such code exists here |
 
 The gate is a filter on wording, not a judge of meaning. It can't see whether the thread has a newer message.
@@ -81,6 +83,8 @@ The copies are on the same disk, so they don't help if the disk is lost: the hos
 | `AGENTS_ENABLED=true` | Turns on the My Day page (`/my-day`, sign-in always required). Off by default |
 | `AGENTS_RUN_IN_WEB=true` | The website also runs the jobs. Off by default |
 | `AGENTS_DB_PATH` | The agents' database file. Default `private/agents.db`, which Git ignores |
+| `RESHIP_APPROVERS` | Sign-in names that may confirm, approve and reject reships, separated by commas. Empty by default: the desk is read-only |
+| `AGENTS_DB_IS_PERSISTENT=true` | Someone checked that `AGENTS_DB_PATH` is on storage that survives a restart. Without it the desk stays read-only |
 | `AGENTS_DEMO=true` | Made-up data, always in its own `agents-demo.db`, even when `AGENTS_DB_PATH` is set |
 
 `/api/agents/health` answers only yes or no. Point an outside uptime monitor at it.
@@ -91,6 +95,10 @@ one web instance. The website and the command line share data only when they use
 
 ## Not done yet
 
+- The website has one shared sign-in, so the record can show the account but not the person. Separate sign-ins are
+  needed before anyone is put in `RESHIP_APPROVERS`.
+- Not approved by ShipMode yet: the order of the tasks, 5 or more labels from one day counting as a batch, the
+  24-hour confirmations, and the holding reply's wording.
 - Practised only on made-up messages (`docs/AGENTS_PRACTICE.md`), not on real past cases.
 - Clients are kept apart by naming the store in each ShipSidekick request (`X-SSK-Client`). Confirm on a real read that
   an order search for one store never returns another store's order.

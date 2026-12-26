@@ -36,7 +36,16 @@ class LiveSources:
     def _ssk(ids, read):
         if not ssk_source.enabled():
             return _off(ids, "not_configured", ssk_source.ERRORS["not_configured"])
-        return read(ids)
+        refused = []
+        for client_id in ids:
+            key = ssk_source.api_key(client_id)
+            try:
+                if key:     # without one, the reader itself reports the store as not configured
+                    ssk_source.prove_store(key, client_id)
+            except ssk_source.SourceError as error:
+                refused += _off([client_id], error.code, ssk_source.ERRORS.get(error.code, ssk_source.ERRORS["read_failed"]))
+        proven = [client_id for client_id in ids if client_id not in {source["id"] for source in refused}]
+        return (read(proven) if proven else []) + refused
 
     def shipments(self, ids):
         return self._ssk(ids, ssk_source.read_shipment_stores)
@@ -58,8 +67,11 @@ class LiveSources:
         key = ssk_source.api_key(client_id)
         if not key or not ssk_source.enabled():
             raise ssk_source.SourceError("not_configured")
+        ssk_source.prove_store(key, client_id)
         shipments, cut = ssk_source.get_all(key, "/shipments", {"search": name})
         found, orders_cut = ssk_source.get_all(key, "/orders", {"search": name, "includeArchived": "true"})
+        if found and not ssk_source.belongs(found, client_id):
+            raise ssk_source.SourceError("wrong_store")
         exact = [o for o in found if isinstance(o, dict) and str(o.get("name") or "").strip() == name.strip()]
         return {"orders": None if orders_cut else len(exact), "truncated": cut,
                 "rows": [row for row in (to_row(raw, client_id) for raw in shipments) if row]}
