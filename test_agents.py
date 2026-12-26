@@ -378,8 +378,15 @@ class MyDayTests(AgentCase):
         entry = my_day.build(self.store, NOW)["health"]["jobs"]["shipments"]
         self.assertEqual(entry["last_run_text"], "Dec 21, 2026 at 1:30 PM ET")
 
-    def test_empty_list_is_only_all_clear_when_every_job_ran(self):
-        self.assertNotIn("Nothing needs you", my_day.build(self.store, NOW)["summary"])
+    def test_an_empty_list_never_says_nothing_needs_you(self):
+        self.assertIn("not complete", my_day.build(self.store, NOW)["summary"])
+        for name in jobs.JOBS:
+            self.run_job(name)
+        with patch.object(self.store, "open_tasks", return_value=[]), \
+                patch("agents.my_day.schedule.health", return_value={"ok": True, "complete": True, "jobs": {}}):
+            day = my_day.build(self.store, NOW)
+        self.assertEqual(day["summary"], "No tasks found. Every connected check ran.")
+        self.assertIn("WhatsApp not covered", day["not_covered"])
 
 
 class CommandLineTests(AgentCase):
@@ -396,6 +403,11 @@ class CommandLineTests(AgentCase):
         code, out = self.run_cli("draft", "--client", CLIENT, "--text", "You have 5 units.")
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(out)["holding_reply"], gate.HOLDING_REPLY)
+
+    def test_my_day_says_which_channels_are_not_read(self):
+        day = json.loads(self.run_cli("my-day")[1])
+        self.assertIn("WhatsApp not covered", day["not_covered"])
+        self.assertIn("Slack", day["not_covered"])
 
     def test_the_command_line_cannot_confirm_or_approve(self):
         for action in ("approve", "confirm", "reject"):
@@ -468,6 +480,11 @@ class WebTests(AgentCase):
         self.assertIn('href="/my-day"', self.web.get("/", headers=self.auth).get_data(as_text=True))
         with patch.dict("os.environ", {"AGENTS_ENABLED": "false"}):
             self.assertNotIn('href="/my-day"', self.web.get("/", headers=self.auth).get_data(as_text=True))
+
+    def test_the_page_always_shows_that_whatsapp_is_not_covered(self):
+        page = self.web.get("/my-day", headers=self.auth).get_data(as_text=True)
+        self.assertIn("WhatsApp not covered", page)
+        self.assertLess(page.index("WhatsApp not covered"), page.index("md-summary"))
 
     def test_health_shows_no_client_data_and_fails_when_a_job_is_missed(self):
         response = self.web.get("/api/agents/health")

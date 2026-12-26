@@ -50,6 +50,7 @@ the holding reply. That is correct, not a fault.
 ## When something is missing
 
 - `my-day` says the list is not complete: say so, and name the job. Never report "nothing to do".
+- `my-day` never covers WhatsApp or Slack. Repeat its `not_covered` line whenever you show the list.
 - `order` finds nothing: that is not proof nothing shipped. Say it could not be confirmed.
 - NOT_CONNECTED: the source is not set up on this machine. Say so; don't look for a key.
 - The same command fails twice: stop and show Gly the message.

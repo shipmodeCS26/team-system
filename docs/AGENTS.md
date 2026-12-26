@@ -71,4 +71,4 @@ one web instance. The website and the command line share data only when they use
 - Calendar days are used for parcel age, as elsewhere in the app; the SOP's business days are still an open decision.
 - `INVENTORY_SALES_SOURCE_JSON=ssk` loads in the background, so a one-off command reports it as still loading. Use the
   worker or the website for it.
-- Slack and WhatsApp are not read. A person or the ops assistant brings the message.
+- Slack and WhatsApp are not read, and My Day always says so. A person or the ops assistant brings the message.

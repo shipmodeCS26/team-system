@@ -17,6 +17,7 @@
   <main class="cl-main">
     {% if demo %}<p class="md-demo"><strong>Demo.</strong> Everything on this page is made up.</p>{% endif %}
     <h1>My Day</h1>
+    <p class="md-notice">{{ day.not_covered }}</p>
     <p class="md-summary {{ 'ok' if day.health.complete else 'behind' }}">{{ day.summary }}</p>
     {% if message %}<p class="cl-error" role="alert">{{ message }}</p>{% endif %}
     <ul class="md-jobs">

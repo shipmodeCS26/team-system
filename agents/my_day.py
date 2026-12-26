@@ -6,6 +6,8 @@ from agents import orders, schedule
 
 JOB_NAMES = {"shipments": "Late shipments", "stock_check": "Stock vs. Sheet", "ledger": "Stock calculation",
              "receiving": "Receiving", "reships": "Reships"}
+NOT_COVERED = ("WhatsApp not covered. Slack isn't read either. Requests and promises made there are not in this list, "
+               "so check both yourself.")
 
 
 def build(store, now) -> dict:
@@ -18,5 +20,5 @@ def build(store, now) -> dict:
     if behind:
         summary = f"{len(tasks)} open. This list is not complete: {', '.join(behind)} did not finish fully."
     else:
-        summary = f"{len(tasks)} open. Every check ran." if tasks else "Nothing needs you. Every check ran."
-    return {"summary": summary, "tasks": tasks, "health": health}
+        summary = (f"{len(tasks)} open." if tasks else "No tasks found.") + " Every connected check ran."
+    return {"summary": summary, "not_covered": NOT_COVERED, "tasks": tasks, "health": health}

@@ -67,7 +67,7 @@ def main(argv=None) -> int:
     try:
         if args.command == "my-day":
             day = my_day.build(store, now)
-            out = {"summary": day["summary"], "tasks": [
+            out = {"summary": day["summary"], "not_covered": day["not_covered"], "tasks": [
                 {name: task[name] for name in ("client", "title", "reason", "next_step")} for task in day["tasks"]]}
         elif args.command == "health":
             out = schedule.health(store, now)
