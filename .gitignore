@@ -1,3 +1,9 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Private ops reference (client IDs and stock data)
+OPS_PRIVATE_REFERENCE.md
+ops/nightly/*.json
+ops/nightly/*.out
+.claude/settings.local.json
