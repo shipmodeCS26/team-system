@@ -414,6 +414,16 @@ class CommandLineTests(AgentCase):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 self.run_cli("reship", action, "1")
 
+    def test_times_are_printed_in_eastern_time_so_nobody_converts_them(self):
+        self.store.add_fact(CLIENT, "order", "#1", "Order #1", "VERIFIED", "test", NOW, NOW + timedelta(hours=2))
+        self.assertEqual(json.loads(self.run_cli("facts", "--client", CLIENT)[1])[0]["expires_at"],
+                         "Dec 21, 2026 at 3:30 PM ET")
+        self.run_job("shipments")
+        self.assertRegex(json.loads(self.run_cli("health")[1])["jobs"]["shipments"]["last_run"], r" ET$")
+
+    def test_the_demo_never_shows_one_clients_order_to_another(self):
+        self.assertEqual(DemoSources(NOW).order("onset", "#DEMO1001"), {"orders": 0, "rows": [], "truncated": False})
+
     def test_demo_runs_every_job(self):
         sources = DemoSources(NOW)
         for name in jobs.JOBS:

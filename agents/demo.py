@@ -47,5 +47,5 @@ class DemoSources:
              "lines": [{"product": "Magnesium", "expected_date": today.isoformat()}]}]}]
 
     def order(self, client_id, name):
-        rows = [row for row in self._rows() if row["order_number"] == name]
+        rows = [row for row in self._rows() if client_id == CLIENT and row["order_number"] == name]
         return {"orders": len(rows), "rows": rows, "truncated": False}

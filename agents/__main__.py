@@ -72,13 +72,16 @@ def main(argv=None) -> int:
         elif args.command == "health":
             out = schedule.health(store, now)
             code = 0 if out["ok"] else 1
+            for entry in out["jobs"].values():
+                entry["last_run"] = orders.eastern(entry["last_run"]) if entry["last_run"] else None
         elif args.command == "tick":
             out = schedule.tick(store, sources, now)
         elif args.command == "run":
             out = jobs.run(store, args.job, sources, now)
             code = 1 if out["status"] == "FAILED" else 0
         elif args.command == "facts":
-            out = [{name: fact[name] for name in ("id", "status", "statement", "expires_at")}
+            out = [{"id": fact["id"], "status": fact["status"], "statement": fact["statement"],
+                    "expires_at": orders.eastern(fact["expires_at"])}
                    for fact in store.facts(args.client)]
         elif args.command == "order":
             out = orders.lookup(store, sources, args.client, args.order, now)

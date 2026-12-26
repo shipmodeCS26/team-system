@@ -30,6 +30,9 @@ Client IDs: claritymd, fascial-labs, muravai, nuerosmile (spelled that way), pur
 1. Work out the client, the order or product, and the exact question. If the client or order is unclear, ask
    Gly. Don't guess. For a long thread, give it to the `request-reader` agent.
 2. Order question: run `order`. Stock question: run `facts`.
+   If someone at ShipMode already told the client something different from what you find, stop here. Show Gly
+   both answers marked REVIEW: who said each, when, and who can settle it. The client text is then the holding
+   reply, word for word, until Gly says which answer is right. The carrier record doesn't settle it for you.
 3. Write the reply with fact slots, or give it to the `reply-writer` agent. A slot, such as `{{fact:12}}`, is
    replaced by the fact's whole sentence, so write around it: `Here is the latest: {{fact:12}}.`
 4. Run `draft`. If it is blocked, fix the wording. If it is blocked because a fact is not VERIFIED, use the
@@ -51,7 +54,8 @@ the holding reply. That is correct, not a fault.
 
 - `my-day` says the list is not complete: say so, and name the job. Never report "nothing to do".
 - `my-day` never covers WhatsApp or Slack. Repeat its `not_covered` line whenever you show the list.
-- `order` finds nothing: that is not proof nothing shipped. Say it could not be confirmed.
+- `order` finds nothing: that is not proof nothing shipped. Tell Gly it could not be confirmed. The client text
+  is the holding reply, then: `Could you double-check the order number for me?`
 - NOT_CONNECTED: the source is not set up on this machine. Say so; don't look for a key.
 - The same command fails twice: stop and show Gly the message.
 

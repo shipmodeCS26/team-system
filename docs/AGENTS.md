@@ -64,6 +64,9 @@ one web instance. The website and the command line share data only when they use
 
 ## Not done yet
 
+- Practised only on made-up messages (`docs/AGENTS_PRACTICE.md`), not on real past cases.
+- Clients are kept apart by naming the store in each ShipSidekick request (`X-SSK-Client`). Confirm on a real read that
+  an order search for one store never returns another store's order.
 - No balance can be VERIFIED until the ShipSidekick comparison at the same cutoff is built, so stock replies are
   always the holding reply.
 - Live reads were not tested: the `from`/`to` date filters, the order search and `totalCount` each need one
