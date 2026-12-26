@@ -47,7 +47,9 @@ ERRORS = {
     "not_configured": "The main ShipSidekick key (SSK_API_KEY_ALL) is not set in the private deployment settings, or this store is not enabled for it.",
     "access_denied": "ShipSidekick refused the API key for this store. Check the key is current.",
     "unavailable": "ShipSidekick did not respond. Try again shortly.",
+    "wrong_store": "ShipSidekick did not prove that this data belongs to this store, so nothing from it is shown.",
     "read_failed": "The ShipSidekick data could not be read.",
+    "quantity_unreadable": "ShipSidekick sent a stock quantity that is missing or not a whole number, so this store's stock is not shown (it would be wrong).",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
 QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock")
@@ -134,29 +136,65 @@ def _get(key, path, params=None, method="GET"):
         time.sleep(_retry_wait(response.headers.get("Retry-After")))  # throttled: one retry, then the store fails alone
     if response.status_code != 200:
         raise SourceError(_status_error(response.status_code), response.status_code)
-    body = response.json()
+    try:
+        body = response.json()
+    except ValueError:   # for example an HTML maintenance page sent with status 200
+        raise SourceError("read_failed")
     if not isinstance(body, dict) or not isinstance(body.get("data"), list):
         raise SourceError("read_failed")
     return body
 
 
 def get_all(key, path, params=None, each=None):
-    """All pages. `each` turns one page's raw rows into the ones to keep, so full pages never pile up in memory."""
-    rows, truncated = [], False
-    for page in range(1, MAX_PAGES + 1):
-        body = _get(key, path, {**(params or {}), "limit": PAGE_SIZE, "page": page})
-        rows.extend(each(body["data"]) if each else body["data"])
+    """All pages, each record once. `each` turns one page's raw rows into the ones to keep, so full
+    pages never pile up in memory. The second value is True when the list is not proven complete:
+    more pages than MAX_PAGES, or fewer different records than ShipSidekick's own totalCount."""
+    rows, seen, unnamed, totals, more = [], set(), 0, [], False
+    position = {"page": 1}
+    for number in range(1, MAX_PAGES + 1):
+        body = _get(key, path, {**(params or {}), "limit": PAGE_SIZE, **position})
+        fresh = []
+        for row in body["data"]:
+            record = row.get("id") if isinstance(row, dict) else None
+            if record is None:
+                unnamed += 1
+            elif record in seen:
+                continue  # the list moved between pages; counting it twice would inflate a total
+            else:
+                seen.add(record)
+            fresh.append(row)
+        rows.extend(each(fresh) if each else fresh)
+        total = body.get("totalCount")
+        if isinstance(total, int) and not isinstance(total, bool):
+            totals.append(total)
         # Prefer ShipSidekick's own hasMore; fall back to "short page = last page" if it is absent.
         more = body["hasMore"] if isinstance(body.get("hasMore"), bool) else len(body["data"]) == PAGE_SIZE
         if not more:
             break
-        if page == MAX_PAGES:
-            truncated = True
-    return rows, truncated
+        cursor = body.get("nextCursor")
+        position = {"cursor": cursor} if cursor else {"page": number + 1}
+    # The lowest total seen: a record added or removed while reading is not a gap.
+    return rows, more or bool(totals and len(seen) + unnamed < min(totals))
+
+
+def belongs(orders, client_id) -> bool:
+    """True only when there is at least one order and every one names this client's own store."""
+    slug = store_slug(client_id)
+    return bool(orders) and all(isinstance(o, dict) and o.get("organizationSlug") == slug for o in orders)
+
+
+def prove_store(key, client_id) -> None:
+    """One key opens every store, and only a header picks which. Stock and shipment rows carry no store name,
+    so read a few orders the same way and refuse the store unless they are all its own."""
+    if not belongs(_get(key, "/orders", {"limit": 10, "page": 1})["data"], client_id):
+        raise SourceError("wrong_store")
 
 
 def _qty(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    """ShipSidekick always sends every quantity, so a missing or non-integer one is a broken read, not 0."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise SourceError("quantity_unreadable")
+    return value
 
 
 def inventory_levels(key):

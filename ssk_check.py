@@ -15,7 +15,7 @@ from inventory import ERROR_VALUE
 
 def _int(value):
     """Whole-number Sheet balances only; fractions and text return None (never truncated)."""
-    text = str(value or "").replace(",", "").strip()
+    text = ("" if value is None else str(value)).replace(",", "").strip()
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
     try:

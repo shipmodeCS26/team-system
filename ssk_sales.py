@@ -8,10 +8,9 @@ is reduced right away to the Daily Sales columns eod.build_eod needs; names and 
 copied into a row, so they cannot be cached, logged or returned.
 
 Coverage is proven, never assumed. The store is read one date window at a time
-(dateRange[from]=W, dateRange[to]=W+1). Whether ShipSidekick reads those dates in UTC or in the
-store's own time zone, and whether `to` is inclusive, windows W=E and W=E+1 together contain the
-whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
-full. A window that is cut off, refused or returns rows far outside its dates fails the whole
+(`from`=W 00:00 UTC, `to`=W+1 00:00 UTC, the documented GET /shipments filters; not yet confirmed
+against a live store). Windows W=E and W=E+1 together contain the whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
+full. A window that is cut off, short of ShipSidekick's own total, refused, or returns any row outside its dates fails the whole
 read: the ledger then withholds the number instead of undercounting usage.
 """
 from __future__ import annotations
@@ -25,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import ssk_source
+from ssk_shipments import LIVE_VOIDS
 from ssk_source import SourceError
 from tracking import parse_date
 
@@ -41,8 +41,10 @@ ERRORS = {
     "window_refused": "ShipSidekick did not accept a date window for shipments, so daily usage was not read.",
     "window_ignored": "ShipSidekick returned shipments outside the requested dates, so daily usage was not read "
                       "(it could be incomplete).",
-    "window_truncated": "One day had more shipments than a single read returns, so daily usage was not read "
-                        "(it would be incomplete).",
+    "window_truncated": "ShipSidekick returned fewer shipments for a day than it says exist, so daily usage was "
+                        "not read (it would be incomplete).",
+    "missing_id": "ShipSidekick sent a shipment without an ID, so repeats can't be told apart and daily usage "
+                  "was not read.",
     "too_old": "The count or estimate date is older than the ShipSidekick usage read allows, so usage since "
                "then can't be proven.",
 }
@@ -117,7 +119,7 @@ def to_sales_row(shipment, organization: str) -> dict | None:
         "Organization": organization,
         "Order Name": str(_dict(shipment.get("order")).get("name") or "")[:100],
         "Tracking Status": str(tracker.get("status") or "")[:40],
-        "Voided": "yes" if shipment.get("voidStatus") else "",
+        "Voided": "" if str(shipment.get("voidStatus") or "").strip().lower() in LIVE_VOIDS else "yes",
         "Mission Num": "",
         "Items": items_text(shipment),
         # The origin field is not read (no verified field name); every row reports one origin.
@@ -129,7 +131,7 @@ def read_window(key: str, day: date, organization: str) -> dict:
     """All shipments ShipSidekick returns for window `day`, as {shipment id: row}. GET only."""
     try:
         raw, truncated = ssk_source.get_all(key, "/shipments", {
-            "dateRange[from]": day.isoformat(), "dateRange[to]": (day + timedelta(days=1)).isoformat()})
+            "from": f"{day.isoformat()}T00:00:00Z", "to": f"{(day + timedelta(days=1)).isoformat()}T00:00:00Z"})
     except SourceError as error:
         if error.status == 400:
             raise SourceError("window_refused", 400)
@@ -137,16 +139,20 @@ def read_window(key: str, day: date, organization: str) -> dict:
     if truncated:
         raise SourceError("window_truncated")
     rows = {}
-    low = datetime.combine(day - timedelta(days=1), datetime.min.time(), timezone.utc)
-    high = datetime.combine(day + timedelta(days=3), datetime.min.time(), timezone.utc)
+    # Exactly the requested window, both ends included as documented. Even one nearby row outside it means the
+    # filter works differently than assumed (#107), and then a missing row would prove nothing.
+    low = datetime.combine(day, datetime.min.time(), timezone.utc)
+    high = low + timedelta(days=1)
     for shipment in raw:
         stamp = created_at(shipment) if isinstance(shipment, dict) else None
-        if stamp is not None and not (low <= stamp < high):
+        if stamp is not None and not (low <= stamp <= high):
             raise SourceError("window_ignored")  # the date window was not applied: refuse, never guess
         row = to_sales_row(shipment, organization)
         if row is None:
             raise SourceError("read_failed")     # a shipment without a created time can't be placed on a day
-        rows[str(shipment.get("id") or f"{day}-{len(rows)}")] = row
+        if not shipment.get("id"):
+            raise SourceError("missing_id")      # windows overlap: without an ID it would be counted twice
+        rows[str(shipment["id"])] = row
     return rows
 
 

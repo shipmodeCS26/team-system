@@ -23,6 +23,7 @@
       <button data-section="movement" class="nav-item active"><span class="nav-icon">↗</span>No Movement<span id="nav-count" class="nav-count">—</span></button>
       <button data-section="inventory" class="nav-item"><span class="nav-icon">▦</span>Inventory</button>
       <button data-section="invoices" class="nav-item"><span class="nav-icon">▤</span>Invoices</button>
+      {% if my_day %}<a href="/my-day" class="nav-item nav-link"><span class="nav-icon">✓</span>My Day</a>{% endif %}
       <a href="/clarifications" class="nav-item nav-link"><span class="nav-icon">?</span>Warehouse questions</a>
       <a href="/knowledgebase" class="nav-item nav-link"><span class="nav-icon">i</span>Knowledgebase</a>
     </nav>
@@ -53,6 +54,7 @@
       </section>
       <section id="inventory-section" hidden>
         <div class="inventory-preview-bar"><div><strong>Google Sheets inventory</strong><span id="inventory-sync">Checking the connected dashboards…</span></div><button class="button secondary" id="inventory-refresh">↻ Refresh sheets</button><button class="button primary" id="daily-update-button" disabled title="Select one client whose sheet loaded">Copy daily update</button><button class="button primary" id="eod-button" disabled title="Select one client whose sheet loaded">EOD report</button></div>
+        <div id="stock-not-verified" class="error" role="note"><strong>Stock here is not verified.</strong> No balance has been matched to ShipSidekick at the same cutoff yet. Check any number before giving it to a client.</div>
         <div id="inventory-error" class="error" role="alert" hidden></div>
         <div class="inventory-cards"><div><span id="inventory-label-products">Workbooks loaded</span><strong id="inventory-products">—</strong></div><div><span id="inventory-label-remaining">Products listed</span><strong id="inventory-remaining">—</strong></div><div><span id="inventory-label-reorder">Workbooks in review</span><strong id="inventory-reorder">—</strong></div><div><span id="inventory-label-out">Read errors</span><strong id="inventory-out">—</strong></div></div>
         <div class="queue-card"><div class="queue-heading"><div><h2>Inventory for <span class="selected-client-name">all clients</span></h2><p id="inventory-description">Values are read from each client's Dashboard tab.</p></div><span class="badge" id="inventory-status">Source values</span></div><div class="table-scroll"><table><thead><tr><th>Product / SKU</th><th>Starting stock</th><th>Units shipped</th><th>Remaining</th><th>Daily demand</th><th>Days of cover</th><th>Reorder status</th><th>Source</th></tr></thead><tbody id="inventory-rows"><tr><td colspan="8" class="empty-cell"><strong>Loading inventory sheets…</strong></td></tr></tbody></table></div></div>
