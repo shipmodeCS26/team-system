@@ -16,6 +16,7 @@ from flask import Flask, Response, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash
 
 import evidence
+from agents import web as agents_web
 import inbound_policy
 import inbound_queue
 import registry
@@ -251,7 +252,7 @@ def signin_check():
 @protected
 def home():
     session.setdefault("csrf", secrets.token_hex(24))
-    return render_template("workspace.html", csrf=session["csrf"])
+    return render_template("workspace.html", csrf=session["csrf"], my_day=agents_web.enabled())
 
 
 def clarifications_signed_in():
@@ -961,4 +962,5 @@ def warm_shipsidekick():
         ssk_source.queue_snapshot([client["id"] for client in CLIENTS])
 
 
+agents_web.register(app, clarifications_signed_in)   # My Day; off unless AGENTS_ENABLED=true
 warm_shipsidekick()

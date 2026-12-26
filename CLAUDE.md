@@ -2,6 +2,7 @@
 
 Before changing anything (app, automation, ops rule, script or sheet layout), follow `.claude/skills/shipmode-builder/SKILL.md`.
 `docs/reference/BUILD_RULES_PACK.md` is reference only.
+For daily work (what needs attention, an order question, a client reply, a reship), follow `.claude/skills/shipmode-agents/SKILL.md`.
 
 Required workflow: `FACTORY_WORKFLOW.md` (Issues, approved plans, checkpoints, independent review).
 Technical plans are approved by Codex (`TECHNICAL PLAN APPROVED` on the Issue), and a PR merges to `staging` only with a Codex `SHIP` / `SHIP WITH NOTES` verdict on its exact head SHA (any new commit needs a new verdict) plus an observed passing suite (Gly's delegation, #67, #78). Business rules stay with Carlos; business, privacy, cost, external writes, client-visible changes, sending and `main` stay with Gly.

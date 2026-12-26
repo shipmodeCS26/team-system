@@ -1,0 +1,21 @@
+/* My Day: uses the warehouse page's colours (clarifications.css). */
+h2{font-size:22px;margin:32px 0 12px}h3{font-size:16px;margin:0 0 6px}
+.md-demo,.md-summary{padding:12px 16px;border-radius:8px;margin:0 0 12px}
+.md-demo{background:var(--b-bg);color:var(--b-ink)}
+.md-summary{font-weight:600}.md-summary.ok{background:var(--g-bg);color:var(--g-ink)}.md-summary.behind{background:var(--y-bg);color:var(--y-ink)}
+.md-jobs{display:flex;flex-wrap:wrap;gap:8px;list-style:none;margin:0;padding:0;font-size:13px}
+.md-jobs li{background:#fff;border:1px solid var(--cl-line);border-left:5px solid var(--y-line);border-radius:8px;padding:8px 12px}
+.md-jobs li.ok{border-left-color:var(--g-line)}.md-jobs li.failed,.md-jobs li.missed{border-left-color:var(--r-line)}
+.md-jobs small{display:block;color:var(--cl-muted)}
+.md-card,.md-tasks li{background:#fff;border:1px solid var(--cl-line);border-radius:10px;padding:16px;margin:0 0 12px}
+.md-card p{margin:0 0 8px}.md-card pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;margin:0}
+.md-checks{list-style:none;margin:8px 0 14px;padding:0;font-size:14px;line-height:1.6}
+.md-checks .pass strong{color:var(--g-ink)}.md-checks .ask strong,.md-checks .warn strong{color:var(--y-ink)}
+.md-checks .block strong,.md-checks .stop strong{color:var(--r-ink)}
+.md-card form{display:flex;flex-wrap:wrap;gap:10px;align-items:end;border-top:1px solid var(--cl-line);padding:12px 0}
+.md-card label{font-size:13px;color:var(--cl-muted)}.md-card input:not([type=hidden]){display:block;font:inherit;padding:9px;border:1px solid #9aa7ba;border-radius:6px;margin-top:4px;max-width:100%}
+.md-card input:focus-visible{outline:3px solid #76a5ff}
+.md-ask{flex-basis:100%;font-weight:600;font-size:14px}
+.md-tasks{list-style:none;margin:0;padding:0}.md-tasks li.now{border-left:5px solid var(--r-line)}
+.md-tasks span{display:block;font-size:13px;color:var(--cl-muted)}.md-tasks p{margin:6px 0 0;line-height:1.5;overflow-wrap:anywhere}
+.md-tasks .next{font-weight:600}
