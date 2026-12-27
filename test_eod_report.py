@@ -719,7 +719,7 @@ class CodexRoundSixTests(unittest.TestCase):
         def batch(ranges, optional=False):
             if len(ranges) == 1:
                 return [[list(REQUIRED_COLUMNS)]]
-            return [values if name == "Tracking Code" else [] for name in REQUIRED_COLUMNS]
+            return [*(values if name == "Tracking Code" else [] for name in REQUIRED_COLUMNS), [list(REQUIRED_COLUMNS)]]
         reader.batch = batch
         rows, numbers = reader.daily_sales(numbered=True)
         self.assertEqual(numbers, [2, 4])

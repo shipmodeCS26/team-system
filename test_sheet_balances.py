@@ -62,7 +62,8 @@ def book(sales=None, counts=None, receipts=(), adjustments=(), extra=None):
         if ranges == ["'Daily Sales'!1:1"]:
             return [[[*eod.REQUIRED_COLUMNS, *extra.get("Daily Sales", ([],))[0]]]]
         if ranges[0].startswith("'Daily Sales'"):
-            return [[[row[name]] if row[name] != "" else [] for row in sales] for name in eod.REQUIRED_COLUMNS]
+            columns = [[[row[name]] if row[name] != "" else [] for row in sales] for name in eod.REQUIRED_COLUMNS]
+            return [*columns, *batch(["'Daily Sales'!1:1"])][:len(ranges)]
         tab = tabs[ranges[0].split("'")[1]]
         return [[tab[0][:10], *(row[:10] for row in tab[1:])] if r.endswith(("J", "K")) else tab[:1] for r in ranges]
     return batch
@@ -106,14 +107,17 @@ def google(body, sheet_id="sheet", grid=GRID, about=None):
     return reader
 
 
-def workbook(written=None, grid=GRID, about=None, **cells):
-    """book() read through the real reader. `written` replaces the end Google writes back for a tab."""
+def workbook(written=None, grid=GRID, about=None, headings=None, **cells):
+    """book() read through the real reader. `written` replaces the end Google writes back for a tab.
+    `headings` replaces a tab's heading row where it is answered next to the tab's cells (None: empty)."""
     made = book(**cells)
 
     def reply(ranges):
         blocks = []
         for asked, values in zip(ranges, made(ranges)):
             tab, _, span = asked.partition("!")
+            if span == "1:1" and len(ranges) > 1 and tab.strip("'") in (headings or {}):
+                values = [headings[tab.strip("'")]] if headings[tab.strip("'")] else []
             rows, columns = grid[tab.strip("'")]
             start, end = ("A1", f"{ledger_sources.column_letter(columns - 1)}1") if span == "1:1" else span.split(":")
             end = (written or {}).get(tab.strip("'")) or (end if end[-1].isdigit() else f"{end}{rows}")
@@ -380,6 +384,43 @@ class RepeatedHeadingTests(Case):
         grid = {**GRID, "Receipts": (1000, 14)}
         extra = {"Receipts": (["Note", "Other", "Third", "", "Quantity"], ["", "", "", "", "5"])}
         self.held("Receipts tab", "columns D, L", batch=workbook(grid=grid, extra=extra, receipts=[receipt(5)]))
+
+    def test_a_heading_row_answered_two_ways_withholds_even_when_neither_shows_a_repeat(self):
+        repeat = {"Receipts": ([" Quantity "], ["5"])}
+        renamed = [*RECEIPTS[:3], "Received", *RECEIPTS[4:]]
+        for name, extra, row in (("the repeat is left out", repeat, RECEIPTS), ("the repeat is blank", repeat, [*RECEIPTS, ""]),
+                                 ("reported empty", repeat, None), ("unique headings, reported empty", None, None),
+                                 ("unique headings, one left out", None, RECEIPTS[:-1]), ("unique headings, one renamed", None, renamed),
+                                 ("only the heading row has more", None, [*RECEIPTS, "Note"]),
+                                 ("moved one column", None, ["", *RECEIPTS])):
+            with self.subTest(name):
+                ledger_sources._cache.clear()
+                self.held("Receipts tab", "two different ways",
+                          batch=workbook(headings={"Receipts": row}, extra=extra, receipts=[receipt(5)]))
+
+    def test_a_counts_heading_answered_two_ways_never_falls_back_to_the_private_count(self):
+        env = {"INVENTORY_BASELINES_JSON": json.dumps({CLIENT: {SKU: {
+            "quantity": 100, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Approver"}}})}
+        self.held("Manual Counts tab", "two different ways", env=env,
+                  batch=workbook(headings={"Manual Counts": None}, counts=[count(5, "200")]))
+
+    def test_trailing_blank_headings_and_headings_past_the_columns_read_are_not_a_disagreement(self):
+        for row in (RECEIPTS, [*RECEIPTS, "", ""], [*RECEIPTS, "", " ", "", "Note", "Note"]):
+            with self.subTest(row=row):
+                ledger_sources._cache.clear()
+                batch = workbook(grid={**GRID, "Receipts": (1000, 14)}, headings={"Receipts": row}, receipts=[receipt(5)])
+                self.assertEqual(self.row(batch=batch)["calculated"], 147)
+
+    def test_daily_sales_headings_that_change_between_the_two_requests_stop_the_client(self):
+        names = list(eod.REQUIRED_COLUMNS)
+        for row in (None, ["New", *names], names[:-1], [*names, "Items"]):
+            with self.subTest(row=row), self.assertRaises(ledger_sources.SourceError) as caught:
+                ledger_sources._cache.clear()
+                self.client(batch=workbook(headings={"Daily Sales": row}))
+            self.assertEqual(caught.exception.code, "sales_layout")
+            self.assertIn("changed while it was being read", caught.exception.detail)
+        ledger_sources._cache.clear()
+        self.assertEqual(self.row(batch=workbook(headings={"Daily Sales": [*names, "", ""]}))["calculated"], 97)
 
     def test_repeated_blank_or_unused_headings_do_not_matter(self):
         extra = {"Receipts": (["", "", "Note"], ["", "x", ""]), "Manual Counts": (["Note", "Note"], ["", ""]),
@@ -691,13 +732,14 @@ class ServedResultTests(Case):
         self.assertEqual((view["value"], view["ledger_status"]), (None, "INCOMPLETE"))
         self.assertEqual((view["required_through"]["date"], view["proven_through"]["date"]), ("2026-09-06", "2026-09-04"))
         self.assertIn("09/05", " ".join(view["reasons"]))
-        ledger_sources._cache.clear()
-        result = self.client(batch=workbook(extra={"Receipts": (["Quantity"], ["5"])}, receipts=[receipt(5)]))
-        served = self.get(f"/api/inventory/calculated?client_id={CLIENT}", result)["clients"][0]["skus"][0]
-        view = self.get(f"/api/inventory/evidence?client_id={CLIENT}", result)["skus"][0]["calculated"]
-        self.assertEqual((served["calculated"], served["status"], view["value"]), (None, "INCOMPLETE", None))
-        for reasons in (served["reasons"], view["reasons"]):
-            self.assertIn("more than once", " ".join(reasons))
+        for headings, why in ((None, "more than once"), ({"Receipts": None}, "two different ways")):
+            ledger_sources._cache.clear()
+            result = self.client(batch=workbook(headings=headings, extra={"Receipts": (["Quantity"], ["5"])}, receipts=[receipt(5)]))
+            served = self.get(f"/api/inventory/calculated?client_id={CLIENT}", result)["clients"][0]["skus"][0]
+            view = self.get(f"/api/inventory/evidence?client_id={CLIENT}", result)["skus"][0]["calculated"]
+            self.assertEqual((served["calculated"], served["status"], view["value"]), (None, "INCOMPLETE", None))
+            for reasons in (served["reasons"], view["reasons"]):
+                self.assertIn(why, " ".join(reasons))
 
     def test_a_whole_source_failure_stays_null_and_incomplete_in_the_evidence_view(self):
         failed = {"client_id": CLIENT, "error_code": "unavailable", "error": "Google did not answer.", "status": "INCOMPLETE",

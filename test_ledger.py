@@ -179,7 +179,7 @@ class SourceInputTests(unittest.TestCase):
             requested.extend(ranges)
             if ranges == ["'Daily Sales'!1:1"]:
                 return [[header]]
-            return [[["v"]] for _ in ranges]
+            return [[header] if r.endswith("!1:1") else [["v"]] for r in ranges]
 
         reader.batch = fake_batch
         rows = reader.daily_sales()

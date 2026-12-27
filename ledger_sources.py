@@ -122,6 +122,15 @@ LEDGER_TABS = (
 USED_WHEN_PRESENT = ("Record ID", "PO / Tracking", "Related Order / Tracking")
 
 
+def _headings(rows: list, width: int | None = None) -> list[str]:
+    """The heading row's cells (the first `width` of them), without the blank ones at the end, which Google
+    may leave out."""
+    names = [str(name).strip() for name in (rows[0] if rows else [])[:width]]
+    while names and not names[-1]:
+        names.pop()
+    return names
+
+
 def _repeated(header: list, used) -> str:
     """Names each used heading that appears more than once and where, or "". Spacing and capitals don't make
     two headings different. Which column is right can't be known, so neither is chosen."""
@@ -261,7 +270,12 @@ class SheetReader:
             raise error
         ranges = [f"'Daily Sales'!{column_letter(positions[c])}2:{column_letter(positions[c])}"
                   for c in eod.REQUIRED_COLUMNS]
-        columns = self.batch(ranges)
+        # The headings again, in the same answer as the columns: if they moved in between, the columns are wrong.
+        *columns, again = self.batch([*ranges, "'Daily Sales'!1:1"])
+        if _headings(again) != _headings([header]):
+            error = SourceError("sales_layout")
+            error.detail = "The Daily Sales headings changed while it was being read; nothing was calculated."
+            raise error
         length = max((len(col) for col in columns), default=0)
         rows, numbers = [], []
         for i in range(length):
@@ -283,6 +297,12 @@ class SheetReader:
             if values is None:
                 if not (tab == "Manual Counts" and private_counts):
                     problems.append(f"{tab} tab not found; its rows are not counted, so balances can't be verified.")
+                records.append([])
+                continue
+            # Both answers contain the same heading cells, so they must agree before either is used.
+            if _headings(values) != _headings(headings[0], _cells(f"{tab}!{cells}")[3]):
+                problems.append(f"{tab} tab's headings were read two different ways; "
+                                "its rows are not counted, so balances can't be verified.")
                 records.append([])
                 continue
             header = {str(name).strip() for name in (values[0] if values else [])}
