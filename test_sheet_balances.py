@@ -67,21 +67,51 @@ def answer(*blocks, sheet="sheet"):
     return {**({"spreadsheetId": sheet} if sheet else {}), "valueRanges": ranges}
 
 
-def google(body, sheet_id="sheet"):
-    """A real reader whose session returns `body` (or body(ranges)); None is an answer that isn't JSON."""
+GRID = {"Daily Sales": (1000, 26), "Manual Counts": (1000, 10), "Receipts": (1000, 10), "Adjustments & Reships": (1000, 11)}
+
+
+def sizes(grid=GRID, sheet="sheet"):
+    """Google's description of a workbook: each tab's name, rows and columns."""
+    return {"spreadsheetId": sheet, "sheets": [{"properties": {"title": title, "gridProperties": {
+        "rowCount": rows, "columnCount": columns}}} for title, (rows, columns) in grid.items()]}
+
+
+def google(body, sheet_id="sheet", grid=GRID, about=None):
+    """A real reader whose session returns `body` (or body(ranges)); None is an answer that isn't JSON.
+    `about` replaces the workbook description, which otherwise lists the tabs in `grid`."""
     class Answer:
         status_code = 200
 
-        def __init__(self, params):
-            self.body = body([v for k, v in params if k == "ranges"]) if callable(body) else body
+        def __init__(self, url, params):
+            if url.endswith("values:batchGet"):
+                self.body = body([v for k, v in params if k == "ranges"]) if callable(body) else body
+            else:
+                self.body = sizes(grid, sheet_id) if about is None else about
 
         def json(self):
             if self.body is None:
                 raise requests.exceptions.JSONDecodeError("x", "", 0)
             return self.body
     reader = READER.__new__(READER)
-    reader.sheet_id, reader.session = sheet_id, type("Session", (), {"get": lambda self, url, timeout, params: Answer(params)})()
+    reader.sheet_id, reader.session = sheet_id, type("Session", (), {"get": lambda self, url, timeout, params: Answer(url, params)})()
     return reader
+
+
+def workbook(written=None, grid=GRID, **cells):
+    """book() read through the real reader. `written` replaces the end Google writes back for a tab."""
+    made = book(**cells)
+
+    def reply(ranges):
+        blocks = []
+        for asked, values in zip(ranges, made(ranges)):
+            tab, _, span = asked.partition("!")
+            rows, columns = grid[tab.strip("'")]
+            start, end = ("A1", f"{ledger_sources.column_letter(columns - 1)}1") if span == "1:1" else span.split(":")
+            end = (written or {}).get(tab.strip("'")) or (end if end[-1].isdigit() else f"{end}{rows}")
+            room = int("".join(c for c in end if c.isdigit())) - int(start[1:]) + 1
+            blocks.append((f"{tab}!{start}:{end}", values[:room] or None))
+        return answer(*blocks)
+    return google(reply, grid=grid).batch
 
 
 class Case(unittest.TestCase):
@@ -256,6 +286,18 @@ class UnreadableRowTests(Case):
         split = [sale(5, 2, **{"Order Name": "#SAME"}), sale(5, 3, **{"Order Name": "#SAME"})]
         self.assertEqual(self.row(sales=[sale(4), *split, sale(6)])["calculated"], 93)
 
+    def test_an_identical_pair_withholds_even_next_to_a_different_third_shipment(self):
+        def order(*items):
+            return [sale(5, Items=text, **{"Order Name": "#SAME"}) for text in items]
+        one, two, other = "1" + ITEM, "2" + ITEM, "1x Kit (CAP-MAGNESIUM-360)"
+        for items, named in (((one, one, two), "rows 3, 4"), ((one, two, one), "rows 3, 5"), ((two, one, "1 X  magnesium  (CAP-MAGNESIUM-360) ;"), "rows 4, 5"),
+                             ((f"{one}; {other}", two, f"{other}; {one}"), "rows 3, 5")):
+            with self.subTest(items):
+                ledger_sources._cache.clear()
+                self.held(f"Daily Sales {named} (09/05)", "duplicate", sales=[sale(4), *order(*items), sale(6)])
+        ledger_sources._cache.clear()
+        self.assertEqual(self.row(sales=[sale(4), *order(one, two, "3" + ITEM), sale(6)])["calculated"], 92)
+
     def test_an_exact_repeat_and_a_different_origin_are_notes_and_still_calculate(self):
         repeat = sale(5)
         self.assertEqual(self.row(sales=[sale(4), repeat, dict(repeat), sale(6)])["calculated"], 97)
@@ -416,8 +458,56 @@ class FailureTests(Case):
         self.assertEqual(self.row(now=late)["calculated"], 97)
         self.held("09/07", now=late + timedelta(minutes=2))
 
-    def ask(self, body, ranges=("'Daily Sales'!A2:A", "'Daily Sales'!B2:B")):
-        return google(body).batch(list(ranges))
+    def ask(self, body, ranges=("'Daily Sales'!A2:A", "'Daily Sales'!B2:B"), **options):
+        return google(body, **options).batch(list(ranges))
+
+    def test_a_shortened_receipts_answer_never_looks_like_no_receipts(self):
+        cells = {"receipts": [receipt(5)]}
+        self.assertEqual(self.row(batch=workbook(**cells))["calculated"], 147)
+        for end in ("J1", "J2", "J999", "G1000"):
+            with self.subTest(end), self.assertRaises(ledger_sources.SourceError):
+                ledger_sources._cache.clear()
+                self.client(batch=workbook(written={"Receipts": end}, **cells))
+        ledger_sources._cache.clear()
+        with patch("ledger_sources.source_config", return_value=({CLIENT: "sheet".ljust(30, "x")}, {})):
+            out = self.read(lambda: ledger_sources.calculate_clients([CLIENT]),
+                            {"sheet".ljust(30, "x"): workbook(written={"Receipts": "J1"}, **cells)})[0]
+        self.assertEqual((out["error_code"], out["status"], out["proven_through"], "skus" in out), ("read_failed", "INCOMPLETE", None, False))
+
+    def test_a_tab_that_really_is_that_short_reads_as_empty(self):
+        grid = {**GRID, "Receipts": (1, 7), "Adjustments & Reships": (1, 6)}
+        self.assertEqual(self.row(batch=workbook(grid=grid, written={"Receipts": "G1", "Adjustments & Reships": "F1"}))["calculated"], 97)
+
+    def test_a_tab_is_missing_only_when_the_workbook_says_so(self):
+        grid = {tab: size for tab, size in GRID.items() if tab != "Receipts"}
+        self.held("Receipts tab not found", batch=workbook(grid=grid))
+        reader = google(answer(("Receipts!A1:J1000", None)), grid=grid)
+        self.assertEqual(reader.batch(["'Receipts'!A1:J"], optional=True), [None])
+        with self.assertRaises(ledger_sources.SourceError):
+            reader.batch(["'Receipts'!A1:J"])
+
+        class Refused:
+            status_code = 400
+        described = google(None)
+        real = described.session.get
+        described.session = type("Session", (), {"get": lambda self, url, timeout, params: Refused() if "values" in url else real(
+            url, timeout=timeout, params=params)})()
+        with self.assertRaises(ledger_sources.SourceError):      # the tab is there, so a refusal is a failure
+            described.batch(["'Receipts'!A1:J"], optional=True)
+
+    def test_a_chart_tab_without_cells_does_not_stop_the_read(self):
+        about = sizes()
+        about["sheets"].append({"properties": {"title": "Chart"}})
+        good = answer(("'Daily Sales'!A2:A1000", [["a"]]), ("'Daily Sales'!B2:B1000", None))
+        self.assertEqual(self.ask(good, about=about), [[["a"]], []])
+
+    def test_an_unreadable_workbook_description_is_a_named_failure(self):
+        good = answer(("'Daily Sales'!A2:A1000", [["a"]]), ("'Daily Sales'!B2:B1000", [["b"]]))
+        broken = sizes()
+        del broken["sheets"][0]["properties"]["gridProperties"]["rowCount"]
+        for about in ([], {}, {"spreadsheetId": "sheet"}, sizes(sheet="other"), broken):
+            with self.subTest(about=about), self.assertRaises(ledger_sources.SourceError):
+                self.ask(good, about=about)
 
     def test_a_partial_or_unreadable_answer_from_google_is_a_named_failure(self):
         for body in (None, [], {}, answer(("'Daily Sales'!A2:A9", [["a"]])), {"spreadsheetId": "sheet", "valueRanges": [None, None]}):
@@ -438,27 +528,39 @@ class FailureTests(Case):
             with self.subTest(name), self.assertRaises(ledger_sources.SourceError):
                 self.ask(body)
 
-    def test_an_answer_that_runs_past_the_last_row_asked_for_is_refused(self):
-        with self.assertRaises(ledger_sources.SourceError):
-            self.ask(answer(("Questions!A1:C3000", [["x"]])), ["'Questions'!A1:C2000"])
+    def test_a_fixed_or_open_end_that_is_not_the_tabs_real_end_is_refused(self):
+        grid = {"Clarifications": (600, 26), "Receipts": (1000, 26), "Daily Sales": (1000, 26)}
+        for asked, answered in (("'Clarifications'!A1:H500", "'Clarifications'!A1:H2"), ("'Clarifications'!A1:H500", "'Clarifications'!A1:H600"),
+                                ("'Receipts'!A1:J", "'Receipts'!A1:G1000"), ("'Receipts'!A1:J", "'Receipts'!A1:J1"),
+                                ("'Receipts'!A1:J", "'Receipts'!A1:J2000"), ("'Daily Sales'!1:1", "'Daily Sales'!A1:C1")):
+            with self.subTest(answered), self.assertRaises(ledger_sources.SourceError):
+                self.ask(answer((answered, [["x"]])), [asked], grid=grid)
+        with self.assertRaises(ledger_sources.SourceError):      # more rows than the tab has
+            self.ask(answer(("'Receipts'!A1:J", [["x"]] * 3)), ["'Receipts'!A1:J"], grid={"Receipts": (2, 26)})
+        with self.assertRaises(ledger_sources.SourceError):      # two columns of one tab that end in different places
+            self.ask(answer(("'Daily Sales'!A2:A2", [["a"]]), ("'Daily Sales'!B2:B1000", [["b"]])), grid=grid)
 
     def test_google_ways_of_writing_a_range_and_a_truly_empty_range_are_accepted(self):
-        for asked, answered in (("'Receipts'!A1:J", "Receipts!A1:J1000"), ("'Receipts'!A1:J", "Receipts!A1:H50"), ("'Daily Sales'!1:1", "'Daily Sales'!A1:AD1"),
-                                ("'Daily Sales'!1:1", "'Daily Sales'!1:1"), ("'Daily Sales'!A2:A", "'Daily Sales'!A2:A"),
-                                ("'Daily Sales'!A2:A", "'Daily Sales'!A2"), ("'It''s'!A1:C2000", "'It''s'!A1:C40")):
-            with self.subTest(asked):
-                self.assertEqual(self.ask(answer((answered, None)), [asked]), [[]])
-                self.assertEqual(self.ask(answer((answered, [["x"]])), [asked]), [[["x"]]])
+        for asked, answered, size in (("'Receipts'!A1:J", "Receipts!A1:J1000", (1000, 26)), ("'Receipts'!A1:J", "Receipts!A1:H50", (50, 8)),
+                                      ("'Receipts'!A1:J", "Receipts!A1:J", (50, 8)), ("'Daily Sales'!1:1", "'Daily Sales'!A1:AD1", (9, 30)),
+                                      ("'Daily Sales'!1:1", "'Daily Sales'!1:1", (9, 30)), ("'Daily Sales'!A2:A", "'Daily Sales'!A2:A", (9, 30)),
+                                      ("'Daily Sales'!A2:A", "'Daily Sales'!A2", (2, 30)), ("'It''s'!A1:C2000", "'It''s'!A1:C40", (40, 3)),
+                                      ("'It''s'!A1:C2000", "'It''s'!A1:C2000", (40, 3)), ("'It''s'!A1:C2000", "'It''s'!A1:C2000", (9000, 3))):
+            with self.subTest(asked=asked, answered=answered):
+                grid = {asked.split("!")[0][1:-1].replace("''", "'"): size}
+                self.assertEqual(self.ask(answer((answered, None)), [asked], grid=grid), [[]])
+                self.assertEqual(self.ask(answer((answered, [["x"]])), [asked], grid=grid), [[["x"]]])
 
     def test_the_other_pages_on_this_reader_also_get_a_named_failure_and_no_data(self):
         sheet = "s" * 30
         def reader(sheet_id, credentials):
-            def reply(ranges):       # the header is right; the columns are all answered with the first one
+            def reply(ranges):       # the header is right; every other range is cut off after one row
                 if ranges[0].endswith("!1:1"):
                     names = list(incoming.COLUMNS.values())
                     return answer((ranges[0].replace("!1:1", "!A1:Z1"), [names]), sheet=sheet_id)
-                return answer(*[("'Elsewhere'!A2:A50", [["x"]])] * len(ranges), sheet=sheet_id)
-            return google(reply, sheet_id)
+                cut = [f"{r.split(':')[0]}:{r.split(':')[1].rstrip('0123456789')}2" for r in ranges]
+                return answer(*[(r, [["x"]]) for r in cut], sheet=sheet_id)
+            return google(reply, sheet_id, {t.strip("'"): (900, 26) for t in (incoming.TAB, clarifications.TAB)})
         today = NOW.date()
         for cache in (incoming._cache, clarifications._cache):
             cache.clear()

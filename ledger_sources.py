@@ -41,7 +41,8 @@ ERRORS = {**SHEET_ERRORS,
           "sales_layout": "The Daily Sales tab is missing a required ShipSidekick column; nothing was calculated.",
           "sales_unreadable": "The Daily Sales rows could not be worked out; nothing was calculated."}
 _lock = threading.Lock()
-API = "https://sheets.googleapis.com/v4/spreadsheets/{}/values:batchGet"
+WORKBOOK = "https://sheets.googleapis.com/v4/spreadsheets/{}"
+API = WORKBOOK + "/values:batchGet"
 
 
 def column_letter(index: int) -> str:
@@ -139,17 +140,19 @@ def _cells(text: str) -> tuple[str, int, int, float, float]:
             int(last_row) if last_row else float("inf"))
 
 
-def _answers(asked: str, block: dict) -> bool:
-    """Whether a returned block is the range that was asked for. Google writes the range back with the tab's
-    real last row and column, so the end may be nearer than asked, never further; the start must match."""
+def _answers(asked: str, block: dict, sizes: dict[str, tuple[int, int]]) -> bool:
+    """Whether a returned block is all of the range that was asked for. Google may write the end back as it was
+    asked, or as the tab's real last row and column (from `sizes`). Any other end is a cut-off answer."""
     tab, col, row, last_col, last_row = _cells(asked)
     got_tab, got_col, got_row, got_last_col, got_last_row = _cells(block["range"])
+    rows, columns = sizes[tab]
+    real_col, real_row = min(last_col, columns), min(last_row, rows)
     values = block.get("values", [])
     return ((got_tab, got_col, got_row) == (tab, col, row)
-            and col <= got_last_col <= last_col and row <= got_last_row <= last_row
+            and got_last_col in (last_col, real_col) and got_last_row in (last_row, real_row)
             and block.get("majorDimension", "ROWS") == "ROWS"
-            and isinstance(values, list) and len(values) <= got_last_row - row + 1
-            and all(isinstance(line, list) and len(line) <= got_last_col - col + 1 for line in values))
+            and isinstance(values, list) and len(values) <= real_row - row + 1
+            and all(isinstance(line, list) and len(line) <= real_col - col + 1 for line in values))
 
 
 class SheetReader:
@@ -158,31 +161,55 @@ class SheetReader:
         self.session = AuthorizedSession(creds)
         self.sheet_id = sheet_id
 
-    def batch(self, ranges: list[str], optional: bool = False) -> list[list[list]]:
+    def _get(self, url: str, params: list[tuple]):
+        """One read-only request, answered with JSON or a named failure."""
         try:
-            response = self.session.get(API.format(self.sheet_id), timeout=30,
-                                        params=[("ranges", r) for r in ranges] +
-                                               [("valueRenderOption", "FORMATTED_VALUE")])
+            response = self.session.get(url.format(self.sheet_id), timeout=30, params=params)
         except requests.RequestException:
             raise SourceError("unavailable")
-        if response.status_code == 400 and optional:
-            return [None for _ in ranges]  # tab does not exist in this workbook (None, never "empty")
         if response.status_code != 200:
             code = {401: "access_denied", 403: "access_denied", 404: "not_found"}.get(
                 response.status_code,
                 "unavailable" if response.status_code in (429, 500, 502, 503, 504) else "read_failed")
             raise SourceError(code, response.status_code)
         try:
-            body = response.json()
+            return response.json()
+        except ValueError:
+            raise SourceError("read_failed", response.status_code)
+
+    def _tab_sizes(self) -> dict[str, tuple[int, int]]:
+        """Every tab's real rows and columns, read once per reader. A values answer can't show on its own
+        whether a tab ends there or the answer was cut off (issue #111)."""
+        if getattr(self, "_sizes", None) is None:
+            body = self._get(WORKBOOK, [("fields", "spreadsheetId,sheets.properties(title,gridProperties(rowCount,columnCount))")])
+            try:
+                if body["spreadsheetId"] != self.sheet_id:
+                    raise ValueError("another workbook")
+                tabs = [sheet["properties"] for sheet in body["sheets"]]
+                self._sizes = {tab["title"].casefold(): (int(tab["gridProperties"]["rowCount"]),
+                                                         int(tab["gridProperties"]["columnCount"]))
+                               for tab in tabs if "gridProperties" in tab}  # a chart tab has no cells
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise SourceError("read_failed")
+        return self._sizes
+
+    def batch(self, ranges: list[str], optional: bool = False) -> list[list[list]]:
+        sizes = self._tab_sizes()
+        if any(_cells(asked)[0] not in sizes for asked in ranges):
+            if optional:
+                return [None for _ in ranges]  # tab does not exist in this workbook (None, never "empty")
+            raise SourceError("read_failed")
+        body = self._get(API, [("ranges", r) for r in ranges] + [("valueRenderOption", "FORMATTED_VALUE")])
+        try:
             blocks = body["valueRanges"]
-            # Every range must be answered, in order, from this workbook. Google leaves "values" out only
-            # when a range is truly empty.
+            # Every range must be answered in full, in order, from this workbook. Google leaves "values" out
+            # only when a range is truly empty.
             complete = (body["spreadsheetId"] == self.sheet_id and len(blocks) == len(ranges)
-                        and all(_answers(asked, block) for asked, block in zip(ranges, blocks)))
+                        and all(_answers(asked, block, sizes) for asked, block in zip(ranges, blocks)))
         except (ValueError, KeyError, TypeError, AttributeError):
             complete = False
         if not complete:
-            raise SourceError("read_failed", response.status_code)
+            raise SourceError("read_failed")
         return [block.get("values", []) for block in blocks]
 
     def daily_sales(self, numbered: bool = False):
@@ -460,7 +487,11 @@ def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict]
                                  []).append(number)
             # One entry per shipment: a repeated tracking code is compared below instead.
             shipment = text["Tracking Code"] or f"row {number}"
-            orders.setdefault((day, text["Order Name"]), {}).setdefault(shipment, (number, text["Items"]))
+            contents: dict[str, int] = {}
+            for quantity, item in eod.parse_items(text["Items"]):
+                name = " ".join(item.lower().split())
+                contents[name] = contents.get(name, 0) + quantity
+            orders.setdefault((day, text["Order Name"]), {}).setdefault(shipment, (number, tuple(sorted(contents.items()))))
         if text["Tracking Code"]:
             shipments.setdefault(text["Tracking Code"], []).append(
                 (number, day, (day, eod.is_voided(void), text["Order Name"], text["Items"])))
@@ -471,9 +502,13 @@ def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict]
     for (day, what), where in found.items():
         problems.setdefault(day, []).append(f"{named(where)} ({day:%m/%d}): {what}.")
     for (day, _), sent in orders.items():
-        if len(sent) > 1 and len({items for _, items in sent.values()}) == 1:
-            problems.setdefault(day, []).append(f"{named([number for number, _ in sent.values()])} ({day:%m/%d}): one order "
-                                                "with identical shipments; confirm a split shipment or a duplicate.")
+        alike: dict[tuple, list[int]] = {}
+        for number, contents in sent.values():
+            alike.setdefault(contents, []).append(number)
+        for same in alike.values():
+            if len(same) > 1:
+                problems.setdefault(day, []).append(f"{named(same)} ({day:%m/%d}): one order with identical shipments; "
+                                                    "confirm a split shipment or a duplicate.")
     for same in shipments.values():
         if len({content for *_, content in same}) > 1:
             for day in sorted({day for _, day, _ in same}):
