@@ -190,7 +190,7 @@ class CalculateClientTests(unittest.TestCase):
 
     def run_client(self, env, snapshot=None, error=None, sheet_rows=()):
         reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
-        reader.daily_sales = lambda: list(sheet_rows)
+        reader.daily_sales = lambda numbered=False: (list(sheet_rows), list(range(2, len(sheet_rows) + 2)))
         reader.approved_records = lambda wanted: ([], [], [], [])
 
         def snap(client_id, start, organization):

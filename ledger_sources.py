@@ -8,6 +8,7 @@ Private approved baselines can also come from INVENTORY_BASELINES_JSON. Entries 
 "basis": "ESTIMATE" are labelled starting estimates (issue #86 slice E), used only while
 INVENTORY_ESTIMATES_ENABLED=true and never for a SKU that has an approved count.
 INVENTORY_ZERO_DAYS_JSON names days confirmed to have no activity for a client.
+A row that can't be read is named by tab and row and withholds the balance; it is never a zero (issue #111).
 Nothing is ever written back to a Sheet.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +38,8 @@ log = logging.getLogger(__name__)
 CACHE_SECONDS = 120
 _cache = {}
 ERRORS = {**SHEET_ERRORS,
-          "sales_layout": "The Daily Sales tab is missing a required ShipSidekick column; nothing was calculated."}
+          "sales_layout": "The Daily Sales tab is missing a required ShipSidekick column; nothing was calculated.",
+          "sales_unreadable": "The Daily Sales rows could not be worked out; nothing was calculated."}
 _lock = threading.Lock()
 API = "https://sheets.googleapis.com/v4/spreadsheets/{}/values:batchGet"
 
@@ -51,12 +54,12 @@ def column_letter(index: int) -> str:
 
 
 def parse_int(value) -> int | None:
-    text = str(value or "").replace(",", "").strip()
+    text = ("" if value is None else str(value)).replace(",", "").strip()
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
     try:
         return int(float(text))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -122,7 +125,17 @@ class SheetReader:
                 response.status_code,
                 "unavailable" if response.status_code in (429, 500, 502, 503, 504) else "read_failed")
             raise SourceError(code, response.status_code)
-        return [block.get("values", []) for block in response.json().get("valueRanges", [])]
+        try:
+            blocks = response.json()["valueRanges"]
+            # Google leaves "values" out for an empty range, but it always answers every range.
+            values = [block.get("values", []) for block in blocks]
+            complete = len(values) == len(ranges) and all(
+                isinstance(value, list) and all(isinstance(line, list) for line in value) for value in values)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            complete = False
+        if not complete:
+            raise SourceError("read_failed", response.status_code)
+        return values
 
     def daily_sales(self, numbered: bool = False):
         """Non-blank Daily Sales rows. With `numbered`, also each row's physical Sheet row number."""
@@ -174,17 +187,24 @@ def _private_entries(client_id: str) -> dict:
     return json.loads(raw).get(client_id) or {}
 
 
+def _private_counts(client_id: str) -> tuple[dict[str, ledger.Baseline], list[str]]:
+    result, problems = {}, []
+    for sku, item in _private_entries(client_id).items():
+        if isinstance(item, dict) and str(item.get("basis", "APPROVED")).strip().upper() != "APPROVED":
+            continue  # estimates have their own checks
+        item = item if isinstance(item, dict) else {}
+        day, qty, approver = parse_day(item.get("date")), whole_number(item.get("quantity")), _text(item.get("approved_by"))
+        bad = [name for name, ok in (("date", day), ("quantity", qty is not None), ("approved_by", approver)) if not ok]
+        if bad:
+            problems.append(f"The private count for {sku} has no usable {', '.join(bad)}.")
+            continue
+        result[sku] = ledger.Baseline(sku, qty, day, _text(item.get("timing")), approver, "Private approved baseline")
+    return result, problems
+
+
 def private_baselines(client_id: str) -> dict[str, ledger.Baseline]:
     """Approved counts entered in private Render settings (never in Git). Estimate entries are not counts."""
-    result = {}
-    for sku, item in _private_entries(client_id).items():
-        if not isinstance(item, dict) or str(item.get("basis", "APPROVED")).strip().upper() != "APPROVED":
-            continue
-        day, qty = parse_day(item.get("date")), parse_int(item.get("quantity"))
-        if day and qty is not None and item.get("approved_by"):
-            result[sku] = ledger.Baseline(sku, qty, day, item.get("timing", ""), item["approved_by"],
-                                          "Private approved baseline")
-    return result
+    return _private_counts(client_id)[0]
 
 
 def estimates_enabled() -> bool:
@@ -250,7 +270,12 @@ def zero_days(client_id: str) -> tuple[dict[date, str], list[str]]:
     if not raw:
         return {}, []
     days, problems = {}, []
-    for text, who in (json.loads(raw).get(client_id) or {}).items():
+    try:
+        entries = json.loads(raw).get(client_id) or {}
+        entries = entries.items()
+    except (ValueError, AttributeError):
+        return {}, ["The zero-activity day list can't be read; no day in it is used."]
+    for text, who in entries:
         day = parse_day(text)
         if day is None or not _text(who):
             problems.append(f"Zero-activity entry {text!r} is unreadable or names no confirmer; not used.")
@@ -259,16 +284,16 @@ def zero_days(client_id: str) -> tuple[dict[date, str], list[str]]:
     return days, problems
 
 
+WHOLE_NUMBER = re.compile(r"[-+]?(\d{1,3}(,\d{3})+|\d+)(\.0+)?", re.ASCII)
+
+
 def whole_number(value) -> int | None:
-    """A whole quantity (negative allowed for adjustments), or None. '12.7' is never cut to 12."""
-    number = parse_int(value)
-    text = str(value or "").replace(",", "").strip()
+    """A whole quantity (negative allowed for adjustments), or None. '12.7' is never cut to 12 and
+    '1,2' is never read as 12. A real 0 is 0."""
+    text = "" if value is None else str(value).strip()
     if text.startswith("(") and text.endswith(")"):
         text = "-" + text[1:-1]
-    try:
-        return number if number is not None and float(text) == number else None
-    except ValueError:
-        return None
+    return int(text.replace(",", "").split(".")[0]) if WHOLE_NUMBER.fullmatch(text) else None
 
 
 def _problem(tab, record, day_field, qty_field, skus) -> str:
@@ -286,23 +311,36 @@ def _problem(tab, record, day_field, qty_field, skus) -> str:
     return ""
 
 
+def _latest_count(counts: list[ledger.Baseline]) -> ledger.Baseline:
+    """The newest count. On one day a closing count is later than an opening one; a count whose timing is
+    unclear can't be placed, so it is used (and withholds). Counts that disagree are never chosen between."""
+    def moment(count):
+        return count.day, {ledger.BEFORE: 0, ledger.AFTER: 1}.get(count.timing, 2)
+    latest = max(reversed(counts), key=moment)  # of equal moments, the last one listed
+    if any(moment(c) == moment(latest) and c.quantity != latest.quantity for c in counts):
+        latest.conflict = f"Two approved counts for {latest.day} show different quantities."
+    elif latest.source not in ("Manual Counts", "Private approved baseline") and any(
+            c.source == latest.source and (moment(c), c.quantity) != (moment(latest), latest.quantity) for c in counts):
+        latest.conflict = f"Count {latest.source} appears twice with different values."
+    return latest
+
+
 def build_inputs(client_id: str, counts, receipts, adjustments, skus=None):
     """Approved rows become baselines and movements. An approved row that can't be read is never
     dropped silently: it is returned as a problem that holds the client's balances (issue #73)."""
-    baselines = private_baselines(client_id)
-    problems = []
+    private, problems = _private_counts(client_id)
+    found = {sku: [count] for sku, count in private.items()}
     for record in counts:
         problem = _problem("Manual Counts", record, "Count Date", "Count Quantity", skus)
         if problem:
             problems.append(problem)
             continue
-        day, qty = parse_day(record.get("Count Date")), whole_number(record.get("Count Quantity"))
         sku = record.get("SKU", "").strip()
-        current = baselines.get(sku)
-        if current is None or day >= current.day:
-            baselines[sku] = ledger.Baseline(sku, qty, day, count_timing(record.get("Count Type", "")),
-                                             record["Approved By"],
-                                             record.get("Record ID") or "Manual Counts")
+        found.setdefault(sku, []).append(ledger.Baseline(
+            sku, whole_number(record.get("Count Quantity")), parse_day(record.get("Count Date")),
+            count_timing(record.get("Count Type", "")), record["Approved By"],
+            record.get("Record ID") or "Manual Counts"))
+    baselines = {sku: _latest_count(options) for sku, options in found.items()}
     movements = []
     for kind, tab, records, qty_field, day_field, ref_field in (
             ("RECEIPT", "Receipts", receipts, "Quantity", "Receipt Date", "PO / Tracking"),
@@ -316,8 +354,63 @@ def build_inputs(client_id: str, counts, receipts, adjustments, skus=None):
             movements.append(ledger.Movement(record["SKU"].strip(), whole_number(record.get(qty_field)),
                                              parse_day(record.get(day_field)), kind,
                                              record["Approved By"], record.get(ref_field, ""),
-                                             record.get("Record ID", "").strip(), tab))
+                                             record.get("Record ID", "").strip(), tab, record.get("_row")))
     return baselines, movements, problems
+
+
+VOID_ANSWERS = eod.VOID_VALUES | {"no", "false", "0"}
+
+
+def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict], list[int], set, dict, list[str]]:
+    """Which Daily Sales rows can be relied on. Returns the dated rows and their Sheet row numbers (what the
+    EOD engine can read), the days that have a row of this client's own, the problems per day, and the
+    problems that can't be tied to a day. Only row numbers are named, never what a row contains."""
+    dated, dated_numbers, covered, undated = [], [], set(), []
+    found: dict[tuple, list[int]] = {}
+    shipments: dict[str, list[tuple]] = {}
+    for number, row in zip(numbers, rows):
+        text = {name: str(row.get(name) or "").strip() for name in eod.REQUIRED_COLUMNS}
+        if not any(text.values()):
+            continue
+        try:
+            day = eod.parse_created_date(text["Created Date"])
+        except ValueError:
+            undated.append(number)
+            continue
+        dated.append(row)
+        dated_numbers.append(number)
+        store, void = text["Organization"].lower(), text["Voided"].lower()
+        if not store:
+            found.setdefault((day, "Organization is blank"), []).append(number)
+            continue
+        if store != rules.organization.lower():
+            continue  # another store's row: never counted, and no proof of this client's day
+        covered.add(day)
+        if void not in VOID_ANSWERS:
+            found.setdefault((day, "Voided is not Yes or No"), []).append(number)
+        elif not eod.is_voided(void):
+            try:
+                readable = bool(text["Items"]) and not rules.order_usage(text["Items"]).unknown_items
+            except Exception:
+                readable = False
+            if not readable:
+                found.setdefault((day, "an item or its quantity can't be read or matched"), []).append(number)
+        if text["Tracking Code"]:
+            shipments.setdefault(text["Tracking Code"], []).append(
+                (number, day, (day, eod.is_voided(void), text["Order Name"], text["Items"])))
+    problems: dict[date, list[str]] = {}
+
+    def named(numbers):
+        return f"Daily Sales row{'s' if len(numbers) > 1 else ''} {', '.join(map(str, numbers))}"
+    for (day, what), where in found.items():
+        problems.setdefault(day, []).append(f"{named(where)} ({day:%m/%d}): {what}.")
+    for same in shipments.values():
+        if len({content for *_, content in same}) > 1:
+            for day in sorted({day for _, day, _ in same}):
+                problems.setdefault(day, []).append(f"{named([number for number, *_ in same])}: one tracking code with "
+                                                    "different details, so what shipped is unclear.")
+    return (dated, dated_numbers, covered, problems,
+            [f"{named(undated)}: Created Date is blank or can't be read."] if undated else [])
 
 
 def _estimate_view(row) -> dict | None:
@@ -340,6 +433,7 @@ def serialize(result: dict, reports: dict, rules) -> dict:
             "calculated": row.calculated, "usage": row.usage, "receipts": row.receipts,
             "adjustments": row.adjustments, "notes": row.notes, "basis": row.basis,
             "calculated_through": row.calculated_through,
+            "required_through": row.required_through, "proven_through": row.proven_through,
             "baseline": None if row.baseline is None or row.basis == "ESTIMATE" else {
                 "quantity": row.baseline.quantity, "date": row.baseline.day.isoformat(),
                 "timing": row.baseline.timing, "approved_by": row.baseline.approved_by,
@@ -358,9 +452,12 @@ def serialize(result: dict, reports: dict, rules) -> dict:
 
 
 def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
+    now = datetime.now(timezone.utc)  # taken before the read, so "read at" is never later than the data
+    today = now.astimezone(ZoneInfo("America/New_York")).date()
     with _lock:
         cached = _cache.get((client_id, sheet_id))
-        if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
+        # A result is only good for the New York day it was made on: its cutoff moves at midnight.
+        if cached and cached[2] == today and time.monotonic() - cached[0] < CACHE_SECONDS:
             return cached[1]
     rules = client_rules.package(client_id)
     if rules is None:
@@ -369,11 +466,11 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     reader = SheetReader(sheet_id, credentials)
     enabled = estimates_enabled()
     estimates = private_estimates(client_id)
-    zeros, zero_problems = zero_days(client_id) if enabled else ({}, [])
+    zeros, zero_problems = zero_days(client_id)
     counts, receipts, adjustments, tab_problems = reader.approved_records(
         bool(private_baselines(client_id)) or (enabled and bool(estimates)))
     baselines, movements, problems = build_inputs(client_id, counts, receipts, adjustments, skus=set(rules.skus))
-    today = datetime.now(ZoneInfo("America/New_York")).date()
+    covered, sales_problems, undated = None, {}, []
     source = ssk_sales.sales_source(client_id)
     if source == "ssk":
         # Issue #100: usage read-only from ShipSidekick, from the earliest count or estimate it must cover.
@@ -397,17 +494,36 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
                       "covered_from": sales["covered"][0].isoformat() if sales["covered"] else None,
                       "covered_through": sales["covered"][-1].isoformat() if sales["covered"] else None}
     else:
-        reports = eod.build_eod(reader.daily_sales(), rules)
+        rows, numbers = reader.daily_sales(numbered=True)
+        rows, numbers, covered, sales_problems, undated = check_sales(rows, numbers, rules)
+        try:
+            reports = eod.build_eod(rows, rules, numbers)
+        except Exception as error:
+            log.warning("daily sales unreadable client=%s type=%s", client_id, type(error).__name__)
+            raise SourceError("sales_unreadable")
         sales_info = {"source": "sheet"}
     result = serialize(ledger.calculate(client_id, rules, reports, baselines, movements,
-                                        tab_problems + problems + zero_problems, estimates=estimates,
-                                        estimates_enabled=enabled, zero_days=zeros, today=today),
+                                        tab_problems + problems + zero_problems + undated, estimates=estimates,
+                                        estimates_enabled=enabled, zero_days=zeros, today=today,
+                                        covered=covered, sales_problems=sales_problems),
                        reports, rules)
+    result["fetched_at"] = now.isoformat()
+    if result["latest_eod"]:
+        unread = undated + sales_problems.get(max(reports), [])
+        if unread:  # the day's totals leave these rows out
+            result["latest_eod"]["needs_review"] = True
+            result["latest_eod"]["findings"] = unread + result["latest_eod"]["findings"]
     result["estimates_enabled"] = enabled
     result["sales_source"] = sales_info
     with _lock:
-        _cache[(client_id, sheet_id)] = (time.monotonic(), result)
+        _cache[(client_id, sheet_id)] = (time.monotonic(), result, today)
     return result
+
+
+def _failed(result: dict) -> dict:
+    """A client whose sources could not be read has no balance, and nothing about it is proven."""
+    yesterday = datetime.now(ZoneInfo("America/New_York")).date() - timedelta(days=1)
+    return {**result, "status": "INCOMPLETE", "required_through": ledger.end_of_day(yesterday), "proven_through": None}
 
 
 def calculate_clients(client_ids: list[str]) -> list[dict]:
@@ -420,15 +536,17 @@ def calculate_clients(client_ids: list[str]) -> list[dict]:
                    if isinstance(sources.get(cid), str) and SHEET_ID.fullmatch(sources[cid])}
         for cid in client_ids:
             if cid not in futures:
-                out.append({"client_id": cid, "error_code": "not_configured", "error": ERRORS["not_configured"]})
+                out.append(_failed({"client_id": cid, "error_code": "not_configured",
+                                    "error": ERRORS["not_configured"]}))
                 continue
             try:
-                out.append(futures[cid].result())
+                result = futures[cid].result()
+                out.append(_failed(result) if result.get("error_code") else result)
             except SourceError as error:
                 log.warning("ledger source failed client=%s code=%s status=%s", cid, error.code, error.status)
-                out.append({"client_id": cid, "error_code": error.code,
-                            "error": ERRORS.get(error.code, ERRORS["read_failed"])})
+                out.append(_failed({"client_id": cid, "error_code": error.code,
+                                    "error": ERRORS.get(error.code, ERRORS["read_failed"])}))
             except Exception as error:
                 log.warning("ledger failed client=%s type=%s", cid, type(error).__name__)
-                out.append({"client_id": cid, "error_code": "read_failed", "error": ERRORS["read_failed"]})
+                out.append(_failed({"client_id": cid, "error_code": "read_failed", "error": ERRORS["read_failed"]}))
     return out

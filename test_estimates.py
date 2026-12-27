@@ -175,10 +175,10 @@ class EventIdentityTests(unittest.TestCase):
         r = row(None, baselines=base, movements=moves)
         self.assertEqual((r.calculated, r.status), (None, "INCOMPLETE"))
 
-    def test_approved_row_movement_without_record_id_is_counted_with_review(self):
+    def test_approved_row_movement_without_record_id_is_withheld(self):
         base = {"A1": ledger.Baseline("A1", 1000, D, ledger.AFTER, "Approver", "count")}
         r = row(None, baselines=base, movements=[receipt(100, date(2027, 1, 5))])
-        self.assertEqual((r.receipts, r.status), (100, "REVIEW"))
+        self.assertEqual((r.calculated, r.receipts, r.status), (None, None, "INCOMPLETE"))
         self.assertTrue(any("no Record ID" in t for t in r.reasons))
 
 
@@ -281,7 +281,7 @@ class ReaderPathTests(unittest.TestCase):
         sku = client_rules.package("puravita").skus[0]
         report = eod.DayReport(day=today, skus=(sku,))
         reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
-        reader.daily_sales = lambda: []
+        reader.daily_sales = lambda numbered=False: ([], [])
 
         def batch(ranges, optional=False):
             tab = ranges[0].split("'")[1]

@@ -97,7 +97,7 @@ class LedgerTests(unittest.TestCase):
 
     def test_closing_count_excludes_that_days_orders(self):
         row = self.calc(self.base(ledger.AFTER), {date(2026, 9, 3): 50, date(2026, 9, 4): 20})
-        self.assertEqual((row.usage, row.calculated, row.status), (20, 980, "VERIFIED"))
+        self.assertEqual((row.usage, row.calculated, row.status), (20, 980, "REVIEW"))
 
     def test_opening_count_includes_that_days_orders(self):
         row = self.calc(self.base(ledger.BEFORE), {date(2026, 9, 3): 50, date(2026, 9, 4): 20})
@@ -117,9 +117,9 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual((row.calculated, row.status), (-3, "REVIEW"))
 
     def test_receipts_before_the_count_are_not_added_again(self):
-        moves = [ledger.Movement("A1", 500, date(2026, 9, 1), "RECEIPT", "Carlos"),
-                 ledger.Movement("A1", 200, date(2026, 9, 5), "RECEIPT", "Carlos")]
-        row = self.calc(self.base(), {date(2026, 9, 4): 20}, moves)
+        moves = [ledger.Movement("A1", 500, date(2026, 9, 1), "RECEIPT", "Carlos", event_id="R1"),
+                 ledger.Movement("A1", 200, date(2026, 9, 5), "RECEIPT", "Carlos", event_id="R2")]
+        row = self.calc(self.base(), {date(2026, 9, 4): 20, date(2026, 9, 5): 0}, moves)
         self.assertEqual((row.receipts, row.calculated), (200, 1180))
 
     def test_eod_review_blocks_verified(self):
@@ -132,10 +132,10 @@ class LedgerTests(unittest.TestCase):
             status = "PROPOSED"
         self.assertEqual(self.calc(self.base(), {date(2026, 9, 4): 1}, rules=Proposed()).status, "REVIEW")
 
-    def test_baseline_sku_without_mapping_is_flagged(self):
+    def test_baseline_sku_without_mapping_is_withheld(self):
         baselines = {**self.base(), "B2": ledger.Baseline("B2", 5, date(2026, 9, 3), ledger.AFTER, "C", "c")}
         rows = ledger.calculate("x", _Approved(), reports({}), baselines, [])["skus"]
-        self.assertEqual(rows[1].status, "REVIEW")
+        self.assertEqual((rows[1].status, rows[1].calculated), ("INCOMPLETE", None))  # its sales can't be counted
 
 
 class SourceInputTests(unittest.TestCase):
@@ -246,7 +246,7 @@ class MalformedRowTests(unittest.TestCase):
 
     def test_a_problem_holds_every_sku_of_the_client(self):
         reader = MagicMock()
-        reader.daily_sales.return_value = []
+        reader.daily_sales.return_value = ([], [])
         count = {"Count Date": "09/01/2026", "SKU": "MUR001", "Count Quantity": "100", "_row": 2,
                  "Count Type": "PHYSICAL CLOSING COUNT", "Approved By": "Carlos", "Approval Status": "APPROVED"}
         reader.approved_records.return_value = ([count], [self.receipt(6, Quantity="12.7")], [], [])
@@ -258,7 +258,8 @@ class MalformedRowTests(unittest.TestCase):
         ledger_sources._cache.clear()
         self.assertEqual(result["source_errors"], ["Receipts row 6: Quantity '12.7' is not a whole number."])
         mur001 = next(row for row in result["skus"] if row["sku"] == "MUR001")
-        self.assertEqual((mur001["calculated"], mur001["status"]), (100, "REVIEW"))
+        self.assertEqual((mur001["calculated"], mur001["status"]), (None, "INCOMPLETE"))
+        self.assertIn(result["source_errors"][0], mur001["reasons"])
         self.assertFalse([row["sku"] for row in result["skus"] if row["status"] == "VERIFIED"])
 
 
@@ -315,7 +316,7 @@ class MissingTabTests(unittest.TestCase):
 
     def test_missing_receipts_tab_means_no_sku_is_verified(self):
         reader = self.reader(missing={"Receipts"})
-        reader.daily_sales = lambda: []
+        reader.daily_sales = lambda numbered=False: ([], [])
         ledger_sources._cache.clear()
         with patch("ledger_sources.SheetReader", return_value=reader), patch.dict("os.environ", {}, clear=True), \
                 patch("ledger.approval_status", return_value="APPROVED"):
@@ -324,7 +325,8 @@ class MissingTabTests(unittest.TestCase):
         self.assertEqual(result["source_errors"], ["Receipts tab not found; its rows are not counted, "
                                                    "so balances can't be verified."])
         mur001 = next(row for row in result["skus"] if row["sku"] == "MUR001")
-        self.assertEqual((mur001["calculated"], mur001["status"]), (100, "REVIEW"))
+        self.assertEqual((mur001["calculated"], mur001["status"]), (None, "INCOMPLETE"))
+        self.assertIn(result["source_errors"][0], mur001["reasons"])
         self.assertFalse([row["sku"] for row in result["skus"] if row["status"] == "VERIFIED"])
 
 
@@ -362,10 +364,10 @@ class ApprovalRecordTests(unittest.TestCase):
                                      approved_by="Business approver", source="test")}
         return ledger.calculate("client", rules, reports({date(2026, 9, 2): 1}), base, [])
 
-    def test_record_present_can_verify(self):
+    def test_record_present_clears_the_approval_reason_but_never_verifies(self):
         result = self.calc(_Approved())
         self.assertEqual(result["rules_status"], "APPROVED")
-        self.assertEqual(result["skus"][0].status, "VERIFIED")
+        self.assertEqual((result["skus"][0].status, result["skus"][0].reasons), ("REVIEW", [ledger.NOT_RECONCILED]))
 
     def test_missing_record_is_review(self):
         class NoRecord(_Approved):

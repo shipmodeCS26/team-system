@@ -1,0 +1,366 @@
+"""Issue #111 step 1A: a Sheet balance is shown only when every day and input behind it was read.
+Synthetic data only. Each case goes from the Sheet's cells to the served result."""
+import base64
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+import requests
+
+import app as app_module
+import eod
+import evidence
+import ledger_sources
+
+CLIENT, SKU, OTHER = "puravita", "PVT001", "muravai"
+ITEM = "x Magnesium (CAP-MAGNESIUM-360)"
+READER = ledger_sources.SheetReader
+NOW = datetime(2026, 9, 7, 15, 0, tzinfo=timezone.utc)      # Mon Sep 7 in New York: the cutoff is Sep 6
+COUNTS = ["Record ID", "Count Date", "SKU", "Count Quantity", "Count Type", "Approval Status", "Approved By"]
+RECEIPTS = ["Record ID", "Receipt Date", "SKU", "Quantity", "PO / Tracking", "Approval Status", "Approved By"]
+ADJUSTMENTS = ["Record ID", "Effective Date", "SKU", "Quantity Delta", "Approval Status", "Approved By"]
+OK = ("APPROVED", "Approver")
+
+
+def sale(day, qty=1, n=[0], **change):
+    n[0] += 1
+    row = {"Tracking Code": f"T{n[0]}", "Created Date": f"9/{day}/26", "Organization": "PuraVita", "Order Name": f"#{n[0]}",
+           "Tracking Status": "delivered", "Voided": "No", "Mission Num": "M1", "Items": f"{qty}{ITEM}",
+           "Origin Address": "Miami, FL, 33166, US"}
+    return {**row, **change}
+
+
+def count(day=3, qty="100", kind="PHYSICAL CLOSING COUNT", record="C1"):
+    return [record, f"09/{day:02}/2026", SKU, qty, kind, *OK]
+
+
+def receipt(day, qty="50", record="R1"):
+    return [record, f"09/{day:02}/2026", SKU, qty, "PO", *OK]
+
+
+def adjustment(day, qty="-5", record="A1"):
+    return [record, f"09/{day:02}/2026", SKU, qty, *OK]
+
+
+def book(sales=None, counts=None, receipts=(), adjustments=()):
+    """The cells of one workbook, answered the way Google answers a batch read."""
+    sales = [sale(4), sale(5), sale(6)] if sales is None else sales
+    tabs = {"Manual Counts": [COUNTS, *([count()] if counts is None else counts)], "Receipts": [RECEIPTS, *receipts],
+            "Adjustments & Reships": [ADJUSTMENTS, *adjustments]}
+
+    def batch(ranges, optional=False):
+        if ranges == ["'Daily Sales'!1:1"]:
+            return [[list(eod.REQUIRED_COLUMNS)]]
+        if ranges[0].startswith("'Daily Sales'"):
+            return [[[row[name]] if row[name] != "" else [] for row in sales] for name in eod.REQUIRED_COLUMNS]
+        return [tabs[ranges[0].split("'")[1]]]
+    return batch
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        ledger_sources._cache.clear()
+        self.addCleanup(ledger_sources._cache.clear)
+
+    def read(self, call, batches, now=NOW, env=None):
+        """Runs `call` with one made-up workbook per sheet id and a fixed clock."""
+        def reader(sheet_id, credentials):
+            made = READER.__new__(READER)
+            made.batch = batches[sheet_id]
+            return made
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz) if tz else now
+        with patch("ledger_sources.SheetReader", side_effect=reader), patch("ledger_sources.datetime", Clock), \
+                patch("ledger.approval_status", return_value="APPROVED"), patch.dict("os.environ", env or {}, clear=True):
+            return call()
+
+    def client(self, batch=None, now=NOW, env=None, **cells):
+        return self.read(lambda: ledger_sources.calculate_client(CLIENT, "sheet", {}), {"sheet": batch or book(**cells)}, now, env)
+
+    def row(self, **options):
+        return next(r for r in self.client(**options)["skus"] if r["sku"] == SKU)
+
+    def held(self, *words, **options):
+        """The balance is withheld everywhere, and a reason says why."""
+        row = self.row(**options)
+        self.assertEqual([row[k] for k in ("calculated", "usage", "receipts", "adjustments")], [None] * 4, row["reasons"])
+        self.assertEqual(row["status"], "INCOMPLETE")
+        for word in words:
+            self.assertIn(word, " ".join(row["reasons"]))
+        return row
+
+
+class RequiredDayTests(Case):
+    def test_a_complete_range_is_calculated_but_never_verified(self):
+        row = self.row()
+        self.assertEqual((row["calculated"], row["usage"], row["status"]), (97, 3, "REVIEW"))
+        self.assertEqual(row["calculated_through"], {"date": "2026-09-06", "moment": "end of day"})
+        self.assertIn("reconcil", " ".join(row["reasons"]).lower())
+
+    def test_a_missing_day_in_the_middle_withholds(self):
+        row = self.held("09/05", sales=[sale(4), sale(6)])
+        self.assertEqual(row["required_through"], {"date": "2026-09-06", "moment": "end of day"})
+        self.assertEqual(row["proven_through"], {"date": "2026-09-04", "moment": "end of day"})
+
+    def test_a_missing_last_day_withholds(self):
+        row = self.held("09/06", sales=[sale(4), sale(5)])
+        self.assertEqual(row["proven_through"]["date"], "2026-09-05")
+
+    def test_nothing_proven_after_the_count_is_unknown(self):
+        self.assertIsNone(self.held("09/04", sales=[sale(5), sale(6)])["proven_through"])
+
+    def test_count_timing_decides_whether_the_count_day_is_needed(self):
+        opening = [count(kind="PHYSICAL OPENING COUNT")]
+        self.held("09/03", counts=opening)
+        ledger_sources._cache.clear()
+        row = self.row(counts=opening, sales=[sale(3, 10), sale(4), sale(5), sale(6)])
+        self.assertEqual(row["calculated"], 87)
+        ledger_sources._cache.clear()
+        row = self.row(sales=[sale(3, 10), sale(4), sale(5), sale(6)])      # a closing count already has Sep 3
+        self.assertEqual(row["calculated"], 97)
+
+    def test_todays_and_future_activity_never_leaks_into_yesterdays_balance(self):
+        row = self.row(sales=[sale(4), sale(5), sale(6), sale(7, 40), sale(9, 40)], receipts=[receipt(7), receipt(6, "20", "R2")],
+                       adjustments=[adjustment(8)])
+        self.assertEqual((row["usage"], row["receipts"], row["adjustments"], row["calculated"]), (3, 20, 0, 117))
+
+    def test_a_count_with_no_full_day_after_it_stands_as_counted(self):
+        for day, kind in ((6, "PHYSICAL CLOSING COUNT"), (7, "PHYSICAL OPENING COUNT"), (7, "PHYSICAL CLOSING COUNT")):
+            with self.subTest(day=day, kind=kind):
+                ledger_sources._cache.clear()
+                row = self.row(counts=[count(day, kind=kind)], sales=[sale(7, 40)], receipts=[receipt(7)])
+                self.assertEqual((row["calculated"], row["usage"], row["receipts"]), (100, 0, 0))
+                self.assertEqual(row["calculated_through"], {"date": f"2026-09-0{day}", "moment": "as counted"})
+
+    def test_a_future_count_withholds(self):
+        self.held("future", counts=[count(9)])
+
+    def test_the_cutoff_follows_new_york_through_the_clock_change(self):
+        sales = [sale(1, **{"Created Date": f"{m}/{d}/26"}) for m, d in ((10, 31), (11, 1))]
+        counts = [["C1", "10/30/2026", SKU, "100", "PHYSICAL CLOSING COUNT", *OK]]
+        for now, last in ((datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc), "2026-10-31"),    # 1:30 AM, before the change
+                          (datetime(2026, 11, 2, 4, 30, tzinfo=timezone.utc), "2026-10-31"),    # 11:30 PM, after it
+                          (datetime(2026, 11, 2, 5, 30, tzinfo=timezone.utc), "2026-11-01")):   # past midnight
+            with self.subTest(now):
+                ledger_sources._cache.clear()
+                self.assertEqual(self.row(now=now, sales=sales, counts=counts)["calculated_through"]["date"], last)
+
+    def test_a_sku_not_sold_on_a_read_day_is_a_real_zero(self):
+        voided = [sale(d, 9, Voided="Yes") for d in (4, 5, 6)]
+        row = self.row(sales=voided)
+        self.assertEqual((row["usage"], row["calculated"]), (0, 100))
+
+    def test_a_day_with_only_another_stores_rows_is_not_covered(self):
+        self.held("09/05", sales=[sale(4), sale(5, Organization="Other Store"), sale(6)])
+
+
+class ZeroDayTests(Case):
+    GAP = {"sales": [sale(4), sale(6)]}
+
+    def env(self, days, client=CLIENT):
+        return {"INVENTORY_ZERO_DAYS_JSON": json.dumps({client: days})}
+
+    def test_a_named_zero_day_counts_while_estimates_are_off(self):
+        self.assertEqual(self.row(env=self.env({"2026-09-05": "Confirmer"}), **self.GAP)["calculated"], 98)
+
+    def test_an_unnamed_unreadable_or_other_clients_entry_does_not(self):
+        for env in (self.env({"2026-09-05": ""}), self.env({"someday": "Confirmer"}), self.env({"2026-09-05": "C"}, OTHER),
+                    self.env(["2026-09-05"]), {"INVENTORY_ZERO_DAYS_JSON": "not json"}):
+            with self.subTest(env):
+                ledger_sources._cache.clear()
+                self.held(env=env, **self.GAP)
+
+    def test_an_unreadable_zero_day_list_is_named(self):
+        self.held("zero-activity day list", env={"INVENTORY_ZERO_DAYS_JSON": "not json"})
+
+    def test_a_zero_day_that_has_orders_is_a_contradiction(self):
+        self.held("09/05", "zero", env=self.env({"2026-09-05": "Confirmer"}))
+
+    def test_a_zero_day_never_hides_an_unreadable_row(self):
+        self.held("row 3", env=self.env({"2026-09-05": "Confirmer"}), sales=[sale(4), sale(5, Items=""), sale(6)])
+
+
+class UnreadableRowTests(Case):
+    def test_each_unreadable_sales_row_withholds_and_is_named_by_its_sheet_row(self):
+        blank = {name: "" for name in eod.REQUIRED_COLUMNS}
+        for change in ({"Items": ""}, {"Items": "#REF!"}, {"Items": "two" + ITEM}, {"Items": "1x Mystery (NOPE-1)"},
+                       {"Organization": ""}, {"Voided": "maybe"}, {"Created Date": ""}, {"Created Date": "soon"}):
+            with self.subTest(change):
+                ledger_sources._cache.clear()
+                self.held("Daily Sales", "row 4", sales=[sale(4), blank, sale(5, **change), sale(5), sale(6)])
+
+    def test_an_unreadable_row_before_the_count_does_not_matter(self):
+        self.assertEqual(self.row(sales=[sale(1, Items=""), sale(4), sale(5), sale(6)])["calculated"], 97)
+
+    def test_one_tracking_code_with_two_different_contents_withholds(self):
+        two = [sale(5, 1, **{"Tracking Code": "SAME"}), sale(5, 6, **{"Tracking Code": "SAME"})]
+        self.held("tracking", sales=[sale(4), *two, sale(6)])
+
+    def test_unreadable_quantities_withhold_and_name_the_tab_and_row(self):
+        for bad in ("", "abc", "12.7", "nan", "inf", "1e999", "1,2", "TRUE"):
+            for tab, cells in (("Manual Counts row 2", {"counts": [count(qty=bad)]}),
+                               ("Receipts row 2", {"receipts": [receipt(5, bad)]}),
+                               ("Adjustments & Reships row 2", {"adjustments": [adjustment(5, bad)]})):
+                with self.subTest(bad=bad, tab=tab):
+                    ledger_sources._cache.clear()
+                    out = self.client(**cells)
+                    self.assertIn(tab, " ".join(out["source_errors"]))
+                    self.assertEqual({r["calculated"] for r in out["skus"]}, {None})
+
+    def test_the_latest_day_card_says_when_a_row_was_left_out(self):
+        for bad in (sale(6, Items=""), sale(6, **{"Created Date": "soon"})):
+            ledger_sources._cache.clear()
+            latest = self.client(sales=[sale(4), sale(5), sale(6), bad])["latest_eod"]
+            self.assertTrue(latest["needs_review"])
+            self.assertIn("row 5", latest["findings"][0])
+
+    def test_a_real_zero_is_kept(self):
+        self.assertEqual([ledger_sources.whole_number(v) for v in (0, "0", "0.0", "(5)", "1,200", 7)], [0, 0, 0, -5, 1200, 7])
+        self.assertEqual(self.row(counts=[count(qty="0")], receipts=[receipt(5, "10")])["calculated"], 7)
+
+    def test_the_shared_number_reader_keeps_zero_and_survives_nonfinite_text(self):
+        self.assertEqual([ledger_sources.parse_int(v) for v in (0, "0", None, "", "inf", "1e999", "nan")],
+                         [0, 0, None, None, None, None, None])
+
+    def test_a_count_for_a_product_without_a_mapping_withholds_even_when_every_day_was_read(self):
+        env = {"INVENTORY_BASELINES_JSON": json.dumps({CLIENT: {"XX999": {
+            "quantity": 5, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Approver"}}})}
+        rows = {r["sku"]: r["calculated"] for r in self.client(env=env)["skus"]}
+        self.assertEqual((rows["XX999"], rows[SKU]), (None, 97))
+
+    def test_a_missing_tab_withholds(self):
+        cells = book()
+        self.held("Receipts tab not found",
+                  batch=lambda ranges, optional=False: [None] if ranges[0].startswith("'Receipts'") else cells(ranges, optional))
+
+
+class CountAndMovementTests(Case):
+    def test_two_different_counts_for_one_moment_are_not_chosen_between(self):
+        self.held("count", counts=[count(qty="100"), count(qty="90", record="C2")])
+
+    def test_the_same_count_twice_or_an_opening_then_closing_count_is_clear(self):
+        self.assertEqual(self.row(counts=[count(), count(record="C2")])["calculated"], 97)
+        for counts in ([count(kind="PHYSICAL OPENING COUNT", qty="120"), count(record="C2")],
+                       [count(record="C2"), count(kind="PHYSICAL OPENING COUNT", qty="120")]):
+            ledger_sources._cache.clear()
+            self.assertEqual(self.row(counts=counts)["calculated"], 97)
+
+    def test_one_record_id_with_two_counts_withholds(self):
+        self.held("C1", counts=[count(2, "90"), count(3, "100")])
+
+    def test_a_newer_count_settles_an_older_conflict(self):
+        self.assertEqual(self.row(counts=[count(1, "90"), count(1, "80", record="C2"), count(3, record="C3")])["calculated"], 97)
+
+    def test_a_movement_without_an_id_withholds_only_when_it_is_used(self):
+        self.held("Receipts row 2", "Record ID", receipts=[receipt(5, record="")])
+        ledger_sources._cache.clear()
+        self.held("Adjustments & Reships row 2", adjustments=[adjustment(5, record="")])
+        for day in (2, 7):
+            ledger_sources._cache.clear()
+            self.assertEqual(self.row(receipts=[receipt(day, record="")])["calculated"], 97)
+
+    def test_one_id_with_two_quantities_withholds_and_an_exact_repeat_counts_once(self):
+        self.held("R1", receipts=[receipt(5, "50"), receipt(5, "60")])
+        ledger_sources._cache.clear()
+        self.assertEqual(self.row(receipts=[receipt(5), receipt(5)])["calculated"], 147)
+
+    def test_private_counts_are_checked_too(self):
+        def env(**change):
+            entry = {"quantity": 100, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Approver", **change}
+            return {"INVENTORY_BASELINES_JSON": json.dumps({CLIENT: {SKU: entry}})}
+        self.assertEqual(self.row(counts=[], env=env())["calculated"], 97)
+        ledger_sources._cache.clear()
+        self.assertEqual(self.row(counts=[], env=env(quantity=0), receipts=[receipt(5, "10")])["calculated"], 7)
+        for change in ({"quantity": 12.7}, {"quantity": None}, {"date": "soon"}, {"approved_by": ""}):
+            with self.subTest(change):
+                ledger_sources._cache.clear()
+                self.held("private", counts=[], env=env(**change))
+        ledger_sources._cache.clear()
+        self.held("count", env=env(quantity=90))        # the Sheet says 100 for the same moment
+
+
+class FailureTests(Case):
+    def clients(self, **readers):
+        ids = {client: client.ljust(30, "x") for client in readers}
+        with patch("ledger_sources.source_config", return_value=(ids, {})):
+            out = self.read(lambda: ledger_sources.calculate_clients(list(readers)), {ids[c]: b for c, b in readers.items()})
+        return {c["client_id"]: c for c in out}
+
+    def broken(self, *_, **__):
+        raise ledger_sources.SourceError("unavailable")
+
+    def test_a_failed_read_never_brings_back_the_old_number(self):
+        good = self.clients(puravita=book())[CLIENT]
+        self.assertEqual(good["skus"][0]["calculated"], 97)
+        later = ledger_sources.time.monotonic() + 300
+        with patch("ledger_sources.time.monotonic", return_value=later):
+            bad = self.clients(puravita=self.broken)[CLIENT]
+        self.assertEqual((bad["error_code"], bad["status"], bad["proven_through"]), ("unavailable", "INCOMPLETE", None))
+        self.assertNotIn("97", json.dumps(bad))
+
+    def test_sales_that_break_the_eod_engine_are_a_named_failure(self):
+        with patch("ledger_sources.eod.build_eod", side_effect=RuntimeError("boom")):
+            out = self.clients(puravita=book())[CLIENT]
+        self.assertEqual((out["error_code"], out["status"]), ("sales_unreadable", "INCOMPLETE"))
+
+    def test_one_clients_failure_leaves_the_other_alone(self):
+        out = self.clients(muravai=self.broken, puravita=book())
+        self.assertEqual((out[OTHER]["error_code"], out[CLIENT]["skus"][0]["calculated"]), ("unavailable", 97))
+
+    def test_a_result_from_before_midnight_is_not_reused(self):
+        late = datetime(2026, 9, 8, 3, 59, tzinfo=timezone.utc)      # 11:59 PM Sep 7
+        self.assertEqual(self.row(now=late)["calculated"], 97)
+        self.held("09/07", now=late + timedelta(minutes=2))
+
+    def test_a_partial_or_unreadable_answer_from_google_is_a_named_failure(self):
+        class Answer:
+            status_code = 200
+
+            def __init__(self, body):
+                self.body = body
+
+            def json(self):
+                if self.body is None:
+                    raise requests.exceptions.JSONDecodeError("x", "", 0)
+                return self.body
+        for body in (None, [], {}, {"valueRanges": [{"values": [["a"]]}]}, {"valueRanges": [None, None]}):
+            reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
+            reader.sheet_id, reader.session = "sheet", type("S", (), {"get": lambda *a, **k: Answer(body)})()
+            with self.subTest(body=body), self.assertRaises(ledger_sources.SourceError):
+                reader.batch(["'Daily Sales'!A2:A", "'Daily Sales'!B2:B"])
+
+
+class ServedResultTests(Case):
+    ENV = {"INVENTORY_SHEETS_ENABLED": "true", "INVENTORY_SHEETS_JSON": "{}", "INVENTORY_SERVICE_ACCOUNT_JSON": "{}",
+           "INVENTORY_LEDGER_ENABLED": "true", "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD": "pw", "SECRET_KEY": "s"}
+    AUTH = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
+
+    def get(self, path, result):
+        with patch.dict("os.environ", self.ENV, clear=True), patch("app.calculate_clients", return_value=[result]), \
+                patch("app.read_dashboards", return_value=[{"id": CLIENT, "error": "off", "error_code": "x"}]), \
+                patch("app.read_incoming", return_value=[{"id": CLIENT, "error": "off", "error_code": "x"}]):
+            return app_module.app.test_client().get(path, headers=self.AUTH, base_url="https://localhost").get_json()
+
+    def test_the_api_and_the_evidence_view_say_null_with_reasons_and_dates(self):
+        result = self.client(sales=[sale(4), sale(6)])
+        served = self.get(f"/api/inventory/calculated?client_id={CLIENT}", result)["clients"][0]["skus"][0]
+        self.assertEqual((served["calculated"], served["usage"], served["status"]), (None, None, "INCOMPLETE"))
+        view = self.get(f"/api/inventory/evidence?client_id={CLIENT}", result)["skus"][0]["calculated"]
+        self.assertEqual((view["value"], view["ledger_status"]), (None, "INCOMPLETE"))
+        self.assertEqual((view["required_through"]["date"], view["proven_through"]["date"]), ("2026-09-06", "2026-09-04"))
+        self.assertIn("09/05", " ".join(view["reasons"]))
+
+    def test_a_whole_source_failure_stays_null_and_incomplete_in_the_evidence_view(self):
+        failed = {"client_id": CLIENT, "error_code": "unavailable", "error": "Google did not answer.", "status": "INCOMPLETE",
+                  "required_through": {"date": "2026-09-06", "moment": "end of day"}, "proven_through": None}
+        view = evidence.combine(CLIENT, [SKU], {}, None, None, "off", failed, None)["skus"][0]["calculated"]
+        self.assertEqual((view["value"], view["ledger_status"], view["proven_through"]), (None, "INCOMPLETE", None))
+        self.assertIn("Google did not answer.", view["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
