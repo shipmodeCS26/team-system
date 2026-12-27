@@ -151,3 +151,16 @@ test("the evidence view shows a dash and the proven day for a withheld balance",
   assert.ok(/<td>—<small>/.test(html) && html.includes("2026-09-04") && html.includes("2026-09-06"), html);
   assert.ok(!html.includes("2026-09-07"), "the newest sales day must not look like the covered day");
 });
+
+test("the evidence view keeps the needed and proven days when a whole source failed", async () => {
+  const off = { state: "UNAVAILABLE", reason: "off" };
+  const calculated = { ...off, reason: "Google did not answer.", value: null, ledger_status: "INCOMPLETE", required_through: through("2026-09-06"), proven_through: null };
+  const row = { sku: "S1", label: "", sheet: off, ssk: off, issues: [], count_known: false, incoming_note: "", physical_on_hand: { reason: "" }, calculated };
+  const { context, cells } = page(["loadEvidence"], { state: { client: "c" }, api: async () => ({ skus: [row], sources: {} }) });
+  await context.loadEvidence();
+  const cell = cells["evidence-rows"].innerHTML.split("<td>")[5];
+  for (const text of ["—", "Incomplete", "Google did not answer.", "needed through 2026-09-06 (end of day)", "proven through unknown"]) assert.ok(cell.includes(text), text + " in " + cell);
+  calculated.required_through = null;      // ledger not connected at all: nothing invented, nothing "undefined"
+  await context.loadEvidence();
+  assert.ok(!/undefined|null|through/.test(cells["evidence-rows"].innerHTML.split("<td>")[5]));
+});

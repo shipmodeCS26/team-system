@@ -9,8 +9,11 @@ from unittest.mock import patch
 import requests
 
 import app as app_module
+import clarifications
+import client_rules
 import eod
 import evidence
+import incoming
 import ledger_sources
 
 CLIENT, SKU, OTHER = "puravita", "PVT001", "muravai"
@@ -56,6 +59,29 @@ def book(sales=None, counts=None, receipts=(), adjustments=()):
             return [[[row[name]] if row[name] != "" else [] for row in sales] for name in eod.REQUIRED_COLUMNS]
         return [tabs[ranges[0].split("'")[1]]]
     return batch
+
+
+def answer(*blocks, sheet="sheet"):
+    """Google's batchGet reply. An empty range has no "values" key."""
+    ranges = [{k: v for k, v in (("range", name), ("majorDimension", "ROWS"), ("values", cells)) if v is not None} for name, cells in blocks]
+    return {**({"spreadsheetId": sheet} if sheet else {}), "valueRanges": ranges}
+
+
+def google(body, sheet_id="sheet"):
+    """A real reader whose session returns `body` (or body(ranges)); None is an answer that isn't JSON."""
+    class Answer:
+        status_code = 200
+
+        def __init__(self, params):
+            self.body = body([v for k, v in params if k == "ranges"]) if callable(body) else body
+
+        def json(self):
+            if self.body is None:
+                raise requests.exceptions.JSONDecodeError("x", "", 0)
+            return self.body
+    reader = READER.__new__(READER)
+    reader.sheet_id, reader.session = sheet_id, type("Session", (), {"get": lambda self, url, timeout, params: Answer(params)})()
+    return reader
 
 
 class Case(unittest.TestCase):
@@ -157,6 +183,10 @@ class RequiredDayTests(Case):
     def test_a_day_with_only_another_stores_rows_is_not_covered(self):
         self.held("09/05", sales=[sale(4), sale(5, Organization="Other Store"), sale(6)])
 
+    def test_another_stores_row_on_a_required_day_withholds_even_next_to_a_good_row(self):
+        row = self.held("row 4", "another store", sales=[sale(4), sale(5), sale(5, Organization="Other Store"), sale(6)])
+        self.assertEqual(row["proven_through"]["date"], "2026-09-04")
+
 
 class ZeroDayTests(Case):
     GAP = {"sales": [sale(4), sale(6)]}
@@ -187,11 +217,51 @@ class ZeroDayTests(Case):
 class UnreadableRowTests(Case):
     def test_each_unreadable_sales_row_withholds_and_is_named_by_its_sheet_row(self):
         blank = {name: "" for name in eod.REQUIRED_COLUMNS}
-        for change in ({"Items": ""}, {"Items": "#REF!"}, {"Items": "two" + ITEM}, {"Items": "1x Mystery (NOPE-1)"},
+        for change in ({"Items": ""}, {"Items": ";"}, {"Items": " ; ;"}, {"Items": "0" + ITEM}, {"Items": "#REF!"}, {"Items": "two" + ITEM}, {"Items": "1x Mystery (NOPE-1)"},
                        {"Organization": ""}, {"Voided": "maybe"}, {"Created Date": ""}, {"Created Date": "soon"}):
             with self.subTest(change):
                 ledger_sources._cache.clear()
                 self.held("Daily Sales", "row 4", sales=[sale(4), blank, sale(5, **change), sale(5), sale(6)])
+
+    def test_an_unreadable_row_never_stands_in_for_a_confirmed_zero_day(self):
+        env = {"INVENTORY_ZERO_DAYS_JSON": json.dumps({CLIENT: {"2026-09-05": "Confirmer"}})}
+        for change in ({"Items": ";"}, {"Organization": "Other Store"}, {"Voided": ""}):
+            with self.subTest(change):
+                ledger_sources._cache.clear()
+                self.held("row 3", env=env, sales=[sale(4), sale(5, **change), sale(6)])
+
+    def muravai(self, items):
+        rows = [sale(d, Organization="Muravai", Items="1x Replacement Filters") for d in (4, 5, 6)]
+        rows[1]["Items"] = items
+        counts = [["C1", "09/03/2026", "MUR001", "100", "PHYSICAL CLOSING COUNT", *OK]]
+        ledger_sources._cache.clear()
+        out = self.read(lambda: ledger_sources.calculate_client(OTHER, "sheet", {}), {"sheet": book(sales=rows, counts=counts)})
+        return next(r for r in out["skus"] if r["sku"] == "MUR001")
+
+    def test_a_kit_the_eod_rules_call_ambiguous_withholds(self):
+        for items in ("1x Connector Kit; 1x Teflon Tape", "2x Teflon Tape; 1x Shower Hose; 1x Shower Connector"):
+            with self.subTest(items):
+                self.assertTrue(client_rules.package(OTHER).order_usage(items).flags)     # the existing rule says so
+                row = self.muravai(items)
+                self.assertEqual((row["calculated"], row["status"]), (None, "INCOMPLETE"))
+                self.assertIn("Daily Sales row 3 (09/05)", " ".join(row["reasons"]))
+        self.assertEqual(self.muravai("1x Teflon Tape; 1x Shower Hose; 1x Shower Connector")["calculated"], 98)
+
+    def test_one_order_with_two_identical_shipments_withholds_until_it_is_confirmed(self):
+        twice = [sale(5, 2, **{"Order Name": "#SAME"}), sale(5, 2, **{"Order Name": "#SAME"})]
+        rules = client_rules.package(CLIENT)
+        self.assertTrue(eod.build_eod(twice, rules)[eod.parse_created_date("9/5/26")].flags)    # the existing rule says so
+        self.held("rows 3, 4", "duplicate", sales=[sale(4), *twice, sale(6)])
+        ledger_sources._cache.clear()
+        split = [sale(5, 2, **{"Order Name": "#SAME"}), sale(5, 3, **{"Order Name": "#SAME"})]
+        self.assertEqual(self.row(sales=[sale(4), *split, sale(6)])["calculated"], 93)
+
+    def test_an_exact_repeat_and_a_different_origin_are_notes_and_still_calculate(self):
+        repeat = sale(5)
+        self.assertEqual(self.row(sales=[sale(4), repeat, dict(repeat), sale(6)])["calculated"], 97)
+        ledger_sources._cache.clear()
+        elsewhere = sale(5, **{"Origin Address": "Reno, NV, US"})
+        self.assertEqual(self.row(sales=[sale(4), sale(5), elsewhere, sale(6)])["calculated"], 96)
 
     def test_an_unreadable_row_before_the_count_does_not_matter(self):
         self.assertEqual(self.row(sales=[sale(1, Items=""), sale(4), sale(5), sale(6)])["calculated"], 97)
@@ -217,6 +287,9 @@ class UnreadableRowTests(Case):
             latest = self.client(sales=[sale(4), sale(5), sale(6), bad])["latest_eod"]
             self.assertTrue(latest["needs_review"])
             self.assertIn("row 5", latest["findings"][0])
+            self.assertIn("not final", latest["audit"])
+        ledger_sources._cache.clear()
+        self.assertNotIn("not final", self.client()["latest_eod"]["audit"])
 
     def test_a_real_zero_is_kept(self):
         self.assertEqual([ledger_sources.whole_number(v) for v in (0, "0", "0.0", "(5)", "1,200", 7)], [0, 0, 0, -5, 1200, 7])
@@ -239,6 +312,33 @@ class UnreadableRowTests(Case):
 
 
 class CountAndMovementTests(Case):
+    def test_a_count_type_that_says_both_or_neither_withholds(self):
+        for kind in ("COUNT BEFORE / AFTER PROCESSING", "OPENING AND CLOSING", "CLOSING COUNT BEFORE PROCESSING", "SPOT CHECK", ""):
+            with self.subTest(kind):
+                ledger_sources._cache.clear()
+                self.held("unclear", counts=[count(kind=kind)])
+
+    def test_a_row_marked_approved_without_its_evidence_withholds_and_is_named(self):
+        tabs = (("Manual Counts row 3", "counts", lambda s, who: [count(), [*count(record="C2")[:5], s, who]]),
+                ("Receipts row 2", "receipts", lambda s, who: [[*receipt(5)[:5], s, who]]),
+                ("Adjustments & Reships row 2", "adjustments", lambda s, who: [[*adjustment(5)[:4], s, who]]))
+        for name, key, rows in tabs:
+            for status, who in (("APPROVED", ""), ("approved", " "), ("", "Approver"), ("APPROVED?", "Approver")):
+                with self.subTest(tab=name, status=status, who=who):
+                    ledger_sources._cache.clear()
+                    self.held(name, **{key: rows(status, who)})
+            for status, who in (("DRAFT", ""), ("PENDING", "Approver"), ("NOT APPROVED", "Approver"), ("REJECTED", "Approver"), ("", "")):
+                with self.subTest(tab=name, status=status, who=who):
+                    ledger_sources._cache.clear()
+                    self.assertEqual(self.row(**{key: rows(status, who)})["calculated"], 97)
+
+    def test_a_negative_receipt_or_count_withholds_but_a_negative_adjustment_is_allowed(self):
+        self.held("Receipts row 2", "below zero", receipts=[receipt(5, "-50")])
+        ledger_sources._cache.clear()
+        self.held("Manual Counts row 2", "below zero", counts=[count(qty="(5)")])
+        ledger_sources._cache.clear()
+        self.assertEqual(self.row(adjustments=[adjustment(5, "-50")], receipts=[receipt(5, "0")])["calculated"], 47)
+
     def test_two_different_counts_for_one_moment_are_not_chosen_between(self):
         self.held("count", counts=[count(qty="100"), count(qty="90", record="C2")])
 
@@ -275,7 +375,7 @@ class CountAndMovementTests(Case):
         self.assertEqual(self.row(counts=[], env=env())["calculated"], 97)
         ledger_sources._cache.clear()
         self.assertEqual(self.row(counts=[], env=env(quantity=0), receipts=[receipt(5, "10")])["calculated"], 7)
-        for change in ({"quantity": 12.7}, {"quantity": None}, {"date": "soon"}, {"approved_by": ""}):
+        for change in ({"quantity": 12.7}, {"quantity": None}, {"quantity": -5}, {"date": "soon"}, {"approved_by": ""}):
             with self.subTest(change):
                 ledger_sources._cache.clear()
                 self.held("private", counts=[], env=env(**change))
@@ -316,22 +416,60 @@ class FailureTests(Case):
         self.assertEqual(self.row(now=late)["calculated"], 97)
         self.held("09/07", now=late + timedelta(minutes=2))
 
+    def ask(self, body, ranges=("'Daily Sales'!A2:A", "'Daily Sales'!B2:B")):
+        return google(body).batch(list(ranges))
+
     def test_a_partial_or_unreadable_answer_from_google_is_a_named_failure(self):
-        class Answer:
-            status_code = 200
-
-            def __init__(self, body):
-                self.body = body
-
-            def json(self):
-                if self.body is None:
-                    raise requests.exceptions.JSONDecodeError("x", "", 0)
-                return self.body
-        for body in (None, [], {}, {"valueRanges": [{"values": [["a"]]}]}, {"valueRanges": [None, None]}):
-            reader = ledger_sources.SheetReader.__new__(ledger_sources.SheetReader)
-            reader.sheet_id, reader.session = "sheet", type("S", (), {"get": lambda *a, **k: Answer(body)})()
+        for body in (None, [], {}, answer(("'Daily Sales'!A2:A9", [["a"]])), {"spreadsheetId": "sheet", "valueRanges": [None, None]}):
             with self.subTest(body=body), self.assertRaises(ledger_sources.SourceError):
-                reader.batch(["'Daily Sales'!A2:A", "'Daily Sales'!B2:B"])
+                self.ask(body)
+
+    def test_an_answer_for_other_cells_or_another_workbook_is_refused(self):
+        a, b = ("'Daily Sales'!A2:A1000", [["a"]]), ("'Daily Sales'!B2:B1000", [["b"]])
+        self.assertEqual(self.ask(answer(a, b)), [[["a"]], [["b"]]])
+        for name, body in {"same column twice": answer(a, a), "swapped": answer(b, a), "one missing": answer(a),
+                           "another workbook": answer(a, b, sheet="other"), "no workbook": answer(a, b, sheet=None),
+                           "another tab": answer(a, ("Receipts!B2:B1000", [["b"]])), "wider": answer(a, ("'Daily Sales'!B2:C1000", [["b"]])),
+                           "starts a column early": answer(a, ("'Daily Sales'!A2:B1000", [["b"]])),
+                           "a row wider than its range": answer(a, ("'Daily Sales'!B2:B1000", [["b", "c"]])),
+                           "starts lower": answer(a, ("'Daily Sales'!B3:B1000", [["b"]])), "no range": answer(a, (None, [["b"]])),
+                           "columns first": {**answer(a, b), "valueRanges": [{**r, "majorDimension": "COLUMNS"} for r in answer(a, b)["valueRanges"]]},
+                           "more than the range": answer(a, ("'Daily Sales'!B2:B3", [["b"], ["b"], ["b"]]))}.items():
+            with self.subTest(name), self.assertRaises(ledger_sources.SourceError):
+                self.ask(body)
+
+    def test_an_answer_that_runs_past_the_last_row_asked_for_is_refused(self):
+        with self.assertRaises(ledger_sources.SourceError):
+            self.ask(answer(("Questions!A1:C3000", [["x"]])), ["'Questions'!A1:C2000"])
+
+    def test_google_ways_of_writing_a_range_and_a_truly_empty_range_are_accepted(self):
+        for asked, answered in (("'Receipts'!A1:J", "Receipts!A1:J1000"), ("'Receipts'!A1:J", "Receipts!A1:H50"), ("'Daily Sales'!1:1", "'Daily Sales'!A1:AD1"),
+                                ("'Daily Sales'!1:1", "'Daily Sales'!1:1"), ("'Daily Sales'!A2:A", "'Daily Sales'!A2:A"),
+                                ("'Daily Sales'!A2:A", "'Daily Sales'!A2"), ("'It''s'!A1:C2000", "'It''s'!A1:C40")):
+            with self.subTest(asked):
+                self.assertEqual(self.ask(answer((answered, None)), [asked]), [[]])
+                self.assertEqual(self.ask(answer((answered, [["x"]])), [asked]), [[["x"]]])
+
+    def test_the_other_pages_on_this_reader_also_get_a_named_failure_and_no_data(self):
+        sheet = "s" * 30
+        def reader(sheet_id, credentials):
+            def reply(ranges):       # the header is right; the columns are all answered with the first one
+                if ranges[0].endswith("!1:1"):
+                    names = list(incoming.COLUMNS.values())
+                    return answer((ranges[0].replace("!1:1", "!A1:Z1"), [names]), sheet=sheet_id)
+                return answer(*[("'Elsewhere'!A2:A50", [["x"]])] * len(ranges), sheet=sheet_id)
+            return google(reply, sheet_id)
+        today = NOW.date()
+        for cache in (incoming._cache, clarifications._cache):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        with patch("incoming.SheetReader", side_effect=reader), patch("incoming.source_config", return_value=({CLIENT: sheet}, {})):
+            out = incoming.read_incoming([CLIENT], today)[0]
+        self.assertEqual((out["error_code"], "shipments" in out), ("read_failed", False))
+        with patch("clarifications.SheetReader", side_effect=reader), patch("clarifications.source_config", return_value=({}, {})), \
+                patch.dict("os.environ", {"CLARIFICATIONS_SHEET_ID": sheet}):
+            out = clarifications.read(today)
+        self.assertEqual((out["error_code"], sorted(out)), ("read_failed", ["error", "error_code"]))
 
 
 class ServedResultTests(Case):

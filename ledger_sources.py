@@ -75,16 +75,30 @@ def parse_day(value) -> date | None:
 
 def count_timing(count_type: str) -> str:
     text = (count_type or "").upper()
-    if "CLOSING" in text or "AFTER" in text:
-        return ledger.AFTER
-    if "OPENING" in text or "BEFORE" in text:
-        return ledger.BEFORE
-    return f"unclear: {count_type}"
+    after = "CLOSING" in text or "AFTER" in text
+    before = "OPENING" in text or "BEFORE" in text
+    if after == before:  # neither, or both: never guessed
+        return f"unclear: {count_type}"
+    return ledger.AFTER if after else ledger.BEFORE
 
 
 def _is_approved(record: dict) -> bool:
     return (record.get("Approval Status", "").strip().upper() == "APPROVED"
             and bool(record.get("Approved By", "").strip()))
+
+
+def _approval_gap(record: dict) -> str:
+    """Why a row that presents itself as approved can't be trusted as such, or "". A draft, pending or
+    rejected row is not a claim of approval: it is left out, as before."""
+    status, approver = record.get("Approval Status", "").strip().upper(), record.get("Approved By", "").strip()
+    where = f"row {record.get('_row', '?')}"
+    if status.startswith("APPROVED") and not approver:
+        return f"{where}: marked approved, but Approved By is blank."
+    if status.startswith("APPROVED") and status != "APPROVED":
+        return f"{where}: Approval Status is not exactly APPROVED, so the approval is unclear."
+    if not status and approver:
+        return f"{where}: Approved By is filled in, but Approval Status is blank."
+    return ""
 
 
 def _records(values: list[list]) -> list[dict]:
@@ -103,6 +117,39 @@ LEDGER_TABS = (
     ("Receipts", "A1:J", ("Receipt Date", "SKU", "Quantity", *APPROVAL_COLUMNS)),
     ("Adjustments & Reships", "A1:K", ("Effective Date", "SKU", "Quantity Delta", *APPROVAL_COLUMNS)),
 )
+
+
+CELL = re.compile(r"([A-Z]*)(\d*)")
+
+
+def _cells(text: str) -> tuple[str, int, int, float, float]:
+    """An A1 range as (tab, first column, first row, last column, last row). An open end is infinite."""
+    tab, _, cells = text.rpartition("!")
+    if tab.startswith("'") and tab.endswith("'"):
+        tab = tab[1:-1].replace("''", "'")
+    start, _, end = cells.partition(":")
+    (col, row), (last_col, last_row) = CELL.fullmatch(start).groups(), CELL.fullmatch(end or start).groups()
+
+    def number(letters):
+        total = 0
+        for letter in letters:
+            total = total * 26 + ord(letter) - 64
+        return total
+    return (tab.casefold(), number(col) or 1, int(row or 1), number(last_col) or float("inf"),
+            int(last_row) if last_row else float("inf"))
+
+
+def _answers(asked: str, block: dict) -> bool:
+    """Whether a returned block is the range that was asked for. Google writes the range back with the tab's
+    real last row and column, so the end may be nearer than asked, never further; the start must match."""
+    tab, col, row, last_col, last_row = _cells(asked)
+    got_tab, got_col, got_row, got_last_col, got_last_row = _cells(block["range"])
+    values = block.get("values", [])
+    return ((got_tab, got_col, got_row) == (tab, col, row)
+            and col <= got_last_col <= last_col and row <= got_last_row <= last_row
+            and block.get("majorDimension", "ROWS") == "ROWS"
+            and isinstance(values, list) and len(values) <= got_last_row - row + 1
+            and all(isinstance(line, list) and len(line) <= got_last_col - col + 1 for line in values))
 
 
 class SheetReader:
@@ -126,16 +173,17 @@ class SheetReader:
                 "unavailable" if response.status_code in (429, 500, 502, 503, 504) else "read_failed")
             raise SourceError(code, response.status_code)
         try:
-            blocks = response.json()["valueRanges"]
-            # Google leaves "values" out for an empty range, but it always answers every range.
-            values = [block.get("values", []) for block in blocks]
-            complete = len(values) == len(ranges) and all(
-                isinstance(value, list) and all(isinstance(line, list) for line in value) for value in values)
+            body = response.json()
+            blocks = body["valueRanges"]
+            # Every range must be answered, in order, from this workbook. Google leaves "values" out only
+            # when a range is truly empty.
+            complete = (body["spreadsheetId"] == self.sheet_id and len(blocks) == len(ranges)
+                        and all(_answers(asked, block) for asked, block in zip(ranges, blocks)))
         except (ValueError, KeyError, TypeError, AttributeError):
             complete = False
         if not complete:
             raise SourceError("read_failed", response.status_code)
-        return values
+        return [block.get("values", []) for block in blocks]
 
     def daily_sales(self, numbered: bool = False):
         """Non-blank Daily Sales rows. With `numbered`, also each row's physical Sheet row number."""
@@ -176,7 +224,9 @@ class SheetReader:
                                 "its rows are not counted, so balances can't be verified.")
                 records.append([])
                 continue
-            records.append([r for r in _records(values) if _is_approved(r)])
+            rows = _records(values)
+            problems += [f"{tab} {gap}" for gap in map(_approval_gap, rows) if gap]
+            records.append([r for r in rows if _is_approved(r)])
         return (*records, problems)
 
 
@@ -194,7 +244,7 @@ def _private_counts(client_id: str) -> tuple[dict[str, ledger.Baseline], list[st
             continue  # estimates have their own checks
         item = item if isinstance(item, dict) else {}
         day, qty, approver = parse_day(item.get("date")), whole_number(item.get("quantity")), _text(item.get("approved_by"))
-        bad = [name for name, ok in (("date", day), ("quantity", qty is not None), ("approved_by", approver)) if not ok]
+        bad = [name for name, ok in (("date", day), ("quantity", qty is not None and qty >= 0), ("approved_by", approver)) if not ok]
         if bad:
             problems.append(f"The private count for {sku} has no usable {', '.join(bad)}.")
             continue
@@ -304,6 +354,8 @@ def _problem(tab, record, day_field, qty_field, skus) -> str:
         return f"{where}: {day_field} {record.get(day_field, '')!r} is blank or can't be read."
     if whole_number(record.get(qty_field)) is None:
         return f"{where}: {qty_field} {record.get(qty_field, '')!r} is not a whole number."
+    if tab != "Adjustments & Reships" and whole_number(record.get(qty_field)) < 0:
+        return f"{where}: {qty_field} {record.get(qty_field, '')!r} is below zero; only an adjustment can be."
     if not sku:
         return f"{where}: SKU is blank."
     if skus is not None and sku not in skus:
@@ -364,10 +416,14 @@ VOID_ANSWERS = eod.VOID_VALUES | {"no", "false", "0"}
 def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict], list[int], set, dict, list[str]]:
     """Which Daily Sales rows can be relied on. Returns the dated rows and their Sheet row numbers (what the
     EOD engine can read), the days that have a row of this client's own, the problems per day, and the
-    problems that can't be tied to a day. Only row numbers are named, never what a row contains."""
+    problems that can't be tied to a day. Only row numbers are named, never what a row contains.
+
+    Quantities and rules stay the EOD engine's. This only asks whether what it says about a row leaves the
+    quantity in doubt. Its other notes (another origin, an exact repeat counted once) change no quantity."""
     dated, dated_numbers, covered, undated = [], [], set(), []
     found: dict[tuple, list[int]] = {}
     shipments: dict[str, list[tuple]] = {}
+    orders: dict[tuple, dict] = {}
     for number, row in zip(numbers, rows):
         text = {name: str(row.get(name) or "").strip() for name in eod.REQUIRED_COLUMNS}
         if not any(text.values()):
@@ -384,17 +440,27 @@ def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict]
             found.setdefault((day, "Organization is blank"), []).append(number)
             continue
         if store != rules.organization.lower():
-            continue  # another store's row: never counted, and no proof of this client's day
+            # Never counted, and no proof of this client's day: the export may be the wrong one.
+            found.setdefault((day, "belongs to another store"), []).append(number)
+            continue
         covered.add(day)
         if void not in VOID_ANSWERS:
             found.setdefault((day, "Voided is not Yes or No"), []).append(number)
         elif not eod.is_voided(void):
             try:
-                readable = bool(text["Items"]) and not rules.order_usage(text["Items"]).unknown_items
+                items, result = eod.parse_items(text["Items"]), rules.order_usage(text["Items"])
+                readable = bool(items) and all(quantity > 0 for quantity, _ in items) and not result.unknown_items
+                unsure = bool(result.flags)
             except Exception:
-                readable = False
+                readable, unsure = False, False
             if not readable:
                 found.setdefault((day, "an item or its quantity can't be read or matched"), []).append(number)
+            if unsure:
+                found.setdefault((day, "the client's rules can't tell what this order used (see the EOD findings)"),
+                                 []).append(number)
+            # One entry per shipment: a repeated tracking code is compared below instead.
+            shipment = text["Tracking Code"] or f"row {number}"
+            orders.setdefault((day, text["Order Name"]), {}).setdefault(shipment, (number, text["Items"]))
         if text["Tracking Code"]:
             shipments.setdefault(text["Tracking Code"], []).append(
                 (number, day, (day, eod.is_voided(void), text["Order Name"], text["Items"])))
@@ -404,6 +470,10 @@ def check_sales(rows: list[dict], numbers: list[int], rules) -> tuple[list[dict]
         return f"Daily Sales row{'s' if len(numbers) > 1 else ''} {', '.join(map(str, numbers))}"
     for (day, what), where in found.items():
         problems.setdefault(day, []).append(f"{named(where)} ({day:%m/%d}): {what}.")
+    for (day, _), sent in orders.items():
+        if len(sent) > 1 and len({items for _, items in sent.values()}) == 1:
+            problems.setdefault(day, []).append(f"{named([number for number, _ in sent.values()])} ({day:%m/%d}): one order "
+                                                "with identical shipments; confirm a split shipment or a duplicate.")
     for same in shipments.values():
         if len({content for *_, content in same}) > 1:
             for day in sorted({day for _, day, _ in same}):
@@ -510,8 +580,12 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
     result["fetched_at"] = now.isoformat()
     if result["latest_eod"]:
         unread = undated + sales_problems.get(max(reports), [])
-        if unread:  # the day's totals leave these rows out
+        if unread:
             result["latest_eod"]["needs_review"] = True
+            result["latest_eod"]["audit"] = (
+                "Provisional, not final: rows named below can't be relied on. A row with no readable date is not in "
+                "these totals; the others are counted as far as the EOD rules can read them. "
+                + result["latest_eod"]["audit"])
             result["latest_eod"]["findings"] = unread + result["latest_eod"]["findings"]
     result["estimates_enabled"] = enabled
     result["sales_source"] = sales_info
