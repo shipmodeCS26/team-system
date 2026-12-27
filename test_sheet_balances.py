@@ -46,18 +46,25 @@ def adjustment(day, qty="-5", record="A1"):
     return [record, f"09/{day:02}/2026", SKU, qty, *OK]
 
 
-def book(sales=None, counts=None, receipts=(), adjustments=()):
-    """The cells of one workbook, answered the way Google answers a batch read."""
+def book(sales=None, counts=None, receipts=(), adjustments=(), extra=None):
+    """The cells of one workbook, answered the way Google answers a batch read. `extra` adds columns to a
+    tab: {tab: (headings, cells for every row)}."""
+    extra = extra or {}
     sales = [sale(4), sale(5), sale(6)] if sales is None else sales
     tabs = {"Manual Counts": [COUNTS, *([count()] if counts is None else counts)], "Receipts": [RECEIPTS, *receipts],
             "Adjustments & Reships": [ADJUSTMENTS, *adjustments]}
 
+    for tab, (headings, cells) in extra.items():
+        if tab in tabs:
+            tabs[tab] = [tabs[tab][0] + headings, *([*row, *cells] for row in tabs[tab][1:])]
+
     def batch(ranges, optional=False):
         if ranges == ["'Daily Sales'!1:1"]:
-            return [[list(eod.REQUIRED_COLUMNS)]]
+            return [[[*eod.REQUIRED_COLUMNS, *extra.get("Daily Sales", ([],))[0]]]]
         if ranges[0].startswith("'Daily Sales'"):
             return [[[row[name]] if row[name] != "" else [] for row in sales] for name in eod.REQUIRED_COLUMNS]
-        return [tabs[ranges[0].split("'")[1]]]
+        tab = tabs[ranges[0].split("'")[1]]
+        return [[tab[0][:10], *(row[:10] for row in tab[1:])] if r.endswith(("J", "K")) else tab[:1] for r in ranges]
     return batch
 
 
@@ -73,17 +80,19 @@ GRID = {"Daily Sales": (1000, 26), "Manual Counts": (1000, 10), "Receipts": (100
 def sizes(grid=GRID, sheet="sheet"):
     """Google's description of a workbook: each tab's name, rows and columns."""
     return {"spreadsheetId": sheet, "sheets": [{"properties": {"title": title, "gridProperties": {
-        "rowCount": rows, "columnCount": columns}}} for title, (rows, columns) in grid.items()]}
+        "rowCount": rows, "columnCount": columns}, "sheetType": "GRID"}} for title, (rows, columns) in grid.items()]}
 
 
 def google(body, sheet_id="sheet", grid=GRID, about=None):
     """A real reader whose session returns `body` (or body(ranges)); None is an answer that isn't JSON.
     `about` replaces the workbook description, which otherwise lists the tabs in `grid`."""
     class Answer:
-        status_code = 200
-
         def __init__(self, url, params):
-            if url.endswith("values:batchGet"):
+            asked = {v.rpartition("!")[0].strip("'").replace("''", "'") for k, v in params if k == "ranges"}
+            self.status_code = 200 if asked <= set(grid) else 400      # Google refuses a tab it doesn't have
+            if self.status_code != 200:
+                self.body = {"error": {"code": 400}}
+            elif url.endswith("values:batchGet"):
                 self.body = body([v for k, v in params if k == "ranges"]) if callable(body) else body
             else:
                 self.body = sizes(grid, sheet_id) if about is None else about
@@ -97,7 +106,7 @@ def google(body, sheet_id="sheet", grid=GRID, about=None):
     return reader
 
 
-def workbook(written=None, grid=GRID, **cells):
+def workbook(written=None, grid=GRID, about=None, **cells):
     """book() read through the real reader. `written` replaces the end Google writes back for a tab."""
     made = book(**cells)
 
@@ -111,7 +120,7 @@ def workbook(written=None, grid=GRID, **cells):
             room = int("".join(c for c in end if c.isdigit())) - int(start[1:]) + 1
             blocks.append((f"{tab}!{start}:{end}", values[:room] or None))
         return answer(*blocks)
-    return google(reply, grid=grid).batch
+    return google(reply, grid=grid, about=about).batch
 
 
 class Case(unittest.TestCase):
@@ -350,7 +359,46 @@ class UnreadableRowTests(Case):
     def test_a_missing_tab_withholds(self):
         cells = book()
         self.held("Receipts tab not found",
-                  batch=lambda ranges, optional=False: [None] if ranges[0].startswith("'Receipts'") else cells(ranges, optional))
+                  batch=lambda ranges, optional=False: [None] * len(ranges) if ranges[0].startswith("'Receipts'") else cells(ranges, optional))
+
+
+class RepeatedHeadingTests(Case):
+    def test_a_repeated_input_heading_withholds_and_is_named_with_its_columns(self):
+        cells = {"receipts": [receipt(5)], "adjustments": [adjustment(5)]}
+        self.assertEqual(self.row(batch=workbook(**cells))["calculated"], 142)
+        for tab, heading, value, columns in (("Receipts", " Quantity ", "5", "D, H"), ("Receipts", "Quantity", "50", "D, H"),
+                                             ("Receipts", "quantity", "5", "D, H"), ("Receipts", "Receipt  Date", "09/01/2026", "B, H"),
+                                             ("Receipts", "Record ID", "R9", "A, H"), ("Receipts", "Approval Status", "DRAFT", "F, H"),
+                                             ("Receipts", "Approved By", "", "G, H"), ("Receipts", "SKU", "PVT001", "C, H"),
+                                             ("Manual Counts", "Count Quantity", "90", "D, H"), ("Manual Counts", "Count Type", "OPENING", "E, H"),
+                                             ("Adjustments & Reships", "Quantity Delta", "5", "D, G"), ("Adjustments & Reships", "Record ID", "", "A, G")):
+            with self.subTest(tab=tab, heading=heading, value=value):
+                ledger_sources._cache.clear()
+                self.held(f"{tab} tab", f"columns {columns}", batch=workbook(extra={tab: ([heading], [value])}, **cells))
+
+    def test_a_repeat_past_the_columns_that_are_read_is_still_found(self):
+        grid = {**GRID, "Receipts": (1000, 14)}
+        extra = {"Receipts": (["Note", "Other", "Third", "", "Quantity"], ["", "", "", "", "5"])}
+        self.held("Receipts tab", "columns D, L", batch=workbook(grid=grid, extra=extra, receipts=[receipt(5)]))
+
+    def test_repeated_blank_or_unused_headings_do_not_matter(self):
+        extra = {"Receipts": (["", "", "Note"], ["", "x", ""]), "Manual Counts": (["Note", "Note"], ["", ""]),
+                 "Daily Sales": (["", "", "Carrier", "Carrier"], [])}
+        self.assertEqual(self.row(batch=workbook(extra=extra, receipts=[receipt(5)]))["calculated"], 147)
+
+    def test_a_repeated_daily_sales_heading_stops_the_client_with_a_named_reason(self):
+        for heading, first in (("Items", "H"), (" Created Date", "B"), ("voided", "F")):
+            with self.subTest(heading):
+                ledger_sources._cache.clear()
+                ids = {CLIENT: "sheet".ljust(30, "x")}
+                with patch("ledger_sources.source_config", return_value=(ids, {})):
+                    out = self.read(lambda: ledger_sources.calculate_clients([CLIENT]),
+                                    {ids[CLIENT]: workbook(extra={"Daily Sales": ([heading], [])})})[0]
+                self.assertEqual((out["error_code"], out["status"], "skus" in out), ("sales_layout", "INCOMPLETE", False))
+                self.assertIn(f"more than once (columns {first}, J)", out["error"])
+                view = evidence.combine(CLIENT, [SKU], {}, None, None, "off", out, None)["skus"][0]["calculated"]
+                self.assertEqual((view["value"], view["ledger_status"]), (None, "INCOMPLETE"))
+                self.assertIn("more than once", view["reason"])
 
 
 class CountAndMovementTests(Case):
@@ -497,15 +545,65 @@ class FailureTests(Case):
 
     def test_a_chart_tab_without_cells_does_not_stop_the_read(self):
         about = sizes()
-        about["sheets"].append({"properties": {"title": "Chart"}})
+        about["sheets"].append({"properties": {"title": "Chart", "sheetType": "OBJECT"}})
         good = answer(("'Daily Sales'!A2:A1000", [["a"]]), ("'Daily Sales'!B2:B1000", None))
         self.assertEqual(self.ask(good, about=about), [[["a"]], []])
 
+    PRIVATE = {"INVENTORY_BASELINES_JSON": json.dumps({CLIENT: {SKU: {
+        "quantity": 100, "date": "2026-09-03", "timing": "after_processing", "approved_by": "Approver"}}})}
+
+    def test_a_listed_counts_tab_that_cant_be_read_never_falls_back_to_the_private_count(self):
+        counts = [count(5, "200")]
+        self.assertEqual(self.row(batch=workbook(counts=counts), env=self.PRIVATE)["calculated"], 199)
+        for change in ({"gridProperties": None}, {"sheetType": "OBJECT"}, {"sheetType": None}):
+            about = sizes()
+            about["sheets"][1]["properties"].update(change)
+            about["sheets"][1]["properties"] = {k: v for k, v in about["sheets"][1]["properties"].items() if v is not None}
+            with self.subTest(change), self.assertRaises(ledger_sources.SourceError):
+                ledger_sources._cache.clear()
+                self.client(batch=workbook(counts=counts, about=about), env=self.PRIVATE)
+        # The list leaves the tab out, but Google still answers for it: the list is wrong, not the tab absent.
+        short = sizes()
+        del short["sheets"][1]
+        with self.assertRaises(ledger_sources.SourceError):
+            ledger_sources._cache.clear()
+            self.client(batch=workbook(counts=counts, about=short), env=self.PRIVATE)
+
+    def test_an_unlisted_tab_is_absent_only_when_google_refuses_it_as_unknown(self):
+        about = sizes()
+        del about["sheets"][1]
+        for status, code in ((503, "unavailable"), (403, "access_denied")):      # a failed check proves nothing
+            reader = google(None, about=about)
+            real = reader.session.get
+            busy = type("Busy", (), {"status_code": status})()
+            reader.session = type("Session", (), {"get": lambda self, url, timeout, params, busy=busy, real=real: (
+                busy if "values" in url else real(url, timeout=timeout, params=params))})()
+            with self.subTest(status), self.assertRaises(ledger_sources.SourceError) as caught:
+                reader.batch(["'Manual Counts'!A1:J"], optional=True)
+            self.assertEqual(caught.exception.code, code)
+        with self.assertRaises(ledger_sources.SourceError):      # every workbook has a tab
+            google(None, grid={}, about=sizes({})).batch(["'Manual Counts'!A1:J"], optional=True)
+
+    def test_a_counts_tab_that_really_is_absent_uses_the_private_count(self):
+        grid = {tab: size for tab, size in GRID.items() if tab != "Manual Counts"}
+        about = sizes(grid)
+        about["sheets"].append({"properties": {"title": "Chart", "sheetType": "OBJECT"}})
+        self.assertEqual(self.row(batch=workbook(grid=grid, about=about), env=self.PRIVATE)["calculated"], 97)
+
     def test_an_unreadable_workbook_description_is_a_named_failure(self):
         good = answer(("'Daily Sales'!A2:A1000", [["a"]]), ("'Daily Sales'!B2:B1000", [["b"]]))
-        broken = sizes()
-        del broken["sheets"][0]["properties"]["gridProperties"]["rowCount"]
-        for about in ([], {}, {"spreadsheetId": "sheet"}, sizes(sheet="other"), broken):
+        def broken(**change):
+            about = sizes()
+            about["sheets"][-1]["properties"].update(change)
+            return about
+        untyped, unsized = sizes(), sizes()
+        del untyped["sheets"][0]["properties"]["sheetType"]
+        del unsized["sheets"][0]["properties"]["gridProperties"]
+        self.assertEqual(self.ask(good), [[["a"]], [["b"]]])
+        for about in ([], {}, {"spreadsheetId": "sheet"}, {"spreadsheetId": "sheet", "sheets": []}, sizes(sheet="other"), untyped, unsized,
+                      broken(sheetType="SHEET_TYPE_UNSPECIFIED"), broken(sheetType="NEW KIND"), broken(title=""), broken(title=None),
+                      broken(title="daily sales"), broken(gridProperties=None), broken(gridProperties={"rowCount": 10}),
+                      *(broken(gridProperties={"rowCount": bad, "columnCount": 9}) for bad in (0, -1, "1000", 10.5, True, None))):
             with self.subTest(about=about), self.assertRaises(ledger_sources.SourceError):
                 self.ask(good, about=about)
 
@@ -593,6 +691,13 @@ class ServedResultTests(Case):
         self.assertEqual((view["value"], view["ledger_status"]), (None, "INCOMPLETE"))
         self.assertEqual((view["required_through"]["date"], view["proven_through"]["date"]), ("2026-09-06", "2026-09-04"))
         self.assertIn("09/05", " ".join(view["reasons"]))
+        ledger_sources._cache.clear()
+        result = self.client(batch=workbook(extra={"Receipts": (["Quantity"], ["5"])}, receipts=[receipt(5)]))
+        served = self.get(f"/api/inventory/calculated?client_id={CLIENT}", result)["clients"][0]["skus"][0]
+        view = self.get(f"/api/inventory/evidence?client_id={CLIENT}", result)["skus"][0]["calculated"]
+        self.assertEqual((served["calculated"], served["status"], view["value"]), (None, "INCOMPLETE", None))
+        for reasons in (served["reasons"], view["reasons"]):
+            self.assertIn("more than once", " ".join(reasons))
 
     def test_a_whole_source_failure_stays_null_and_incomplete_in_the_evidence_view(self):
         failed = {"client_id": CLIENT, "error_code": "unavailable", "error": "Google did not answer.", "status": "INCOMPLETE",

@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 CACHE_SECONDS = 120
 _cache = {}
 ERRORS = {**SHEET_ERRORS,
-          "sales_layout": "The Daily Sales tab is missing a required ShipSidekick column; nothing was calculated.",
+          "sales_layout": "The Daily Sales tab is missing a required ShipSidekick column, or has one more than once; nothing was calculated.",
           "sales_unreadable": "The Daily Sales rows could not be worked out; nothing was calculated."}
 _lock = threading.Lock()
 WORKBOOK = "https://sheets.googleapis.com/v4/spreadsheets/{}"
@@ -118,6 +118,20 @@ LEDGER_TABS = (
     ("Receipts", "A1:J", ("Receipt Date", "SKU", "Quantity", *APPROVAL_COLUMNS)),
     ("Adjustments & Reships", "A1:K", ("Effective Date", "SKU", "Quantity Delta", *APPROVAL_COLUMNS)),
 )
+# Read when present, so their absence is not a layout problem, but a second one is.
+USED_WHEN_PRESENT = ("Record ID", "PO / Tracking", "Related Order / Tracking")
+
+
+def _repeated(header: list, used) -> str:
+    """Names each used heading that appears more than once and where, or "". Spacing and capitals don't make
+    two headings different. Which column is right can't be known, so neither is chosen."""
+    def plain(name):
+        return " ".join(str(name).split()).casefold()
+    where: dict[str, list[str]] = {}
+    for index, name in enumerate(header):
+        where.setdefault(plain(name), []).append(column_letter(index))
+    return "; ".join(f"the heading {name!r} more than once (columns {', '.join(where[plain(name)])})"
+                     for name in used if len(where.get(plain(name), ())) > 1)
 
 
 CELL = re.compile(r"([A-Z]*)(\d*)")
@@ -177,28 +191,49 @@ class SheetReader:
         except ValueError:
             raise SourceError("read_failed", response.status_code)
 
-    def _tab_sizes(self) -> dict[str, tuple[int, int]]:
-        """Every tab's real rows and columns, read once per reader. A values answer can't show on its own
-        whether a tab ends there or the answer was cut off (issue #111)."""
+    def _tab_sizes(self) -> dict[str, tuple[int, int] | None]:
+        """Every tab the workbook lists, with its real rows and columns, or None for a chart or other tab
+        without ordinary cells. Read once per reader. A values answer can't show on its own whether a tab ends
+        there or the answer was cut off (issue #111). A tab that is listed but not described is a failure of
+        the read, never a missing tab."""
         if getattr(self, "_sizes", None) is None:
-            body = self._get(WORKBOOK, [("fields", "spreadsheetId,sheets.properties(title,gridProperties(rowCount,columnCount))")])
+            body = self._get(WORKBOOK, [("fields", "spreadsheetId,sheets.properties"
+                                                   "(title,sheetType,gridProperties(rowCount,columnCount))")])
+            sizes: dict[str, tuple[int, int] | None] = {}
             try:
-                if body["spreadsheetId"] != self.sheet_id:
-                    raise ValueError("another workbook")
-                tabs = [sheet["properties"] for sheet in body["sheets"]]
-                self._sizes = {tab["title"].casefold(): (int(tab["gridProperties"]["rowCount"]),
-                                                         int(tab["gridProperties"]["columnCount"]))
-                               for tab in tabs if "gridProperties" in tab}  # a chart tab has no cells
+                if body["spreadsheetId"] != self.sheet_id or not body["sheets"]:
+                    raise ValueError("another or an empty workbook")
+                for tab in (sheet["properties"] for sheet in body["sheets"]):
+                    title, kind = tab["title"].casefold(), tab["sheetType"]
+                    if not title or title in sizes or kind not in ("GRID", "OBJECT", "DATA_SOURCE"):
+                        raise ValueError("unclear tab")
+                    sizes[title] = None
+                    if kind == "GRID":
+                        size = tab["gridProperties"]["rowCount"], tab["gridProperties"]["columnCount"]
+                        if not all(type(length) is int and length > 0 for length in size):
+                            raise ValueError("unclear size")
+                        sizes[title] = size
             except (ValueError, KeyError, TypeError, AttributeError):
                 raise SourceError("read_failed")
+            self._sizes = sizes
         return self._sizes
 
     def batch(self, ranges: list[str], optional: bool = False) -> list[list[list]]:
         sizes = self._tab_sizes()
-        if any(_cells(asked)[0] not in sizes for asked in ranges):
+        tabs = {_cells(asked)[0] for asked in ranges}
+        if not tabs <= set(sizes):
             if optional:
-                return [None for _ in ranges]  # tab does not exist in this workbook (None, never "empty")
+                # Missing (None, never "empty") only when Google also refuses to read it. If it answers,
+                # the list was incomplete.
+                try:
+                    self._get(API, [("ranges", r) for r in ranges])
+                except SourceError as error:
+                    if error.status == 400:
+                        return [None for _ in ranges]
+                    raise
             raise SourceError("read_failed")
+        if any(sizes[tab] is None for tab in tabs):
+            raise SourceError("read_failed")  # the tab is there, but has no cells to read
         body = self._get(API, [("ranges", r) for r in ranges] + [("valueRenderOption", "FORMATTED_VALUE")])
         try:
             blocks = body["valueRanges"]
@@ -219,6 +254,11 @@ class SheetReader:
         missing = [c for c in eod.REQUIRED_COLUMNS if c not in positions]
         if missing:
             raise SourceError("sales_layout")
+        repeated = _repeated(header, eod.REQUIRED_COLUMNS)
+        if repeated:
+            error = SourceError("sales_layout")
+            error.detail = f"The Daily Sales tab has {repeated}; nothing was calculated."
+            raise error
         ranges = [f"'Daily Sales'!{column_letter(positions[c])}2:{column_letter(positions[c])}"
                   for c in eod.REQUIRED_COLUMNS]
         columns = self.batch(ranges)
@@ -238,7 +278,8 @@ class SheetReader:
         Manual Counts tab is fine only when the client's counts come from private baselines."""
         records, problems = [], []
         for tab, cells, columns in LEDGER_TABS:
-            values = self.batch([f"'{tab}'!{cells}"], optional=True)[0]
+            # The whole heading row too: a repeat can sit past the columns that are read.
+            values, *headings = self.batch([f"'{tab}'!{cells}", f"'{tab}'!1:1"], optional=True)
             if values is None:
                 if not (tab == "Manual Counts" and private_counts):
                     problems.append(f"{tab} tab not found; its rows are not counted, so balances can't be verified.")
@@ -249,6 +290,11 @@ class SheetReader:
             if absent:
                 problems.append(f"{tab} tab is missing column(s): {', '.join(absent)}; "
                                 "its rows are not counted, so balances can't be verified.")
+                records.append([])
+                continue
+            repeated = _repeated((headings[0] or [[]])[0], (*columns, *USED_WHEN_PRESENT))
+            if repeated:
+                problems.append(f"{tab} tab has {repeated}; its rows are not counted, so balances can't be verified.")
                 records.append([])
                 continue
             rows = _records(values)
@@ -654,7 +700,8 @@ def calculate_clients(client_ids: list[str]) -> list[dict]:
             except SourceError as error:
                 log.warning("ledger source failed client=%s code=%s status=%s", cid, error.code, error.status)
                 out.append(_failed({"client_id": cid, "error_code": error.code,
-                                    "error": ERRORS.get(error.code, ERRORS["read_failed"])}))
+                                    "error": getattr(error, "detail", None)
+                                    or ERRORS.get(error.code, ERRORS["read_failed"])}))
             except Exception as error:
                 log.warning("ledger failed client=%s type=%s", cid, type(error).__name__)
                 out.append(_failed({"client_id": cid, "error_code": "read_failed", "error": ERRORS["read_failed"]}))

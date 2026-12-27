@@ -285,8 +285,8 @@ class MissingTabTests(unittest.TestCase):
             tab = ranges[0].split("'")[1]
             if tab in missing:
                 self.assertTrue(optional)
-                return [None]
-            return [[headers[tab], *self.ROWS[tab]]]
+                return [None] * len(ranges)
+            return [[headers[tab], *self.ROWS[tab]], [headers[tab]]]  # the tab's cells, then its heading row
         reader.batch = batch
         return reader
 

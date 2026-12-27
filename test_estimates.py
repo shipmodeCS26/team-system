@@ -285,7 +285,7 @@ class ReaderPathTests(unittest.TestCase):
 
         def batch(ranges, optional=False):
             tab = ranges[0].split("'")[1]
-            return [None] if tab in missing else [[self.HEADERS[tab]]]
+            return [None] * len(ranges) if tab in missing else [[self.HEADERS[tab]]] * len(ranges)
         reader.batch = batch
         entry = {**VALID, "cutoff_day": today.isoformat(), "included_receipts": []}
         env = {"INVENTORY_BASELINES_JSON": json.dumps({"puravita": {sku: entry}}),
