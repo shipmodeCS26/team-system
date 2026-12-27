@@ -84,7 +84,9 @@ def combine(client_id: str, skus: list[str], labels: dict, compare: dict | None,
                 issues.append("The Sheet and ShipSidekick disagree; neither is treated as physical stock.")
         balance = by_ledger.get(sku)
         if ledger_error:
-            calc_view, last_count = _unavailable(ledger_error), None
+            calc_view, last_count = {**_unavailable(ledger_error), "value": None, "ledger_status": "INCOMPLETE",
+                                     "required_through": (ledger or {}).get("required_through"),
+                                     "proven_through": None}, None
         elif balance is None:
             calc_view, last_count = _unavailable("No calculated balance for this SKU."), None
         else:
@@ -92,6 +94,8 @@ def combine(client_id: str, skus: list[str], labels: dict, compare: dict | None,
                          "reasons": balance.get("reasons", []), "data_through": _when(ledger.get("data_through")),
                          "basis": balance.get("basis", "APPROVED"),
                          "calculated_through": balance.get("calculated_through"),
+                         "required_through": balance.get("required_through"),
+                         "proven_through": balance.get("proven_through"),
                          "read_at": _when(ledger.get("fetched_at"))}
             last_count = balance.get("baseline")
             issues += balance.get("reasons", [])

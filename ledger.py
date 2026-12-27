@@ -1,5 +1,9 @@
 """Deterministic inventory calculation (blueprint sections 5, 6, 16, 36).
 
+Issue #111 step 1A: a balance from an approved count covers a fixed range, from the count to the end of
+yesterday (New York). It is withheld (null, INCOMPLETE) unless every day in that range and every input was
+read. A number that passes is REVIEW, never VERIFIED: nothing here reconciles it with a second source.
+
 Calculated on hand = approved physical baseline
                      + approved receipts after the baseline
                      - EOD usage after the baseline
@@ -33,6 +37,7 @@ class Baseline:
     timing: str
     approved_by: str
     source: str
+    conflict: str = ""     # why this count can't be relied on; "" when nothing contradicts it
 
 
 @dataclass
@@ -61,6 +66,7 @@ class Movement:
     reference: str = ""    # PO / tracking text: never used as an identity
     event_id: str = ""     # the source row's Record ID
     source_tab: str = ""
+    row: int | None = None  # the physical Sheet row
 
     @property
     def identity(self) -> str | None:
@@ -72,9 +78,9 @@ class SkuBalance:
     sku: str
     label: str
     baseline: Baseline | None
-    usage: int = 0
-    receipts: int = 0
-    adjustments: int = 0
+    usage: int | None = 0          # null whenever `calculated` is null
+    receipts: int | None = 0
+    adjustments: int | None = 0
     calculated: int | None = None
     status: str = "INCOMPLETE"
     reasons: list[str] = field(default_factory=list)
@@ -83,11 +89,88 @@ class SkuBalance:
     estimate: Estimate | None = None                 # the estimate used, or the one an approved count superseded
     estimate_superseded: bool = False
     calculated_through: dict | None = None           # {"date", "moment"} the number actually covers
+    required_through: dict | None = None             # the moment the balance has to reach
+    proven_through: dict | None = None               # last day read without a gap; None = unknown
 
 
 def applies_after(baseline: Baseline, day: date) -> bool:
     """Only activity after the baseline moment changes the balance."""
     return day > baseline.day if baseline.timing == AFTER else day >= baseline.day
+
+
+NOT_RECONCILED = "Calculated from the Sheet only; not yet reconciled with a physical count or another source."
+
+
+def end_of_day(day: date) -> dict:
+    return {"date": day.isoformat(), "moment": "end of day"}
+
+
+def _dates(days: list[date]) -> str:
+    return ", ".join(d.strftime("%m/%d") for d in days)
+
+
+def _approved_row(row: SkuBalance, base: Baseline, eod_reports: dict, movements: list[Movement], zero_days: dict,
+                  covered: set, sales_problems: dict, last: date | None, held: list[str]) -> None:
+    """Fills a row that starts from an approved count. `last` is the last complete day. The number is
+    withheld when `held` names a problem or when any day after the count can't be proven."""
+    first = base.day if base.timing == BEFORE else base.day + timedelta(days=1)
+    days = [first + timedelta(days=n) for n in range((last - first).days + 1)] if last else []
+    row.required_through = end_of_day(last) if days else {"date": base.day.isoformat(), "moment": "as counted"}
+
+    missing, contradicted, unreadable, review_days, proven = [], [], [], [], None
+    for day in days:
+        report = eod_reports.get(day)
+        if sales_problems.get(day):
+            unreadable += sales_problems[day]
+        elif report and day in zero_days and (report.orders or any(report.usage.values())):
+            contradicted.append(day)
+        elif day not in covered and day not in zero_days:
+            missing.append(day)
+        elif not (missing or contradicted or unreadable):
+            proven = day
+        if report:
+            row.usage += report.usage.get(row.sku, 0)
+            if report.needs_review:
+                review_days.append(day)
+
+    later, no_id = 0, []
+    for move in movements:
+        if move.sku != row.sku or not applies_after(base, move.day):
+            continue
+        if not days or move.day > last:
+            later += 1
+            continue
+        if not move.event_id:
+            no_id.append(f"{move.source_tab or move.kind.capitalize()} row {move.row or '?'} has no Record ID, so it "
+                         "can't be shown that it is counted only once.")
+        if move.kind == "RECEIPT":
+            row.receipts += move.quantity
+        else:
+            row.adjustments += move.quantity
+    if later:
+        row.notes.append(f"{later} receipt/adjustment row(s) dated after the calculation's cutoff; not included yet.")
+
+    held = held + no_id
+    if not held:
+        row.proven_through = (end_of_day(proven) if proven else None) if days else row.required_through
+    if missing:
+        held.append(f"No Daily Sales rows and no zero-activity confirmation for {_dates(missing)} "
+                    "(zero orders or missing data: never assumed zero).")
+    if contradicted:
+        held.append(f"Confirmed as a zero-activity day, but Daily Sales has orders: {_dates(contradicted)}.")
+    held += unreadable
+    if held:
+        row.reasons += held
+        return
+    row.calculated = base.quantity + row.receipts - row.usage + row.adjustments
+    row.calculated_through = row.required_through
+    row.status = "REVIEW"
+    row.reasons.append(NOT_RECONCILED)
+    if row.calculated < 0:
+        row.reasons.append(f"Calculated balance is {row.calculated}: a discrepancy to verify, "
+                           "not a physical count.")
+    if review_days:
+        row.reasons.append(f"EOD audit needs review on {_dates(review_days[-5:])}.")
 
 
 def _rule_reasons(rule_status: str) -> list[str]:
@@ -210,9 +293,12 @@ def _estimate_row(row: SkuBalance, est: Estimate, eod_reports: dict, movements: 
 def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Baseline],
               movements: list[Movement], source_errors: list[str] | None = None,
               estimates: dict[str, Estimate] | None = None, estimates_enabled: bool = False,
-              zero_days: dict | None = None, today: date | None = None) -> dict:
+              zero_days: dict | None = None, today: date | None = None, covered: set | None = None,
+              sales_problems: dict | None = None) -> dict:
     """Per-SKU balances for ONE client. Every input must already belong to this client.
-    `today` (ET) bounds an estimate row's calculation at the end of yesterday."""
+    `today` (ET) bounds every calculation at the end of yesterday. `covered` holds the days with at least
+    one of this client's own sales rows (default: every day reported); `sales_problems` names, per day,
+    the sales rows that can't be read or matched."""
     source_errors = source_errors or []
     estimates = estimates or {}
     zero_days = zero_days or {}
@@ -220,6 +306,8 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
     movements, duplicates, collisions = dedupe(client_id, movements)
     days = sorted(eod_reports)
     data_through = days[-1] if days else None
+    last = today - timedelta(days=1) if today else data_through
+    covered = set(eod_reports) if covered is None else covered
     skus = list(dict.fromkeys([*rules.skus, *baselines]))
     results = []
     for sku in skus:
@@ -254,50 +342,31 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
                 row.notes.append("An approved count is on file, so the estimate is not used.")
             else:
                 row.notes.append("An estimate entry exists but estimates are turned off; it is not used.")
+        held = [*source_errors, *collisions.get(sku, [])]
         if base is None:
             row.reasons.append("No approved physical count. Balance is not calculated.")
-            results.append(row)
-            continue
-        if base.timing not in (AFTER, BEFORE):
+        elif base.timing not in (AFTER, BEFORE):
             row.reasons.append(f"Count timing {base.timing!r} is unclear (before or after processing?).")
+        else:
+            if base.conflict:
+                held.append(base.conflict)
+            if sku not in rules.skus:
+                held.append("Its sales can't be read, so the balance is withheld.")
+            if last is None:
+                held.append("There are no Daily Sales rows, so nothing can be calculated.")
+            elif today and base.day > today:
+                held.append(f"The count is dated in the future ({base.day}).")
+            _approved_row(row, base, eod_reports, movements, zero_days, covered, sales_problems or {}, last, held)
+            row.reasons += _rule_reasons(rule_status)
             results.append(row)
             continue
-
-        review_days = []
-        for day, report in sorted(eod_reports.items()):
-            if applies_after(base, day):
-                row.usage += report.usage.get(sku, 0)
-                if report.needs_review:
-                    review_days.append(day)
-        no_id = 0
-        for move in movements:
-            if move.sku != sku or not applies_after(base, move.day):
-                continue
-            if not move.event_id:
-                no_id += 1
-            if move.kind == "RECEIPT":
-                row.receipts += move.quantity
-            else:
-                row.adjustments += move.quantity
-
-        if collisions.get(sku):
-            row.reasons += collisions[sku]
-            row.usage = row.receipts = row.adjustments = 0
-            results.append(row)
-            continue
-        row.calculated = base.quantity + row.receipts - row.usage + row.adjustments
-        if no_id:
-            row.reasons.append(f"{no_id} receipt/adjustment row(s) after the count have no Record ID, so a "
-                               "repeated row can't be detected.")
-        if row.calculated < 0:
-            row.reasons.append(f"Calculated balance is {row.calculated}: a discrepancy to verify, "
-                               "not a physical count.")
-        if review_days:
-            row.reasons.append("EOD audit needs review on " +
-                               ", ".join(d.strftime("%m/%d") for d in review_days[-5:]) + ".")
-        row.reasons += _rule_reasons(rule_status)
-        row.status = "REVIEW" if (row.reasons or source_errors) else "VERIFIED"
+        row.reasons += held
+        row.required_through = end_of_day(last) if last else None
         results.append(row)
+
+    for row in results:
+        if row.calculated is None:  # a withheld balance never leaves a partial total behind
+            row.usage = row.receipts = row.adjustments = None
 
     return {
         "client_id": client_id,
