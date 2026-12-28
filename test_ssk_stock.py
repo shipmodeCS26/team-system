@@ -271,8 +271,6 @@ class RuleTests(Base):
         self.assertEqual((self.row(out)["quantities"], self.row(out)["notes"]), (None, ["absent"]))
         alias = self.run_one(Api([level(1, sku="x", variant={"skuAliases": [CODE]})]))
         self.assertEqual(alias["status"], "READ")
-        for broken in ({"skuAliases": "x"}, {"skuAliases": [5]}, {"title": 5}, {"product": "x"}, {"sku": 5}):
-            self.assertIn("unmatched", self.codes(self.run_one(Api([level(1, variant=broken)]))), broken)
 
     def test_one_item_whose_codes_mean_two_skus_belongs_to_neither(self):
         approve(self, "nuerosmile")
@@ -283,19 +281,65 @@ class RuleTests(Base):
             self.assertEqual({r["sku"]: (r["quantities"], r["notes"]) for r in out["skus"]},
                              {"NEU001": (None, ["ambiguous"]), "NEU002": (None, ["ambiguous"])})
 
-    def test_kit_parts_are_not_split_or_shown_as_a_sku(self):
-        approve(self, "muravai")
+    KIT_SKUS = ("MUR003", "MUR004", "MUR005")
 
-        def item(n, name):
-            return level(n, sku=f"c{n}", variant={"title": name, "product": {"name": name}})
-        parts = [item(1, "Teflon Tape"), item(2, "Shower Hose"), item(3, "Shower Connector"), item(4, "Filtered Showerhead")]
-        fix = {"organizationSlug": "muravai"}
+    def muravai(self, items, products=None):
+        """One run for Muravai's real rules. `items` is [(name, changes to the item)]; the approval is invented."""
+        approve(self, "muravai")
+        rows = [level(n, sku=f"c{n}", variant={"title": name, "product": {"name": name}, **change}) for n, (name, change) in enumerate(items, 1)]
+        products = [product(n, organizationSlug="muravai", **(products or {}).get(n, {})) for n in range(1, len(items) + 1) if (products or {}).get(n, {}) != GONE]
         with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "muravai"}):
-            out = self.run_one(Api(parts, [product(n, **fix) for n in (1, 2, 3, 4)], [client("muravai")]), "muravai")
-        self.assertEqual(out["status"], "REVIEW")
-        for sku in ("MUR003", "MUR004", "MUR005"):
-            self.assertEqual((self.row(out, sku)["quantities"], self.row(out, sku)["notes"]), (None, ["kit_part"]))
-        self.assertEqual((self.row(out, "MUR002")["quantities"], self.row(out, "MUR002")["notes"]), (AMOUNTS, []))
+            return self.run_one(Api(rows, products, [client("muravai")]), "muravai")
+
+    TAPE, HOSE, BRACKET, HEAD = (("Teflon Tape", {}), ("Shower Hose", {}), ("Shower Connector", {}), ("Filtered Showerhead", {}))
+    FILTERS = ("Replacement Filters, 3-Pack", {})
+
+    def test_kit_dependent_skus_are_held_whatever_is_known_about_the_tape(self):
+        loose = [self.HEAD, self.FILTERS, self.HOSE, self.BRACKET]
+        cases = {"tape present": (loose + [self.TAPE], {}), "no tape row": (loose, {}), "tape with a broken code": (loose + [("Teflon Tape", {"sku": 5})], {}),
+                 "tape with broken aliases": (loose + [("Teflon Tape", {"skuAliases": "x"})], {}), "tape with a broken name": (loose + [("Teflon Tape", {"title": 5, "product": None})], {}),
+                 "tape under another name": (loose + [("Thread seal", {})], {}), "tape not in the product list": (loose + [self.TAPE], {5: GONE}),
+                 "tape without a kit label": (loose + [self.TAPE], {5: {"isBundle": None}}), "hose not in the product list": (loose, {3: GONE}),
+                 "two tapes": (loose + [self.TAPE, self.TAPE], {}), "explicit kit and loose parts": (loose + [("Connector Kit", {})], {}),
+                 "explicit kit marked as a kit": (loose + [("Connector Kit", {})], {5: {"isBundle": True}}), "explicit kit only": ([self.HEAD, self.FILTERS, ("Connector Kit", {})], {})}
+        for name, (items, products) in cases.items():
+            with self.subTest(name):
+                out = self.muravai(items, products)
+                self.assertEqual(out["status"], "REVIEW")
+                for sku in self.KIT_SKUS:
+                    self.assertEqual((self.row(out, sku)["quantities"], self.row(out, sku)["notes"]), (None, ["kit_part"]))
+                for sku in ("MUR001", "MUR002"):                       # these do not depend on the tape
+                    self.assertEqual((self.row(out, sku)["quantities"], self.row(out, sku)["notes"]), (AMOUNTS, []))
+
+    def fascial(self, *items):
+        approve(self, "fascial-labs")
+        rows = [level(n, sku=sku, variant={"skuAliases": aliases}) for n, (sku, aliases) in enumerate(items, 1)]
+        with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "fascial-labs"}):
+            slug = ssk_source.store_slug("fascial-labs")
+            return self.run_one(Api(rows, [product(n, organizationSlug=slug) for n in range(1, len(items) + 1)], [client(slug)]), "fascial-labs")
+
+    def test_a_code_with_an_open_question_is_never_settled_by_another_code(self):
+        self.assertEqual(self.fascial(("FASCSUPP-1", []))["status"], "READ")
+        for item in (("FASCSUPPx2", ["FASCSUPP-1"]), ("FASCSUPP-1", ["FASCSUPPx2"]), ("other", ["FASCSUPP-1", " fascsuppX2 "]), ("FAC3XBDL", ["FASCSUPP-1"])):
+            for others in ([], [("FASCSUPP-1", [])]):                  # also when a second item maps cleanly
+                out = self.fascial(item, *others)
+                self.assertEqual((out["status"], self.codes(out)), ("REVIEW", {"pending"}), item)
+                self.assertEqual((self.row(out, "FAS001")["quantities"], self.row(out, "FAS001")["notes"]), (None, ["pending"]))
+                self.assertEqual(out["reasons"][0]["count"], 1)
+                for private in ("fascsupp", "fac3xbdl", "issue #"):
+                    self.assertNotIn(private, json.dumps(out).lower())
+        only = self.fascial(("FASCSUPPx2", []), ("FASCSUPP-1", []))      # points to no SKU: the item is held, the run is REVIEW
+        self.assertEqual((only["status"], self.codes(only), self.row(only, "FAS001")["quantities"]), ("REVIEW", {"pending"}, AMOUNTS))
+
+    def test_an_unreadable_item_holds_the_sku_it_may_belong_to(self):
+        approve(self)
+        for broken in ({"skuAliases": [5]}, {"sku": 5, "skuAliases": [CODE]}, {"title": 5}, {"product": "x"}):
+            for rows in ([level(1, variant=broken)], [level(1, variant=broken), level(2)]):
+                out = self.run_one(Api(rows))
+                self.assertEqual((out["status"], self.codes(out)), ("REVIEW", {"unreadable_item"}), broken)
+                self.assertEqual((self.row(out)["quantities"], self.row(out)["notes"]), (None, ["unreadable_item"]))
+        both = self.fascial(("FASCSUPP-1", ["FASCSUPPx2", 5]), ("FASCSUPP-1", []))
+        self.assertEqual((self.codes(both), self.row(both, "FAS001")["quantities"]), ({"pending", "unreadable_item"}, None))
 
 
 class CompleteTests(Base):
@@ -354,18 +398,78 @@ class LimitTests(Base):
                 self.assertEqual(set(out["fields"].values()), {"UNKNOWN"})
 
 
+class WindowTests(Base):
+    """`read` covers the requests that were really sent, also when the run stops."""
+
+    def setUp(self):
+        super().setUp()
+        self.tick = 0
+
+        def stamp():
+            self.tick += 1
+            return self.tick
+        target = patch.object(s, "_stamp", stamp)
+        target.start()
+        self.addCleanup(target.stop)
+
+    def test_every_run_that_sent_a_request_has_its_window(self):
+        def stop(at, reply):
+            return lambda n, path, body: reply if n == at else body
+        cases = [(Api([level(1)]), 3), (Api([], [product(1)]), 3), (Api([level(1)], []), 2), (Api([level(1)], clients=[]), 1), (Api([level(1), level(1, id="lvl_x")]), 3)]
+        cases += [(Api([level(1)], change=stop(at, sales.Reply({}, 429))), at) for at in (1, 2, 3)]
+        for api, sent in cases:
+            self.tick = 0
+            out = self.run_one(api)
+            self.assertEqual((out["requests"], out["read"]), (sent, {"from": 1, "to": 2 * sent}))
+
+    def test_a_request_that_was_not_sent_does_not_move_it(self):
+        out = self.run_one(Api([level(n, sku="MYSTERY") for n in range(60)], [product(n) for n in range(60)], size=5))
+        self.assertEqual((self.codes(out), out["requests"], out["read"]["from"], out["read"]["to"]), ({"budget"}, 20, 1, 40))
+
+
 class GateTests(Base):
     def test_the_shipped_gate_is_closed(self):
         with open(s.__file__) as source:
             self.assertIn("\nSTOCK_BEHAVIOUR_REVIEWED = False\n", source.read())
 
-    def test_a_closed_gate_reports_checks_and_fields_but_no_numbers(self):
+    def closed(self, levels, products=None, change=None):
         approve(self)
         with patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
-            for value, state in ((50, "PASS"), (None, "FAIL")):
-                out = self.run_one(Api([level(1, amounts={"available": value}), level(2, sku="MYSTERY")]))
-                self.held(out, "not_reviewed", "UNKNOWN")
-                self.assertEqual((set(out["checks"].values()), out["fields"]["available"], out["fields"]["incoming"]), ({"PASS"}, state, "PASS"))
+            out = self.run_one(Api(levels, products, change=change))
+        self.assertNotIn("skus", out)
+        for private in (*PRIVATE, CODE, ": 50", ": 70"):
+            self.assertNotIn(private, json.dumps(out))
+        self.assertNotRegex(json.dumps(out), r"(?i)every check|all checks")
+        return out
+
+    def test_a_closed_gate_passes_only_what_is_proven(self):
+        every = dict.fromkeys(("store", "complete", "identity", "links", "kit_labels"), "PASS")
+        cases = [("all proven", [level(1), level(2, sku="MYSTERY")], None, {}, {}),
+                 ("item not listed", [level(1), level(2)], [product(1)], {"links": "FAIL", "kit_labels": "UNKNOWN"}, {"not_listed": 1})]
+        cases += [(f"kit label {value!r}", [level(1), level(2)], [product(1), product(2, bundle=value)], {"kit_labels": "FAIL"}, {"kit_unknown": 1})
+                  for value in (GONE, None, "false", 0)]
+        cases += [("both", [level(1), level(2), level(3)], [product(1), product(2, bundle=None)], {"links": "FAIL", "kit_labels": "FAIL"}, {"not_listed": 1, "kit_unknown": 1})]
+        for name, levels, products, checks, reasons in cases:
+            with self.subTest(name):
+                out = self.closed(levels, products)
+                self.assertEqual((out["status"], out["checks"]), ("UNKNOWN", {**every, **checks}))
+                self.assertEqual({r["code"]: r["count"] for r in out["reasons"]}, {"not_reviewed": 1, **reasons})
+                self.assertEqual(set(out["fields"].values()), {"PASS"})
+
+    def test_a_closed_gate_still_names_a_missing_quantity(self):
+        out = self.closed([level(1, amounts={"available": None}), level(2, sku="MYSTERY", amounts={"available": "5", "damaged": 1.5})])
+        self.assertEqual({r["code"]: r["count"] for r in out["reasons"]}, {"not_reviewed": 1, "quantity": 2})
+        self.assertEqual({k for k, v in out["fields"].items() if v == "FAIL"}, {"available", "damaged"})
+
+    def test_a_closed_gate_and_a_partial_read_prove_nothing(self):
+        out = self.closed([level(1)], change=lambda n, path, body: sales.Reply({}, 500) if path == LEVELS else body)
+        self.assertEqual((out["status"], self.codes(out), set(out["checks"].values()), set(out["fields"].values())), ("INCOMPLETE", {"unavailable"}, {"UNKNOWN"}, {"UNKNOWN"}))
+        self.assertIsNotNone(out["read"])
+
+    def test_an_open_gate_shows_the_same_failed_proof(self):
+        approve(self)
+        out = self.run_one(Api([level(1), level(2, sku="MYSTERY"), level(3, sku="MYSTERY")], [product(1), product(2, bundle=None)]))
+        self.assertEqual((out["checks"]["links"], out["checks"]["kit_labels"], self.codes(out)), ("FAIL", "FAIL", {"unmatched", "not_listed", "kit_unknown"}))
 
     def test_each_gate_opens_only_its_own_check(self):
         with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", True), patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
@@ -517,6 +621,7 @@ class RouteTests(Base):
         broke = self.get().json["result"]
         self.assertEqual((broke["status"], broke["reasons"][0]["code"], set(broke)), ("INCOMPLETE", "failed", set(ordinary)))
         self.assertEqual(broke["requests"], 3)
+        self.assertEqual(set(broke["read"]), {"from", "to"})
         self.assertNotIn("Secret", json.dumps(broke) + str(logs.output))
 
     def test_a_thread_that_cannot_start_leaves_nothing_running(self):

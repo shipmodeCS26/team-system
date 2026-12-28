@@ -13,7 +13,7 @@ import hashlib
 import hmac
 import os
 import secrets
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -35,7 +35,7 @@ MAX_REQUESTS = 20  # per run, all three lists together
 QUANTITIES = {"on_hand": "onHandQuantity", "available": "availableQuantity", "committed": "committedQuantity",
               "reserved": "reservedQuantity", "damaged": "damagedQuantity", "safety_stock": "safetyStockQuantity",
               "quality_control": "qualityControlQuantity", "incoming": "incomingQuantity"}
-CHECKS = ("store", "complete", "identity", "links")
+CHECKS = ("store", "complete", "identity", "links", "kit_labels")
 
 INCOMPLETE, UNKNOWN, REVIEW, READ = "INCOMPLETE", "UNKNOWN", "REVIEW", "READ"
 
@@ -56,14 +56,16 @@ REASONS = {
     "link": "Stock, items and products do not point to each other correctly.",
     "empty_products": "ShipSidekick returned no products, so stock can't be checked.",
     "empty_stock": "ShipSidekick returned no stock rows. That does not prove there is no stock.",
-    "not_reviewed": "Every check passed, but ShipSidekick's live behaviour has not been reviewed yet, so no numbers are shown.",
+    "not_reviewed": "ShipSidekick's live behaviour has not been reviewed yet, so no numbers are shown.",
     "failed": "The check stopped unexpectedly.",
     "not_approved": "SKU mapping not approved.",
     "unmatched": "ShipSidekick items do not match one SKU in this client's rules. Their stock is not shown.",
     "absent": "No ShipSidekick item matches this SKU. That does not prove there is no stock.",
     "several": "Several ShipSidekick items match this SKU, so they are not added together.",
     "ambiguous": "An item's codes point to more than one SKU.",
-    "kit_part": "The client's rules work this SKU out from kit parts, which this check does not do.",
+    "pending": "An item has a code with an open question in this client's rules, so it and any SKU it points to are held.",
+    "unreadable_item": "An item's codes or name could not be read, so it and any SKU it may belong to are held.",
+    "kit_part": "This SKU depends on kit parts in the client's rules, which this check does not work out.",
     "not_listed": "The item is not in ShipSidekick's product list, so it can't be checked.",
     "kit_unknown": "ShipSidekick does not say whether this item is a kit.",
     "kit": "ShipSidekick marks this item as a kit. It is not added to any other item.",
@@ -73,6 +75,8 @@ REASONS = {
 # Which check a problem disproves. Any other problem leaves the unfinished checks UNKNOWN.
 DISPROVES = {"no_store": "store", "wrong_store": "store", "paging": "complete", "capped": "complete",
              "bad_id": "identity", "id_conflict": "identity", "link": "links"}
+# Counted once per ShipSidekick item or stock row. Every other note is counted once per internal SKU.
+PER_ITEM = {"not_listed", "kit_unknown", "quantity", "pending", "unreadable_item", "ambiguous"}
 
 REFUSALS = {
     "off": (503, "The ShipSidekick stock check is switched off."),
@@ -140,8 +144,28 @@ def prepare(client_id) -> Job:
 
 # --- Reading ShipSidekick -------------------------------------------------------------------------------------
 
-def reader(job: Job) -> ssk_reader.Reader:
-    return ssk_reader.Reader(job.key, MAX_REQUESTS)
+def _stamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Reader(ssk_reader.Reader):
+    """`window` runs from the first request really sent to the end of the last one, also when the run stops."""
+
+    def __init__(self, key):
+        super().__init__(key, MAX_REQUESTS)
+        self.window = None
+
+    def get(self, path, params, key=None) -> dict:
+        sent, begun = self.sent, _stamp()
+        try:
+            return super().get(path, params, key)
+        finally:
+            if self.sent > sent:
+                self.window = {"from": self.window["from"] if self.window else begun, "to": _stamp()}
+
+
+def reader(job: Job) -> Reader:
+    return Reader(job.key)
 
 
 def _needed(value) -> str:
@@ -179,7 +203,8 @@ class Level:
     variant: str
     product: str
     warehouse: str
-    codes: tuple | None  # (SKU, aliases, title, product name), or None when any of them can't be read
+    codes: tuple         # (SKU, aliases, title, product name), with only the parts that can be read
+    readable: bool       # False when any of those has the wrong type
     amounts: tuple       # one per QUANTITIES; None is unknown
     source: str = field(repr=False)  # digests of the source fields used, so a repeat with other details is a conflict
     label: str = field(repr=False)
@@ -189,16 +214,16 @@ def _digest(*values) -> str:
     return hashlib.sha256(repr(values).encode()).hexdigest()
 
 
-def _codes(variant: dict) -> tuple | None:
+def _codes(variant: dict) -> tuple[tuple, bool]:
+    """((SKU, aliases, title, product name), whether every one of them could be read). Absent text is empty."""
     aliases, product = variant.get("skuAliases"), variant.get("product")
     aliases, product = [] if aliases is None else aliases, {} if product is None else product
-    if not isinstance(aliases, list) or not isinstance(product, dict):
-        return None
+    readable = isinstance(aliases, list) and isinstance(product, dict)
+    aliases, product = aliases if isinstance(aliases, list) else [], product if isinstance(product, dict) else {}
     texts = ["" if v is None else v for v in (variant.get("sku"), variant.get("title"), product.get("name"))]
-    if not all(isinstance(v, str) for v in (*texts, *aliases)):
-        return None
-    sku, title, name = (v.strip() for v in texts)
-    return sku, tuple(sorted({a.strip() for a in aliases if a.strip()})), title, name
+    readable = readable and all(isinstance(v, str) for v in (*texts, *aliases))
+    sku, title, name = (v.strip() if isinstance(v, str) else "" for v in texts)
+    return (sku, tuple(sorted({a.strip() for a in aliases if isinstance(a, str) and a.strip()})), title, name), readable
 
 
 def _level(raw: dict, organisation: str) -> Level:
@@ -212,7 +237,7 @@ def _level(raw: dict, organisation: str) -> Level:
     product = variant.get("product")
     label = _digest(variant.get("sku"), variant.get("skuAliases"), variant.get("title"),
                     product.get("name") if isinstance(product, dict) else product)
-    return Level(*ids, _codes(variant), tuple(a if type(a) is int else None for a in amounts), _digest(ids, label, amounts), label)
+    return Level(*ids, *_codes(variant), tuple(a if type(a) is int else None for a in amounts), _digest(ids, label, amounts), label)
 
 
 def _link(products: dict, levels: dict) -> list[tuple]:
@@ -239,50 +264,58 @@ def _link(products: dict, levels: dict) -> list[tuple]:
     return [(why(variant), found) for variant, found in items.items()]
 
 
+def _proof(items, levels) -> tuple[dict, Counter]:
+    """What the finished lists prove, and safe counts of what they do not. A check is PASS only when every stock
+    item passed it; an item outside the product list leaves its kit label unknown."""
+    why = Counter(held for held, _ in items)
+    counts = Counter({code: why[code] for code in ("not_listed", "kit_unknown") if why[code]})
+    missing = sum(None in level.amounts for level in levels.values())
+    if missing:
+        counts["quantity"] = missing
+    return {**dict.fromkeys(CHECKS, "PASS"), "links": "FAIL" if why["not_listed"] else "PASS",
+            "kit_labels": "FAIL" if why["kit_unknown"] else UNKNOWN if why["not_listed"] else "PASS"}, counts
+
+
 # --- From ShipSidekick items to internal SKUs -------------------------------------------------------------------
 
-def _meaning(rules, codes) -> tuple[set, str | None]:
-    """(the internal SKUs an item's codes and name point to, the SKU it is a kit part of), by the client's rules only."""
-    if codes is None:
-        return set(), None
-    sku, aliases, title, name = codes
-    item = {"sku": sku, "aliases": list(aliases), "title": title, "product": name}
-    found = ssk_check.match_level(rules, item) or {}
-    if found.get("covers"):
-        return set(), found["covers"]
-    each = [ssk_check.match_level(rules, {**item, "sku": code, "aliases": []}) or {} for code in (sku, *aliases) if code]
-    return {m["sku"] for m in (found, *each) if m.get("sku")}, None
+def _meaning(rules, level: Level) -> tuple[set, set]:
+    """(the internal SKUs an item's codes and name point to, why it may not be used), by the client's rules only.
+    A held item still names its SKUs, so they are held with it."""
+    sku, aliases, title, name = level.codes
+    codes, item = [code for code in (sku, *aliases) if code], {"sku": sku, "aliases": list(aliases), "title": title, "product": name}
+    found = [ssk_check.match_level(rules, item)]
+    found += [ssk_check.match_level(rules, {**item, "sku": code, "aliases": []}) for code in codes]
+    skus = {match["sku"] for match in found if match and match.get("sku")}
+    # A code the rules list as an open question is never settled by another code of the same item.
+    pending = any(code.upper() in getattr(rules, "pending", {}) for code in codes)
+    return skus, {why for why, true in (("pending", pending), ("unreadable_item", not level.readable),
+                                        ("ambiguous", len(skus) > 1)) if true}
 
 
-def _kit_skus(rules, matched: dict, parts: list) -> set:
-    """The SKUs the client's rules work out from kit parts here. Only their names are used: the split itself is not."""
-    if not parts or not hasattr(rules, "decompose_stock"):
-        return set(parts)
-    blank = {"sku": "", **dict.fromkeys(QUANTITIES, 0)}
-    return set(parts) | set(rules.decompose_stock({sku: [blank] * len(found) for sku, found in matched.items()},
-                                                  [{**blank, "covers": sku} for sku in parts]))
+def _kit_skus(rules) -> set:
+    """Every SKU the client's rules work out from kit parts, whatever this run returned: a part that is absent or
+    can't be recognised is not a proven zero. Only the SKU names are asked for; the split is never used."""
+    if not hasattr(rules, "decompose_stock"):
+        return set()
+    return set(rules.decompose_stock({}, [{"covers": sku} for sku in rules.skus]))
 
 
 def _rows(rules, items) -> tuple[list, Counter]:
     """One row per internal SKU with ShipSidekick's quantities, or None and the reason, and every reason counted."""
-    matched, parts, ambiguous, reasons = {}, [], set(), Counter()
+    matched, holds, reasons = defaultdict(list), defaultdict(set), Counter()
     for held, levels in items:
-        skus, part = _meaning(rules, levels[0].codes)
-        if part:
-            parts.append(part)
-        elif len(skus) == 1:
-            matched.setdefault(skus.pop(), []).append((held, levels))
-        elif skus:
-            ambiguous |= skus
-        else:
-            reasons["unmatched"] += 1
-    kits, rows = _kit_skus(rules, matched, parts), []
+        skus, why = _meaning(rules, levels[0])
+        reasons.update(why or ([] if skus else ["unmatched"]))
+        for sku in skus:
+            holds[sku] |= why
+            matched[sku].append((held, levels))
+    kits, rows = _kit_skus(rules), []
     for sku in rules.skus:
-        found, amounts, notes = matched.get(sku, []), None, []
+        found, amounts = matched[sku], None
         if sku in kits:
             notes = ["kit_part"]
-        elif sku in ambiguous:
-            notes = ["ambiguous"]
+        elif holds[sku]:
+            notes = sorted(holds[sku])
         elif not found:
             notes = ["absent"]
         elif len(found) > 1:
@@ -296,27 +329,22 @@ def _rows(rules, items) -> tuple[list, Counter]:
             values = [a for column in columns for a in column]
             notes = [code for code, true in (("kit", held == "kit"), ("quantity", None in values),
                                              ("negative", any(a is not None and a < 0 for a in values))) if true]
-        reasons.update(notes)
+        reasons.update(code for code in notes if code not in PER_ITEM)
         rows.append({"sku": sku, "label": rules.labels.get(sku, ""), "quantities": amounts, "notes": notes})
     return rows, reasons
 
 
 # --- One run --------------------------------------------------------------------------------------------------
 
-def _stamp() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _result(job: Job, status: str, reasons, requests: int, checks=None, fields=None, read=None, **more) -> dict:
+def _result(job: Job, status: str, reasons, read: Reader, checks=None, fields=None, **more) -> dict:
     return {"client_id": job.client_id, "status": status, "provisional": True,
             "reasons": [{"code": code, "count": count, "text": REASONS[code]} for code, count in sorted(dict(reasons).items())],
-            "rules_status": job.rules_status, "rules_version": job.rules_version, "requests": requests, "read": read,
+            "rules_status": job.rules_status, "rules_version": job.rules_version, "requests": read.sent, "read": read.window,
             "checks": checks or dict.fromkeys(CHECKS, UNKNOWN), "fields": fields or dict.fromkeys(QUANTITIES, UNKNOWN), **more}
 
 
-def snapshot(job: Job, read: ssk_reader.Reader) -> dict:
-    """One run. Numbers are returned only when the store, the lists and the links are all proven."""
-    begun = _stamp()
+def snapshot(job: Job, read: Reader) -> dict:
+    """One run. Numbers are returned only when the store, the lists and the item's links are proven."""
     try:
         organisation = _own_id(read, job)
         products = read.all("/products", {"includeChildOrgs": "false", "includeArchived": "true"},
@@ -331,16 +359,16 @@ def snapshot(job: Job, read: ssk_reader.Reader) -> dict:
         checks = dict.fromkeys(CHECKS, UNKNOWN)
         if held.code in DISPROVES:
             checks[DISPROVES[held.code]] = "FAIL"
-        return _result(job, UNKNOWN if held.code.startswith("empty_") else INCOMPLETE, {held.code: 1}, read.sent, checks)
-    done = {"checks": dict.fromkeys(CHECKS, "PASS"), "read": {"from": begun, "to": _stamp()},
-            "fields": {name: "FAIL" if any(level.amounts[i] is None for level in levels.values()) else "PASS"
-                       for i, name in enumerate(QUANTITIES)}}
+        return _result(job, UNKNOWN if held.code.startswith("empty_") else INCOMPLETE, {held.code: 1}, read, checks)
+    checks, reasons = _proof(items, levels)
+    fields = {name: "FAIL" if any(level.amounts[i] is None for level in levels.values()) else "PASS" for i, name in enumerate(QUANTITIES)}
     if not STOCK_BEHAVIOUR_REVIEWED:
-        return _result(job, UNKNOWN, {"not_reviewed": 1}, read.sent, **done)
-    rows, reasons = _rows(job.rules, items)
+        return _result(job, UNKNOWN, {**reasons, "not_reviewed": 1}, read, checks, fields)
+    rows, found = _rows(job.rules, items)
+    reasons.update(found)
     if job.rules_status != "APPROVED":
         reasons["not_approved"] = 1
-    return _result(job, REVIEW if reasons else READ, reasons, read.sent, **done, skus=rows)
+    return _result(job, REVIEW if reasons else READ, reasons, read, checks, fields, skus=rows)
 
 
 runs = ssk_reader.Runs("stock check")
@@ -356,7 +384,7 @@ def start(job: Job):
     """Starts a run in the background, or raises Refused. The previous result is forgotten first."""
     read = reader(job)
     try:
-        runs.start(job.basis, lambda: snapshot(job, read), lambda: _result(job, INCOMPLETE, {"failed": 1}, read.sent))
+        runs.start(job.basis, lambda: snapshot(job, read), lambda: _result(job, INCOMPLETE, {"failed": 1}, read))
     except ssk_reader.NotStarted as error:
         raise Refused(error.code) from None
 

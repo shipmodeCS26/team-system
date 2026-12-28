@@ -292,7 +292,7 @@ test("comparison: a lost, foreign or late answer is never shown", async () => {
 // #16, Slice 1: the ShipSidekick stock check. The page only repeats what the server proved.
 const AMOUNTS = { on_hand: 70, available: 0, committed: null, reserved: 5, damaged: -3, safety_stock: 2, quality_control: 1, incoming: 400 };
 const stocked = change => ({ client_id: "c", status: "REVIEW", provisional: true, reasons: [{ code: "not_approved", count: 1, text: "SKU mapping not approved." }], requests: 3, rules_status: "PROPOSED", rules_version: "v1",
-  checks: { store: "PASS", complete: "PASS", identity: "PASS", links: "PASS" }, fields: Object.fromEntries(Object.keys(AMOUNTS).map(k => [k, k === "committed" ? "FAIL" : "PASS"])), read: { from: "k1", to: "k2" },
+  checks: { store: "PASS", complete: "PASS", identity: "PASS", links: "PASS", kit_labels: "FAIL" }, fields: Object.fromEntries(Object.keys(AMOUNTS).map(k => [k, k === "committed" ? "FAIL" : "PASS"])), read: { from: "k1", to: "k2" },
   skus: [{ sku: "S1", label: "One", quantities: AMOUNTS, notes: ["quantity"] }, { sku: "S2", label: "", quantities: null, notes: ["absent"] }], ...change });
 const stockPage = (stock, client = "c") => { const { context, cells } = comparePage({ state: { client, stock } }, ["renderStock"]); context.renderStock(); return cells; };
 const stockText = cells => cells["stock-status"].textContent + cells["stock-rows"].innerHTML + cells["stock-extra"].innerHTML;
@@ -300,7 +300,7 @@ const stockText = cells => cells["stock-status"].textContent + cells["stock-rows
 test("stock: each quantity is shown separately, unknown is a dash and zero stays 0", () => {
   const cells = stockPage({ state: "done", result: stocked({}) });
   assert.deepStrictEqual(numbers(cells["stock-rows"].innerHTML), ["S1", "70", "0", "—", "5", "-3", "2", "1", "400", "", "S2", "—", "—", "—", "—", "—", "—", "—", "—", ""]);
-  for (const part of ["Needs review", "Provisional", "not a physical count", "SKU mapping not approved.", "proposed", "v1", "k2", "3 of 20", "committed FAIL", "right store PASS"]) assert.ok(stockText(cells).includes(part), part);
+  for (const part of ["Needs review", "Provisional", "not a physical count", "SKU mapping not approved.", "proposed", "v1", "k2", "3 of 20", "committed FAIL", "right store PASS", "kit labels FAIL", "Read k1 to k2"]) assert.ok(stockText(cells).includes(part), part);
   assert.ok(!/verified|undefined|null|NaN/i.test(stockText(cells)), stockText(cells));
   assert.ok(stockText(stockPage({ state: "done", result: stocked({ status: "READ", reasons: [] }) })).includes("Read from ShipSidekick"));
 });
@@ -313,6 +313,12 @@ test("stock: anything unproven shows its reason and never a number", () => {
       assert.ok(!/<td>(<strong>)?-?\d/.test(cells["stock-rows"].innerHTML) && !/undefined|null/.test(stockText(cells)), stockText(cells));
     }
   }
+});
+
+test("stock: a run that stopped shows when it tried to read", () => {
+  const at = read => stockText(stockPage({ state: "done", result: stocked({ status: "INCOMPLETE", skus: undefined, read, checks: {} }) }));
+  assert.ok(at({ from: "k1", to: "k2" }).includes("Stopped before everything was read: tried k1 to k2"));
+  assert.ok(at(null).includes("Nothing was read"));
 });
 
 test("stock: one client is needed, and a running or failed start is named", () => {

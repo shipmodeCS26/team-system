@@ -236,9 +236,11 @@ Render settings, all needed, all unset by default:
 `POST /api/inventory/ssk-stock` starts a run (sign-in and page token); `GET` only shows its state. A run sends at most 20
 requests, one second apart, with no retry. Numbers appear only when ShipSidekick's client list, every product and every
 stock row name the client's own store, the pages and totals agree, and stock, items and products link by ID. A quantity
-ShipSidekick does not give is unknown, never 0. SKUs whose rules are not approved are at most "Needs review". **Even with
+ShipSidekick does not give is unknown, never 0. A SKU that depends on
+kit parts, or whose item has a code with an open question in the client's rules, shows no number. SKUs whose rules are not
+approved are at most "Needs review". **Even with
 the settings on, results stay UNKNOWN** until ShipSidekick's live behaviour is reviewed and `STOCK_BEHAVIOUR_REVIEWED` is
-changed in code. The shipment check above has its own settings, key, code gate and result; neither turns on the other.
+changed in code; until then a run only reports which checks and fields passed or failed. The shipment check above has its own settings, key, code gate and result; neither turns on the other.
 They share one turn: they never run together, and any two starts are ten minutes apart. That holds for one server process
 only, so before any live run confirm in Render that there is one instance and one worker, and start none during a deploy.
 To turn it off, remove `SSK_STOCK_ENABLED`.
