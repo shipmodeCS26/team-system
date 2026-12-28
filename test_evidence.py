@@ -183,6 +183,16 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(data["skus"])
         self.assertTrue(all(row["physical_on_hand"]["state"] == "UNKNOWN" for row in data["skus"]))
 
+    def test_an_unknown_shipsidekick_quantity_stays_unknown_and_is_an_issue(self):
+        quantities = dict.fromkeys(("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock"), 0)
+        level = {"sku": "CAP-MAGNESIUM-360", "title": "Magnesium", "product": "", "aliases": [], "bundle": False,
+                 "locations": 1, **quantities, "available": None}
+        store = {"id": "puravita", "levels": [level], "truncated": False, "fetched_at": "2026-12-21T07:01:00+00:00"}
+        with patch.dict(self.ENV, {"SSK_API_ENABLED": "true"}), patch("app.ssk_source.read_stores", return_value=[store]):
+            row = self.get("?client_id=puravita")[0].get_json()["skus"][0]
+        self.assertEqual((row["ssk"]["available"], row["ssk"]["committed"]), (None, 0))
+        self.assertIn("Sheet vs ShipSidekick: ShipSidekick gave no usable number for: available", row["issues"])
+
     def test_a_client_without_rules_shows_nothing_as_zero(self):
         data = self.get("?client_id=vitalia")[0].get_json()
         self.assertEqual((data["skus"], data["rule_status"]), ([], "NONE"))

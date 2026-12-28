@@ -165,6 +165,34 @@ test("the evidence view keeps the needed and proven days when a whole source fai
   assert.ok(!/undefined|null|through/.test(cells["evidence-rows"].innerHTML.split("<td>")[5]));
 });
 
+// #16: a ShipSidekick quantity that is unknown is a dash on the card and UNKNOWN in the export, never 0 or blank.
+const sskClient = () => ({ client_id: "c", environment: "production", fetched_at: "2026-12-21T07:01:00Z", unmatched_sheet: [], blank_skus: 0, duplicate_skus: [],
+  skus: [{ sku: "S1", label: "One", ssk_skus: ["A"], basis: "", sheet_remaining: 0, status: "REVIEW", notes: ["No usable number"], vs_available: null, vs_available_committed: null,
+           ssk: { available: null, committed: 0, incoming: null, damaged: 0 } },
+         { sku: "S2", label: "Two", ssk_skus: [], basis: "", sheet_remaining: 5, status: "REVIEW", notes: ["Not found"], vs_available: null, vs_available_committed: null, ssk: null }],
+  unmatched_ssk: [{ sku: "G", title: "Gift", available: null, committed: 0 }, { sku: "H", title: "Hat", available: 0, committed: null }], components: [{ sku: "K", title: "Kit", available: null, note: "Kit" }, { sku: "Z", title: "Zero", available: 0, note: "Kit" }] });
+
+test("ssk card: an unknown quantity is a dash and a real zero stays 0", () => {
+  const { context, cells } = page(["sskRows", "sskReviewRows", "renderSsk"], { state: { ssk: [sskClient()] } });
+  context.renderSsk();
+  assert.deepStrictEqual(numbers(cells["ssk-rows"].innerHTML).slice(1, 8), ["0", "—", "0", "—", "0", "—", "—"]);
+  assert.ok(cells["ssk-extra"].innerHTML.includes("Gift · — available"), cells["ssk-extra"].innerHTML);
+});
+
+test("ssk export: unknown is written UNKNOWN, zero is 0 and not applicable is blank", () => {
+  let csv = "";
+  const { context } = page(["sskRows", "sskReviewRows", "exportSsk"], { state: { ssk: [sskClient()] },
+    Blob: class { constructor(parts) { csv = parts.join(""); } }, URL: { createObjectURL: () => "", revokeObjectURL() {} }, document: { createElement: () => ({ click() {} }) } });
+  context.exportSsk();
+  const rows = Object.fromEntries(csv.split("\r\n").map(line => line.slice(1, -1).split('","')).map(cells => [cells[5] || cells[3], cells.slice(6, 13)]));
+  assert.deepStrictEqual(rows["A"], ["0", "UNKNOWN", "0", "UNKNOWN", "0", "", ""]);
+  assert.deepStrictEqual(rows["S2"], ["5", "", "", "", "", "", ""]);
+  assert.deepStrictEqual(rows["G"], ["", "UNKNOWN", "0", "", "", "", ""]);
+  assert.deepStrictEqual(rows["H"], ["", "0", "UNKNOWN", "", "", "", ""]);
+  assert.deepStrictEqual(rows["K"], ["", "UNKNOWN", "", "", "", "", ""]);
+  assert.deepStrictEqual(rows["Z"], ["", "0", "", "", "", "", ""]);
+});
+
 // #100, plan 2: the one-day ShipSidekick comparison. The page only repeats what the server proved.
 // The page's own rule wording, so a helper the page does not have can never be supplied by this test.
 const ruleStatusText = vm.runInNewContext(fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8").match(/^const ruleStatusText=.*$/m)[0] + ";ruleStatusText");

@@ -7,10 +7,12 @@ should equal the Sheet's "Remaining" is an open business rule, so both
 """
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 
 import client_rules
 from inventory import ERROR_VALUE
+from ssk_source import QUANTITIES
 
 
 def _int(value):
@@ -25,6 +27,10 @@ def _int(value):
     return int(number) if number.is_integer() else None
 
 
+def _names(quantities, test):
+    return ", ".join(k.replace("_", " ") for k, value in quantities.items() if test(value))
+
+
 KIT_USED = "Used to split kits (see MUR003–MUR005)"
 
 
@@ -32,6 +38,21 @@ def _match(rules, product, variant, sku):
     if rules is None:
         return None
     return rules.shopify_match({"product": product, "variant": variant, "sku": sku})
+
+
+def _split_kits(rules, by_sku, components):
+    """The client's own kit split. An unknown quantity goes in as NaN, which stays NaN through the rules'
+    arithmetic, and comes out as None. The rule module itself is not changed: its version is a hash of its source."""
+    if not hasattr(rules, "decompose_stock"):
+        return {}
+    def known(level):
+        return {k: math.nan if k in QUANTITIES and v is None else v for k, v in level.items()}
+    derived = rules.decompose_stock({sku: [known(v) for v in found] for sku, found in by_sku.items()},
+                                    [known(v) for v in components])
+    for item in derived.values():
+        if item["quantities"]:
+            item["quantities"] = {k: None if v != v else v for k, v in item["quantities"].items()}
+    return derived
 
 
 def match_level(rules, level):
@@ -92,7 +113,7 @@ def compare(client_id, levels, sheet, truncated=False):
         sku = match_sheet_row(rules, row["product"])
         (sheet_rows[sku].append(row) if sku else sheet_unmatched.append(row["product"]))
 
-    derived = rules.decompose_stock(by_sku, components) if hasattr(rules, "decompose_stock") else {}
+    derived = _split_kits(rules, by_sku, components)
 
     out = []
     for sku in (rules.skus if rules else ()):
@@ -121,24 +142,28 @@ def compare(client_id, levels, sheet, truncated=False):
             quantities, ssk_skus, basis = item["quantities"], item["sources"], item["basis"]
             if item.get("review"):
                 notes.append(item["review"])
-            elif any(value < 0 for value in quantities.values()):
-                negative = ", ".join(k.replace("_", " ") for k, value in quantities.items() if value < 0)
+            elif negative := _names(quantities, lambda v: v is not None and v < 0):
                 notes.append(f"Negative after splitting kits ({negative}): fewer parts than Teflon tapes")
         elif len(ssk) == 1:
             quantities = {k: ssk[0][k] for k in ("available", "committed", "incoming", "damaged",
                                                   "reserved", "quality_control")}
-            if any(value < 0 for value in quantities.values()):
-                negative = ", ".join(k.replace("_", " ") for k, value in quantities.items() if value < 0)
+            if negative := _names(quantities, lambda v: v is not None and v < 0):
                 notes.append(f"Negative ShipSidekick quantity ({negative})")
         elif len(ssk) > 1:
             notes.append("Several ShipSidekick SKUs match (" + ", ".join(v["sku"] or v["title"] for v in ssk)
                          + "); not added together")
         else:
             notes.append("Not found in ShipSidekick")
+        unknown = _names(quantities or {}, lambda v: v is None)
+        if unknown:
+            notes.append(f"ShipSidekick gave no usable number for: {unknown}")
         diffs = {"vs_available": None, "vs_available_committed": None}
         if quantities and sheet_value is not None:
-            diffs = {"vs_available": quantities["available"] - sheet_value,
-                     "vs_available_committed": quantities["available"] + quantities["committed"] - sheet_value}
+            available, committed = quantities["available"], quantities["committed"]
+            if available is not None:
+                diffs["vs_available"] = available - sheet_value
+                if committed is not None:
+                    diffs["vs_available_committed"] = available + committed - sheet_value
         if not notes and list(diffs.values()).count(0) == 1:
             # Which ShipSidekick number the Sheet should equal is undecided (#16), so a match on one
             # basis only is not a reconciliation.

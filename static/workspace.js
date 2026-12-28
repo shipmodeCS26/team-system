@@ -237,12 +237,12 @@ function renderSsk(){
 }
 const loadSsk=makePanelLoader(state,(...a)=>api(...a),"ssk","/api/ssk/inventory",()=>renderSsk());
 function sskReviewRows(){return (state.ssk||[]).filter(c=>!c.error).flatMap(c=>[
-  ...c.unmatched_ssk.map(v=>[clientName(c.client_id),"",v.title,v.sku,"",v.available,v.committed,"","","","","NOT IN RULES","ShipSidekick SKU not in this client's rules"]),
-  ...c.components.map(v=>[clientName(c.client_id),"",v.title,v.sku,"",v.available,"","","","","","NOT MATCHED",v.note])])}
+  ...c.unmatched_ssk.map(v=>[clientName(c.client_id),"",v.title,v.sku,"",v.available??"UNKNOWN",v.committed??"UNKNOWN","","","","","NOT IN RULES","ShipSidekick SKU not in this client's rules"]),
+  ...c.components.map(v=>[clientName(c.client_id),"",v.title,v.sku,"",v.available??"UNKNOWN","","","","","","NOT MATCHED",v.note])])}
 function exportSsk(){
   const rows=sskRows(), review=sskReviewRows();if(!rows.length&&!review.length)return;
   const cell=v=>'"'+String(v??"").replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"';
-  const q=(r,k)=>r.ssk?r.ssk[k]:"";
+  const q=(r,k)=>r.ssk?r.ssk[k]??"UNKNOWN":"";
   const src={};for(const c of state.ssk||[])src[clientName(c.client_id)]=[c.environment==="test"?"TEST (not production)":"production",c.fetched_at||""];
   const data=[["client","ssk_environment","ssk_read_at","sku","label","shipsidekick_skus","sheet_remaining","ssk_available","ssk_committed","ssk_incoming","ssk_damaged","diff_vs_available","diff_vs_available_committed","status","notes"],...[...rows.map(r=>[clientName(r.client),r.sku,r.label,r.ssk_skus.join(" "),r.sheet_remaining,q(r,"available"),q(r,"committed"),q(r,"incoming"),q(r,"damaged"),r.vs_available,r.vs_available_committed,r.status,r.notes.join("; ")]),...review].map(r=>[r[0],...(src[r[0]]||["",""]),...r.slice(1)])];
   const url=URL.createObjectURL(new Blob([data.map(row=>row.map(cell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));

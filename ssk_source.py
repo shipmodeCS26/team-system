@@ -50,7 +50,9 @@ ERRORS = {
     "read_failed": "The ShipSidekick data could not be read.",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
-QUANTITIES = ("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock")
+QUANTITIES = {"available": "availableQuantity", "committed": "committedQuantity", "incoming": "incomingQuantity",
+              "reserved": "reservedQuantity", "damaged": "damagedQuantity",
+              "quality_control": "qualityControlQuantity", "safety_stock": "safetyStockQuantity"}
 
 
 class SourceError(ValueError):
@@ -158,7 +160,8 @@ def get_all(key, path, params=None, each=None):
 
 
 def _qty(value):
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+    """A whole number, or None when ShipSidekick did not give one. Never a made-up zero."""
+    return value if type(value) is int else None
 
 
 def inventory_levels(key):
@@ -178,13 +181,9 @@ def inventory_levels(key):
             "sku": sku, "title": title, "product": name, "bundle": bundle,
             "aliases": sorted({str(a).strip() for a in variant.get("skuAliases") or [] if str(a).strip()}),
             **{q: 0 for q in QUANTITIES}, "locations": 0})
-        item["available"] += _qty(row.get("availableQuantity"))
-        item["committed"] += _qty(row.get("committedQuantity"))
-        item["incoming"] += _qty(row.get("incomingQuantity"))
-        item["reserved"] += _qty(row.get("reservedQuantity"))
-        item["damaged"] += _qty(row.get("damagedQuantity"))
-        item["quality_control"] += _qty(row.get("qualityControlQuantity"))
-        item["safety_stock"] += _qty(row.get("safetyStockQuantity"))
+        for name, field in QUANTITIES.items():  # one unknown warehouse makes that total unknown
+            value = _qty(row.get(field))
+            item[name] = None if value is None or item[name] is None else item[name] + value
         item["locations"] += 1
     return list(variants.values()), truncated
 
