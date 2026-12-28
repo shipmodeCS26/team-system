@@ -216,10 +216,12 @@ def _placed(raw: dict, day: date) -> bool:
 
 
 class Reader:
-    """One run's requests: one at a time, never repeated, and never more than MAX_REQUESTS."""
+    """One run's requests: one at a time, never repeated, and never more than MAX_REQUESTS.
+    `times` holds when each source was read, so a run that breaks can still say what it finished."""
 
     def __init__(self, key):
         self.key, self.sent = key, 0
+        self.times = {"sheet_read": None, "shipsidekick_read": None}
 
     def get(self, path, params) -> dict:
         if self.sent >= MAX_REQUESTS:
@@ -393,6 +395,9 @@ def _sheet_day(rows, numbers, job: Job) -> tuple[dict, Counter]:
 
 # --- Comparing ------------------------------------------------------------------------------------------------
 
+CHECKS = ("dates", "paging", "identity", "store")
+
+
 def _stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -400,13 +405,13 @@ def _stamp() -> str:
 def _result(job: Job, status: str, reasons, **more) -> dict:
     return {"client_id": job.client_id, "date": job.day.isoformat(), "status": status, "provisional": True,
             "reasons": [{"code": code, "count": count, "text": REASONS[code]} for code, count in sorted(dict(reasons).items())],
-            "rules_status": client_rules.approval_status(job.rules), "rules_version": _version(job.rules), **more}
+            "rules_status": client_rules.approval_status(job.rules), "rules_version": _version(job.rules),
+            "checks": dict.fromkeys(CHECKS, UNKNOWN), **more}
 
 
-def compare(job: Job, read_sheet) -> dict:
+def compare(job: Job, read_sheet, reader: Reader) -> dict:
     """One run. `read_sheet` returns ((rows, Sheet row numbers), None) or (None, reason)."""
-    checks = dict.fromkeys(("dates", "paging", "identity", "store"), UNKNOWN)
-    times, reader = {"sheet_read": None, "shipsidekick_read": None}, Reader(job.key)
+    checks, times = dict.fromkeys(CHECKS, UNKNOWN), reader.times
 
     def answer(status, reasons, **more):
         return _result(job, status, reasons, checks=checks, requests=reader.sent, **times, **more)
@@ -500,11 +505,12 @@ def start(job: Job, read_sheet):
         _state = mine
 
     def work():
+        reader = Reader(job.key)
         try:
-            result = compare(job, read_sheet)
+            result = compare(job, read_sheet, reader)
         except Exception as error:  # noqa: BLE001 - a run always ends, and only the error's type is logged
             log.warning("comparison failed type=%s", type(error).__name__)
-            result = _result(job, INCOMPLETE, {"failed": 1})
+            result = _result(job, INCOMPLETE, {"failed": 1}, requests=reader.sent, **reader.times)
         with _lock:
             mine.update(result=result, at=now())
     try:

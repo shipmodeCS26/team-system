@@ -103,7 +103,7 @@ class Base(unittest.TestCase):
         self.store = store
         rows = sheet if callable(sheet) else (lambda: ((list(sheet), list(range(2, len(sheet) + 2))), None))
         with patch("ssk_source.requests.get", store):
-            return c.compare(job, rows)
+            return c.compare(job, rows, c.Reader(job.key))
 
     def reasons(self, out):
         return {r["code"] for r in out["reasons"]}
@@ -559,6 +559,26 @@ class RouteTests(Base):
         out = self.get().json
         self.assertEqual((out["state"], out["result"]["status"], out["result"]["reasons"][0]["code"]), ("done", "INCOMPLETE", "failed"))
         self.assertNotIn("Jane", json.dumps(out) + str(logs.output))
+
+    def test_an_unexpected_error_answers_with_every_field_the_page_reads(self):
+        clock = [1000.0]
+        with patch.object(c, "now", lambda: clock[0]):
+            self.fake = Store([ship(1)], change=lambda *a: Reply({}, 429))
+            self.post()
+            self.finish()
+            held = self.get().json["result"]                       # an ordinary INCOMPLETE result
+            clock[0] += c.COOLDOWN
+            self.fake = Store([ship(1)])
+            self.post()
+            with patch.object(c, "_prove_store", side_effect=RuntimeError("Jane Private")), self.assertLogs(level="WARNING"):
+                self.finish()
+            failed = self.get().json["result"]
+        self.assertEqual((failed["status"], failed["reasons"][0]["code"]), ("INCOMPLETE", "failed"))
+        self.assertEqual(set(failed), set(held))
+        self.assertEqual(failed["checks"], dict.fromkeys(("dates", "paging", "identity", "store"), "UNKNOWN"))
+        self.assertEqual((failed["requests"], failed["shipsidekick_read"]), (1, None))
+        self.assertEqual(set(failed["sheet_read"]), {"from", "to"})   # that read did finish
+        self.assertNotIn("Jane", json.dumps(failed))
 
     def test_a_thread_that_cannot_start_does_not_block_the_next_run(self):
         with patch.object(c, "spawn", side_effect=RuntimeError("no threads")):

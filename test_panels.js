@@ -216,6 +216,20 @@ test("comparison: one start, then only polling", async () => {
   assert.strictEqual(state.compare.state, "done");
 });
 
+test("comparison: a run that broke keeps its Incomplete result and reason on the page", async () => {
+  // The server's answer after an unexpected error, then the same answer without any optional detail.
+  const broke = { client_id: "c", date: "2026-10-08", status: "INCOMPLETE", provisional: true, reasons: [{ code: "failed", count: 1, text: "The comparison stopped." }], rules_status: "PROPOSED", rules_version: "v1" };
+  const full = { ...broke, checks: { dates: "UNKNOWN", paging: "UNKNOWN", identity: "UNKNOWN", store: "UNKNOWN" }, requests: 1, sheet_read: { from: "s1", to: "s2" }, shipsidekick_read: null };
+  for (const result of [full, broke]) {
+    const state = { client: "c", panelRequests: {} };
+    const { cells, run } = compareRun([{ state: "running" }, { state: "done", client_id: "c", date: "2026-10-08", result }], state);
+    await run("2026-10-08");
+    assert.deepStrictEqual([state.compare.state, cells["compare-status"].textContent, cells["compare-error"].hidden], ["done", "Incomplete", true]);
+    assert.ok(cells["compare-rows"].innerHTML.includes("The comparison stopped."));
+    assert.ok(cells["compare-extra"].innerHTML.includes("dates UNKNOWN") && !/undefined|null|NaN/.test(cells["compare-extra"].innerHTML), cells["compare-extra"].innerHTML);
+  }
+});
+
 test("comparison: a refused start is shown and nothing is polled", async () => {
   const state = { client: "c", panelRequests: {} };
   const { calls, run } = compareRun([new Error("Switched off.")], state);
