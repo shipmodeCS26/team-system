@@ -8,7 +8,7 @@ import io
 import json
 import os
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from zoneinfo import ZoneInfo
 
@@ -40,7 +40,7 @@ import clarifications
 import daily_orders
 import order_check
 import ssk_check
-import ssk_sales
+import ssk_compare
 import ssk_source
 
 app = Flask(__name__)
@@ -639,34 +639,47 @@ def calculated_inventory():
         return jsonify(error="Inventory configuration is invalid or incomplete."), 503
 
 
+def always_signed_in(fn):
+    """Sign-in even when every connection is off: a comparison is private in any mode."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not signin_configured():
+            return jsonify(error="Sign-in is not configured. Nothing is compared."), 503
+        if not signed_in(request.authorization):
+            return Response("Sign in to your Shipmode workspace.", 401, {"WWW-Authenticate": 'Basic realm="Shipmode workspace", charset="UTF-8"'})
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def refused(error):
+    return jsonify(error=str(error), code=error.code), error.status
+
+
 @app.get("/api/inventory/sales-parity")
-@protected
+@always_signed_in
 def sales_parity():
-    """#100: compares ShipSidekick-derived daily usage with the Sheet's Daily Sales for one client, for
-    the days both cover, so a client can be checked before switching to ShipSidekick. Read-only."""
-    selected = request.args.get("client_id", "")
-    if selected not in {client["id"] for client in CLIENTS}:
-        return jsonify(error="Choose one client."), 400
-    rules = client_rules.package(selected)
-    if rules is None:
-        return jsonify(error="No inventory rules are defined for this client yet."), 409
-    if not ssk_source.enabled():
-        return jsonify(error=ssk_source.ERRORS["not_configured"]), 503
-    loaded, reason = daily_sales_rows(selected)
-    if loaded is None:
-        return jsonify(error=reason), 503
-    today = datetime.now(ssk_sales.ET).date()
-    start = today - timedelta(days=ssk_sales.DEFAULT_DAYS)
+    """#100: the state of the one-day ShipSidekick vs. Daily Sales comparison. Never reads either source."""
     try:
-        sales = ssk_sales.snapshot(selected, start, rules.organization)
-    except ssk_source.SourceError as error:
-        status = 202 if error.code == "loading" else 503
-        return jsonify(error=ssk_sales.message(error.code), loading=error.code == "loading"), status
-    rows, numbers = loaded
-    sheet = eod.build_eod(rows, rules, numbers) if rows else {}
-    ssk = eod.build_eod(sales["rows"], rules) if sales["rows"] else {}
-    return {"client_id": selected, "read_at": sales["read_at"],
-            **ssk_sales.parity(sheet, ssk, sales["covered"], rules.skus)}
+        return ssk_compare.view(ssk_compare.prepare(request.args.get("client_id"), request.args.get("date"), warehouse_today()))
+    except ssk_compare.Refused as error:
+        return refused(error)
+
+
+@app.post("/api/inventory/sales-parity")
+@always_signed_in
+def start_sales_parity():
+    """#100: starts that comparison for the one client and day the private settings allow. Read-only."""
+    if not csrf_ok():
+        return jsonify(error="Refresh the workspace and try again."), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error="Send the client and day as a JSON object."), 400
+    try:
+        job = ssk_compare.prepare(body.get("client_id"), body.get("date"), warehouse_today())
+        ssk_compare.start(job, lambda: daily_sales_rows(job.client_id))
+    except ssk_compare.Refused as error:
+        return refused(error)
+    return ssk_compare.view(job), 202
 
 
 @app.get("/api/shopify/sku-check")

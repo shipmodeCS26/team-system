@@ -44,7 +44,7 @@ function render(){
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
   $("monitoring-count").textContent=`${rows.filter(r=>r.tier==="monitoring").length} under 5 days · ${rows.filter(r=>r.tier==="delivered").length} delivered`;
   document.querySelectorAll(".selected-client-name").forEach(el=>el.textContent=state.client==="all"?"all clients":clientName(state.client));
-  if(state.section==="inventory"){renderInventory();renderDaily()}
+  if(state.section==="inventory"){renderInventory();renderDaily();renderCompare()}
 }
 function renderInventory(){
   const sources=state.inventorySources||[], loaded=sources.filter(s=>!s.error), selected=state.client==="all"?null:loaded[0];
@@ -268,6 +268,39 @@ function renderDaily(){
   $("daily-extra").innerHTML=(r.exceptions.length?"":'<div class="eod-card"><strong>No order exceptions</strong><small>Every order matched, apart from any timing below.</small></div>')+r.exceptions.map(list).join("")+r.timing_orders.map(list).join("")+(info.length?`<div class="eod-card"><strong>Notes</strong>${info.map(n=>`<small>${esc(n)}</small>`).join("")}</div>`:"");
   $("daily-export").disabled=false;
 }
+// #100: one-day ShipSidekick vs. Daily Sales check. Numbers show only for the two statuses that prove them.
+function renderCompare(){
+  const c=state.compare,r=c&&c.state==="done"?c.result:null,one=state.client!=="all",running=c?.state==="running";
+  const fmt=n=>n==null?"—":Number(n).toLocaleString();
+  const names={EQUAL_ON_THIS_DAY:"Equal on this day",DIFFERENT:"Different",REVIEW:"Needs review",NO_OVERLAP:"Nothing to compare",INCOMPLETE:"Incomplete",UNKNOWN:"Unknown"};
+  const proven=!!r&&["EQUAL_ON_THIS_DAY","DIFFERENT"].includes(r.status);
+  const empty=(title,text)=>`<tr><td colspan="4" class="empty-cell"><strong>${esc(title)}</strong>${esc(text)}</td></tr>`;
+  $("compare-start").disabled=!one||running;
+  $("compare-status").textContent=r?names[r.status]||"Unknown":running?"Comparing…":"Not checked";
+  $("compare-error").hidden=c?.state!=="failed";$("compare-error").textContent=c?.state==="failed"?c.error:"";
+  $("compare-rows").innerHTML=proven?r.units.map(u=>`<tr><td><strong>${esc(u.sku)}</strong></td><td>${fmt(u.sheet)}</td><td>${fmt(u.shipsidekick)}</td><td>${fmt(u.difference)}</td></tr>`).join("")
+    :r?empty("No numbers shown",r.reasons.map(x=>`${x.text}${x.count>1?` (${x.count})`:""}`).join(" "))
+    :running?empty("Comparing…","ShipSidekick is read slowly on purpose. This can take a few minutes.")
+    :one?empty("Not checked","Choose a finished day, then Compare day."):empty("Choose one client","The check runs for one client and one day.");
+  const read=t=>t?`${date(t.from,true)} to ${date(t.to,true)}`:"not completed",check=name=>esc(r.checks?.[name]||"UNKNOWN");
+  $("compare-extra").innerHTML=r?`<div class="eod-card"><strong>${esc(clientName(r.client_id))} · ${esc(r.date)} · Provisional</strong>${proven?`<span>${fmt(r.rows.sheet)} Daily Sales rows · ${fmt(r.rows.shipsidekick)} ShipSidekick shipments</span><small>Only in Daily Sales: ${fmt(r.rows.only_in_sheet)} · only in ShipSidekick: ${fmt(r.rows.only_in_shipsidekick)} · same shipment, other items: ${fmt(r.rows.different_items)}</small>`:""}<small>This compares two records of what was shipped. It is not a stock check and approves no rule.</small><small>Checks: dates ${check("dates")} · complete list ${check("paging")} · record IDs ${check("identity")} · right store ${check("store")}</small><small>Daily Sales read ${esc(read(r.sheet_read))} · ShipSidekick read ${esc(read(r.shipsidekick_read))} · ${fmt(r.requests)} of 60 requests</small><small>SKU rules: ${esc(ruleStatusText(r.rules_status))} · version ${esc(r.rules_version)}</small></div>`:"";
+}
+async function runCompare(day,wait=ms=>new Promise(r=>setTimeout(r,ms))){
+  const client=state.client,path="/api/inventory/sales-parity",ticket=state.panelRequests.compare=(state.panelRequests.compare||0)+1;
+  const current=()=>state.panelRequests.compare===ticket&&state.client===client;
+  const show=value=>{if(current()){state.compare=value;renderCompare()}};
+  show({state:"running"});
+  try{
+    let answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client,date:day})});
+    for(let i=0;i<450&&answer.state==="running";i++){  // longer than the slowest run the server allows
+      await wait(3000);
+      if(!current())return;
+      answer=await api(`${path}?client_id=${encodeURIComponent(client)}&date=${encodeURIComponent(day)}`);
+    }
+    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client&&x.date===day);
+    show(mine?answer:{state:"failed",error:"No result is available for this client and day. Wait ten minutes, then try again."});
+  }catch(error){show({state:"failed",error:error.message})}
+}
 const checkDaily=makeDailyLoader(state,(...a)=>api(...a),()=>renderDaily());
 function exportDaily(){
   const r=state.daily?.result;if(!r||r.error)return;
@@ -447,7 +480,7 @@ function exportQueue(){
 }
 document.querySelectorAll("[data-section]").forEach(el=>el.addEventListener("click",()=>section(el.dataset.section)));
 document.querySelectorAll("[data-tier],[data-filter]").forEach(el=>el.addEventListener("click",()=>{state.filter=el.dataset.tier||el.dataset.filter;state.page=1;render()}));
-$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
+$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily","compare"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
 $("search").addEventListener("input",e=>{state.search=e.target.value;state.page=1;render()});
 $("carrier-filter").addEventListener("change",e=>{state.carrier=e.target.value;state.page=1;render()});
 $("previous").addEventListener("click",()=>{state.page--;render()});$("next").addEventListener("click",()=>{state.page++;render()});
@@ -460,9 +493,10 @@ $("inventory-refresh").addEventListener("click",loadInventory);
 {// The comparison day is US Eastern, whatever the browser's time zone.
 const eastern=d=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(d);
 const today=eastern(new Date()),yesterday=new Date(Date.parse(today+"T12:00:00Z")-864e5).toISOString().slice(0,10);
-$("daily-date").value=yesterday;$("daily-date").max=today}
+$("daily-date").value=yesterday;$("daily-date").max=today;$("compare-date").max=yesterday}
 $("daily-check").addEventListener("click",()=>{if($("daily-date").value)checkDaily($("daily-date").value)});
 $("daily-export").addEventListener("click",exportDaily);
+$("compare-start").addEventListener("click",()=>{if($("compare-date").value)runCompare($("compare-date").value)});
 $("daily-update-button").addEventListener("click",openDailyUpdate);
 $("eod-button").addEventListener("click",()=>openEodReport(false));
 $("eod-copy").addEventListener("click",copyEod);

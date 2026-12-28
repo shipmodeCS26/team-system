@@ -164,3 +164,88 @@ test("the evidence view keeps the needed and proven days when a whole source fai
   await context.loadEvidence();
   assert.ok(!/undefined|null|through/.test(cells["evidence-rows"].innerHTML.split("<td>")[5]));
 });
+
+// #100, plan 2: the one-day ShipSidekick comparison. The page only repeats what the server proved.
+// The page's own rule wording, so a helper the page does not have can never be supplied by this test.
+const ruleStatusText = vm.runInNewContext(fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8").match(/^const ruleStatusText=.*$/m)[0] + ";ruleStatusText");
+const comparePage = (globals, names = ["renderCompare"]) => page(names, { ruleStatusText, ...globals });
+const compared = change => ({ client_id: "c", date: "2026-10-08", status: "EQUAL_ON_THIS_DAY", provisional: true, reasons: [], requests: 7, rules_status: "PROPOSED", rules_version: "v1",
+  checks: { dates: "PASS", paging: "PASS", identity: "PASS", store: "PASS" }, sheet_read: { from: "s1", to: "s2" }, shipsidekick_read: { from: "k1", to: "k2" },
+  units: [{ sku: "S1", sheet: 3, shipsidekick: 0, difference: -3 }], rows: { sheet: 2, shipsidekick: 1, only_in_sheet: 1, only_in_shipsidekick: 0, different_items: 0 }, ...change });
+const shown = (compare, client = "c") => { const { context, cells } = comparePage({ state: { client, compare } }); context.renderCompare(); return cells; };
+
+test("comparison: equal is shown as provisional for one day, with its counts", () => {
+  const cells = shown({ state: "done", result: compared({}) });
+  const text = cells["compare-status"].textContent + cells["compare-rows"].innerHTML + cells["compare-extra"].innerHTML;
+  for (const part of ["Equal on this day", "Provisional", "not a stock check", "S1", "proposed", "v1", "s2", "k2", "7 of 60"]) assert.ok(text.includes(part), part);
+  assert.ok(!/verified|undefined|null/i.test(text), text);
+  assert.ok(cells["compare-rows"].innerHTML.includes("<td>0</td>"), "a real 0 stays 0");
+});
+
+test("comparison: anything unproven shows reasons and never a number or a match", () => {
+  for (const status of ["INCOMPLETE", "UNKNOWN", "REVIEW", "NO_OVERLAP", "SOMETHING_NEW"]) {
+    const cells = shown({ state: "done", result: compared({ status, units: undefined, rows: undefined, shipsidekick_read: null, reasons: [{ code: "x", count: 2, text: "Pages do not agree." }], checks: { dates: "PASS", paging: "FAIL", identity: "UNKNOWN", store: "UNKNOWN" } }) });
+    const text = cells["compare-status"].textContent + cells["compare-rows"].innerHTML + cells["compare-extra"].innerHTML;
+    assert.ok(text.includes("Pages do not agree.") && text.includes("FAIL") && !/Equal on|undefined|null/.test(text), status + text);
+    assert.ok(!/<td>-?\d/.test(cells["compare-rows"].innerHTML), status);
+  }
+});
+
+test("comparison: one client is needed, and a running or failed start is named", () => {
+  assert.strictEqual(shown(null, "all")["compare-start"].disabled, true);
+  assert.strictEqual(shown(null)["compare-start"].disabled, false);
+  assert.strictEqual(shown({ state: "running" })["compare-start"].disabled, true);
+  const failed = shown({ state: "failed", error: "Switched off." });
+  assert.deepStrictEqual([failed["compare-error"].hidden, failed["compare-error"].textContent, failed["compare-start"].disabled], [false, "Switched off.", false]);
+});
+
+const compareRun = (answers, state) => {
+  const calls = [];
+  const api = async (url, options = {}) => { calls.push([options.method || "GET", url, options.body]); const next = answers.shift(); if (next instanceof Error) throw next; return typeof next === "function" ? next() : next; };
+  const { context, cells } = comparePage({ state, api }, ["renderCompare", "runCompare"]);
+  return { calls, cells, run: day => context.runCompare(day, async () => {}) };
+};
+
+test("comparison: one start, then only polling", async () => {
+  const state = { client: "c", panelRequests: {} };
+  const running = { state: "running" }, done = { state: "done", client_id: "c", date: "2026-10-08", result: compared({}) };
+  const { calls, run } = compareRun([running, running, done], state);
+  await run("2026-10-08");
+  assert.deepStrictEqual(calls.map(c => c[0]), ["POST", "GET", "GET"]);
+  assert.deepStrictEqual(JSON.parse(calls[0][2]), { client_id: "c", date: "2026-10-08" });
+  assert.strictEqual(state.compare.state, "done");
+});
+
+test("comparison: a run that broke keeps its Incomplete result and reason on the page", async () => {
+  // The server's answer after an unexpected error, then the same answer without any optional detail.
+  const broke = { client_id: "c", date: "2026-10-08", status: "INCOMPLETE", provisional: true, reasons: [{ code: "failed", count: 1, text: "The comparison stopped." }], rules_status: "PROPOSED", rules_version: "v1" };
+  const full = { ...broke, checks: { dates: "UNKNOWN", paging: "UNKNOWN", identity: "UNKNOWN", store: "UNKNOWN" }, requests: 1, sheet_read: { from: "s1", to: "s2" }, shipsidekick_read: null };
+  for (const result of [full, broke]) {
+    const state = { client: "c", panelRequests: {} };
+    const { cells, run } = compareRun([{ state: "running" }, { state: "done", client_id: "c", date: "2026-10-08", result }], state);
+    await run("2026-10-08");
+    assert.deepStrictEqual([state.compare.state, cells["compare-status"].textContent, cells["compare-error"].hidden], ["done", "Incomplete", true]);
+    assert.ok(cells["compare-rows"].innerHTML.includes("The comparison stopped."));
+    assert.ok(cells["compare-extra"].innerHTML.includes("dates UNKNOWN") && !/undefined|null|NaN/.test(cells["compare-extra"].innerHTML), cells["compare-extra"].innerHTML);
+  }
+});
+
+test("comparison: a refused start is shown and nothing is polled", async () => {
+  const state = { client: "c", panelRequests: {} };
+  const { calls, run } = compareRun([new Error("Switched off.")], state);
+  await run("2026-10-08");
+  assert.deepStrictEqual([calls.length, state.compare.state, state.compare.error], [1, "failed", "Switched off."]);
+});
+
+test("comparison: a lost, foreign or late answer is never shown", async () => {
+  const running = { state: "running" };
+  for (const answer of [{ state: "none" }, { state: "done", client_id: "d", date: "2026-10-08", result: compared({ client_id: "d" }) }, { state: "done", client_id: "c", date: "2026-10-07", result: compared({ date: "2026-10-07" }) }]) {
+    const state = { client: "c", panelRequests: {} };
+    await compareRun([running, answer], state).run("2026-10-08");
+    assert.deepStrictEqual([state.compare.state, state.compare.result], ["failed", undefined]);
+  }
+  const state = { client: "c", panelRequests: {} };
+  const switched = () => { state.client = "d"; resetPanels(state, ["compare"]); return { state: "done", client_id: "c", date: "2026-10-08", result: compared({}) }; };
+  await compareRun([running, switched], state).run("2026-10-08");
+  assert.strictEqual(state.compare, null);
+});

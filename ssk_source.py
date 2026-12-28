@@ -119,17 +119,19 @@ def _retry_wait(value):
     return min(int(text), RETRY_WAIT_MAX) if text.isdecimal() else 1
 
 
-def _get(key, path, params=None, method="GET"):
-    """The single path to the ShipSidekick API. Reads only."""
+def _get(key, path, params=None, method="GET", once=False):
+    """The single path to the ShipSidekick API. Reads only. `once` sends exactly one HTTP request: no retry
+    after a 429 and no redirect followed."""
     if method != "GET" or path not in READ_PATHS:
         raise ReadOnlyViolation("Only allowlisted ShipSidekick GET requests may be sent.")
+    options = {"allow_redirects": False} if once else {}
     for attempt in (1, 2):
         try:
             response = requests.get(base_url() + path, params=params or {}, timeout=20,
-                                    headers=_headers(key))
+                                    headers=_headers(key), **options)
         except requests.RequestException:
             raise SourceError("unavailable")
-        if response.status_code != 429 or attempt == 2:
+        if response.status_code != 429 or attempt == 2 or once:
             break
         time.sleep(_retry_wait(response.headers.get("Retry-After")))  # throttled: one retry, then the store fails alone
     if response.status_code != 200:
