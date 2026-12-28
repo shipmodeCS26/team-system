@@ -1,0 +1,551 @@
+"""Issue #16, Slice 1: the proven ShipSidekick stock snapshot. Synthetic data only; no network."""
+import base64
+import json
+import logging
+import unittest
+from unittest.mock import patch
+
+from werkzeug.security import generate_password_hash
+
+import client_rules
+import registry
+import rule_approvals
+import ssk_compare
+import ssk_reader
+import ssk_source
+import ssk_stock as s
+import test_ssk_compare as sales
+from app import app
+
+CODE, ORG = "CAP-MAGNESIUM-360", "org_secret"
+FIELDS = {"on_hand": "onHandQuantity", "available": "availableQuantity", "committed": "committedQuantity",
+          "reserved": "reservedQuantity", "damaged": "damagedQuantity", "safety_stock": "safetyStockQuantity",
+          "quality_control": "qualityControlQuantity", "incoming": "incomingQuantity"}
+AMOUNTS = dict(zip(FIELDS, (70, 50, 11, 5, 3, 2, 1, 400)))
+PRIVATE = ("org_", "prod_", "var_", "lvl_", "wh_", "stk_secret_key", "cmp_secret_key", "other-store", "Secret name", "MYSTERY")
+ENV = {"SSK_STOCK_ENABLED": "true", "SSK_STOCK_KEY": "stk_secret_key", "SSK_STOCK_SCOPE": "puravita",
+       "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD_HASH": generate_password_hash("pw"), "SECRET_KEY": "k"}
+GONE = object()
+CLIENTS, PRODUCTS, LEVELS = "/clients", "/products", "/inventory/levels"
+
+
+def trim(row):
+    return {k: v for k, v in row.items() if v is not GONE}
+
+
+def client(slug="puravita", id=ORG):
+    return trim({"id": id, "slug": slug, "name": "Secret name"})
+
+
+def product(n, bundle=False, variants=None, **change):
+    pid = f"prod_{n}"
+    return trim({"id": pid, "organizationId": ORG, "organizationSlug": "puravita", "isBundle": bundle, "name": "Secret name",
+                 "productVariants": [{"id": f"var_{n}", "productId": pid}] if variants is None else variants, **change})
+
+
+def level(n, warehouse=1, sku=CODE, variant=None, amounts=None, **change):
+    inner = {"id": f"var_{n}", "productId": f"prod_{n}", "sku": sku, "skuAliases": [], "title": "Secret name",
+             "product": {"name": "Secret name"}, **(variant or {})}
+    row = {"id": f"lvl_{n}_{warehouse}", "organizationId": ORG, "warehouseId": f"wh_{warehouse}", "productVariant": trim(inner),
+           "reservedForOrdersQuantity": 987654, **{FIELDS[k]: v for k, v in {**AMOUNTS, **(amounts or {})}.items()}}
+    return trim({**row, **change})
+
+
+class Api:
+    """A pretend ShipSidekick with the documented cursor pages. `change` may replace one answer."""
+
+    def __init__(self, levels, products=None, clients=None, size=100, change=None):
+        names = dict.fromkeys(r["productVariant"]["id"][4:] for r in levels
+                              if isinstance(r, dict) and isinstance(r.get("productVariant"), dict) and isinstance(r["productVariant"].get("id"), str))
+        self.rows = {LEVELS: list(levels), PRODUCTS: [product(n) for n in names] if products is None else list(products),
+                     CLIENTS: [client("other-store", "org_other"), client()] if clients is None else list(clients)}
+        self.size, self.change, self.sent = size, change or (lambda n, path, body: body), []
+
+    def __call__(self, url, params=None, timeout=None, headers=None, **options):
+        path = url.split("/api/v1")[1]
+        self.sent.append((path, dict(params), dict(headers), options))
+        rows, at = self.rows[path], int(params.get("cursor") or 0)
+        more = at + self.size < len(rows)
+        body = {"object": "list", "data": rows[at:at + self.size], "hasMore": more, "totalCount": len(rows)}
+        if more:
+            body["nextCursor"] = str(at + self.size)
+        body = self.change(len(self.sent), path, body)
+        if isinstance(body, Exception):
+            raise body
+        return body if isinstance(body, sales.Reply) else sales.Reply(body)
+
+
+def approve(test, client_id="puravita", **change):
+    """Approves one client's rules for this test only, the way a real record would."""
+    rules = client_rules.package(client_id)
+    record = {"approver_role": "test", "date": "2026-12-28", "version": rules.version, "evidence_ref": "test", **change}
+    targets = [patch.dict(rule_approvals.APPROVALS, {client_id: record})]
+    if rules.status != "APPROVED":
+        targets.append(patch.object(rules, "status", "APPROVED"))
+    for target in targets:
+        target.start()
+        test.addCleanup(target.stop)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.pauses, self.clock = [], [1000.0]
+        s.reset()
+        self.addCleanup(s.reset)
+        for target in (patch.dict("os.environ", ENV, clear=True), patch.object(ssk_reader, "pause", self.pauses.append),
+                       patch.object(ssk_reader, "now", lambda: self.clock[0]), patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", True)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def run_one(self, api, client_id="puravita"):
+        self.api, job = api, s.prepare(client_id)
+        with patch("ssk_source.requests.get", api):
+            return s.snapshot(job, s.reader(job))
+
+    def codes(self, out):
+        return {r["code"] for r in out["reasons"]}
+
+    def held(self, out, code, status="INCOMPLETE"):
+        self.assertEqual((out["status"], self.codes(out)), (status, {code}))
+        self.assertNotIn("skus", out)
+        self.assertNotIn(": 50", json.dumps(out))
+
+    def row(self, out, sku="PVT001"):
+        return next(r for r in out["skus"] if r["sku"] == sku)
+
+
+class FieldTests(Base):
+    def test_every_quantity_is_shown_as_returned(self):
+        approve(self)
+        out = self.run_one(Api([level(1)]))
+        self.assertEqual((out["status"], out["reasons"], self.row(out)["quantities"]), ("READ", [], AMOUNTS))
+        self.assertEqual((set(out["fields"].values()), set(out["checks"].values()), out["provisional"]), ({"PASS"}, {"PASS"}, True))
+        self.assertNotIn("VERIFIED", json.dumps(out))
+
+    def test_the_dropped_field_and_any_sum_never_appear(self):
+        text = json.dumps(self.run_one(Api([level(1)])))
+        for absent in ("987654", "reservedForOrders", "reserved_for_orders", ": 61"):   # 61 = available + committed
+            self.assertNotIn(absent, text)
+
+    def test_each_unusable_value_is_unknown_for_that_quantity_only(self):
+        approve(self)
+        for name in FIELDS:
+            for value in (GONE, None, 1.5, 3.0, "12", "", True, False, [], {}):
+                out = self.run_one(Api([level(1, amounts={name: value})]))
+                self.assertEqual(self.row(out)["quantities"], {**AMOUNTS, name: None}, (name, value))
+                self.assertEqual((out["status"], self.codes(out), self.row(out)["notes"]), ("REVIEW", {"quantity"}, ["quantity"]))
+                self.assertEqual(out["fields"], {f: "FAIL" if f == name else "PASS" for f in FIELDS})
+
+    def test_zero_is_real_and_a_negative_is_kept_for_review(self):
+        approve(self)
+        for name in FIELDS:
+            zero = self.run_one(Api([level(1, amounts={name: 0})]))
+            self.assertEqual((zero["status"], self.row(zero)["quantities"][name]), ("READ", 0))
+            minus = self.run_one(Api([level(1, amounts={name: -4})]))
+            self.assertEqual((minus["status"], self.codes(minus), self.row(minus)["quantities"][name]), ("REVIEW", {"negative"}, -4))
+
+    def test_warehouses_are_added_only_when_every_value_is_known(self):
+        approve(self)
+        out = self.run_one(Api([level(1), level(1, 2)]))
+        self.assertEqual((out["status"], self.row(out)["quantities"]), ("READ", {k: 2 * v for k, v in AMOUNTS.items()}))
+        for rows in ([level(1), level(1, 2, amounts={"available": None})], [level(1, amounts={"available": None}), level(1, 2)]):
+            out = self.run_one(Api(rows))
+            self.assertEqual(self.row(out)["quantities"], {**{k: 2 * v for k, v in AMOUNTS.items()}, "available": None})
+            self.assertEqual(out["status"], "REVIEW")
+        # A negative in one warehouse is not hidden by the other.
+        out = self.run_one(Api([level(1), level(1, 2, amounts={"available": -1})]))
+        self.assertEqual((out["status"], self.codes(out)), ("REVIEW", {"negative"}))
+
+
+class StoreTests(Base):
+    def test_requests_name_the_store_except_the_client_list(self):
+        self.run_one(Api([level(1)]))
+        paths = [p for p, *_ in self.api.sent]
+        self.assertEqual(paths, [CLIENTS, PRODUCTS, LEVELS])
+        self.assertEqual([h.get("X-SSK-Client") for _, _, h, _ in self.api.sent], [None, "puravita", "puravita"])
+        self.assertEqual([{k: v for k, v in p.items() if k != "limit"} for _, p, _, _ in self.api.sent],
+                         [{}, {"includeChildOrgs": "false", "includeArchived": "true"}, {"childInventory": "false"}])
+        for _, _, headers, options in self.api.sent:
+            self.assertEqual((headers["Authorization"], options), ("Bearer stk_secret_key", {"allow_redirects": False}))
+
+    def test_exactly_one_entry_must_name_the_store(self):
+        for clients in ([], [client("other-store", "org_other")], [client("PuraVita")], [client(GONE)], [client(None)],
+                        [client(), client(id="org_two")]):
+            out = self.run_one(Api([level(1)], clients=clients))
+            self.held(out, "no_store")
+            self.assertEqual((out["checks"]["store"], len(self.api.sent)), ("FAIL", 1))
+        for bad in (GONE, None, "", 7):
+            self.held(self.run_one(Api([level(1)], clients=[client(id=bad)])), "bad_id")
+
+    def test_every_product_and_level_must_carry_the_organisation(self):
+        for size in (100, 1):                                       # on the first page and on a later one
+            for change in ({"organizationId": GONE}, {"organizationId": None}, {"organizationId": "org_other"},
+                           {"organizationSlug": GONE}, {"organizationSlug": "other-store"}):
+                out = self.run_one(Api([level(1)], products=[product(1), product(2, **change)], size=size))
+                self.held(out, "wrong_store")
+                self.assertEqual((out["checks"]["store"], LEVELS in [p for p, *_ in self.api.sent]), ("FAIL", False))
+            for org in (GONE, None, "org_other"):
+                out = self.run_one(Api([level(1), level(2, sku="MYSTERY", organizationId=org)], size=size))
+                self.held(out, "wrong_store")
+
+
+class LinkTests(Base):
+    def test_missing_or_malformed_ids_stop_the_run(self):
+        for bad in (GONE, None, "", 5, "a b", ["x"]):
+            for levels, products in (([level(1, id=bad)], None), ([level(1, warehouseId=bad)], None),
+                                     ([level(1, variant={"id": bad})], [product(1)]), ([level(1, variant={"productId": bad})], None),
+                                     ([level(1)], [product(1, id=bad)]),
+                                     ([level(1)], [product(1, variants=[trim({"id": bad, "productId": "prod_1"})])]),
+                                     ([level(1)], [product(1, variants=[trim({"id": "var_1", "productId": bad})])])):
+                self.held(self.run_one(Api(levels, products)), "bad_id")
+        for levels, products in (([level(1, productVariant=None)], [product(1)]), ([level(1)], [product(1, productVariants=GONE)]),
+                                 ([level(1)], [product(1, variants=["var_1"])]), (["row"], [product(1)])):
+            self.held(self.run_one(Api(levels, products)), "malformed")
+
+    def test_the_same_id_with_other_details_stops_and_an_exact_repeat_counts_once(self):
+        for levels, products in (([level(1), level(1, amounts={"available": 1})], None), ([level(1), level(1, amounts={"available": "50"})], None),
+                                 ([level(1), level(1, 2, sku="MYSTERY")], None), ([level(1)], [product(1), product(1, bundle=True)])):
+            self.held(self.run_one(Api(levels, products)), "id_conflict")
+        approve(self)
+
+        def once(n, path, body):
+            return {**body, "totalCount": 1} if path != CLIENTS else body
+        out = self.run_one(Api([level(1), level(1)], [product(1), product(1)], change=once))
+        self.assertEqual((out["status"], self.row(out)["quantities"]), ("READ", AMOUNTS))
+
+    def test_links_that_disagree_stop_the_run(self):
+        shared = [{"id": "var_1", "productId": "prod_2"}]
+        for levels, products in (([level(1)], [product(1), product(2, variants=shared)]),
+                                 ([level(1)], [product(1, variants=[{"id": "var_1", "productId": "prod_9"}])]),
+                                 ([level(1, variant={"productId": "prod_2"})], [product(1), product(2)]),
+                                 ([level(1), level(1, id="lvl_x")], None)):
+            out = self.run_one(Api(levels, products))
+            self.held(out, "link")
+            self.assertEqual(out["checks"]["links"], "FAIL")
+
+    def test_stock_outside_the_product_list_or_without_a_kit_label_shows_no_numbers(self):
+        approve(self)
+        cases = [([product(2)], "not_listed"), ([product(1, variants=[])], "not_listed")]
+        cases += [([product(1, bundle=value)], "kit_unknown") for value in (GONE, None, "false", 0, 1)]
+        for products, code in cases:
+            out = self.run_one(Api([level(1)], products))
+            self.assertEqual((out["status"], self.codes(out)), ("REVIEW", {code}))
+            self.assertEqual((self.row(out)["quantities"], self.row(out)["notes"]), (None, [code]))
+
+    def test_a_kit_is_named_by_its_label_only_and_never_added(self):
+        approve(self)
+        out = self.run_one(Api([level(1)], [product(1, bundle=True)]))       # ordinary name and SKU
+        self.assertEqual((out["status"], self.codes(out), self.row(out)["quantities"]), ("REVIEW", {"kit"}, AMOUNTS))
+        both = self.run_one(Api([level(1), level(2)], [product(1), product(2, bundle=True)]))
+        self.assertEqual((both["status"], self.row(both)["quantities"]), ("REVIEW", None))
+        self.assertIn("several", self.row(both)["notes"])
+        plain = self.run_one(Api([level(1, variant={"title": "Bundle kit set"})]))  # a kit-like name is not a label
+        self.assertEqual(plain["status"], "READ")
+
+
+class RuleTests(Base):
+    def test_only_a_current_approval_can_give_read(self):
+        rules = client_rules.package("puravita")
+        out = self.run_one(Api([level(1)]))
+        self.assertEqual((out["status"], self.codes(out), out["rules_status"]), ("REVIEW", {"not_approved"}, "PROPOSED"))
+        self.assertEqual(self.row(out)["quantities"], AMOUNTS)
+        with patch.object(rules, "status", "APPROVED"):
+            old = {"approver_role": "t", "date": "2026-12-28", "version": "older", "evidence_ref": "t"}
+            for records in ({}, {"puravita": old}, {"muravai": {**old, "version": rules.version}}, {"puravita": {**old, "version": rules.version, "date": ""}}):
+                with patch.dict(rule_approvals.APPROVALS, records, clear=True):
+                    out = self.run_one(Api([level(1)]))
+                    self.assertEqual((out["status"], self.codes(out)), ("REVIEW", {"not_approved"}))
+        approve(self)
+        self.assertEqual(self.run_one(Api([level(1)]))["status"], "READ")
+
+    def test_today_no_client_can_reach_read(self):
+        for rules in client_rules.PACKAGES.values():
+            self.assertNotEqual(client_rules.approval_status(rules), "APPROVED")
+
+    def test_unmatched_ambiguous_and_absent_items_are_review(self):
+        approve(self)
+        out = self.run_one(Api([level(1), level(2, sku="MYSTERY"), level(3, sku=None)]))
+        self.assertEqual((out["status"], out["reasons"][0]["code"], out["reasons"][0]["count"]), ("REVIEW", "unmatched", 2))
+        self.assertEqual(self.row(out)["quantities"], AMOUNTS)
+        out = self.run_one(Api([level(2, sku="MYSTERY")]))
+        self.assertEqual((self.row(out)["quantities"], self.row(out)["notes"]), (None, ["absent"]))
+        alias = self.run_one(Api([level(1, sku="x", variant={"skuAliases": [CODE]})]))
+        self.assertEqual(alias["status"], "READ")
+        for broken in ({"skuAliases": "x"}, {"skuAliases": [5]}, {"title": 5}, {"product": "x"}, {"sku": 5}):
+            self.assertIn("unmatched", self.codes(self.run_one(Api([level(1, variant=broken)]))), broken)
+
+    def test_one_item_whose_codes_mean_two_skus_belongs_to_neither(self):
+        approve(self, "nuerosmile")
+        with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "nuerosmile"}):
+            fix = {"organizationSlug": "neurosmile"}
+            rows = [level(1, sku="NEURO-120", variant={"skuAliases": ["MAG-SPRAY-360"]})]
+            out = self.run_one(Api(rows, [product(1, **fix)], [client("neurosmile")]), "nuerosmile")
+            self.assertEqual({r["sku"]: (r["quantities"], r["notes"]) for r in out["skus"]},
+                             {"NEU001": (None, ["ambiguous"]), "NEU002": (None, ["ambiguous"])})
+
+    def test_kit_parts_are_not_split_or_shown_as_a_sku(self):
+        approve(self, "muravai")
+
+        def item(n, name):
+            return level(n, sku=f"c{n}", variant={"title": name, "product": {"name": name}})
+        parts = [item(1, "Teflon Tape"), item(2, "Shower Hose"), item(3, "Shower Connector"), item(4, "Filtered Showerhead")]
+        fix = {"organizationSlug": "muravai"}
+        with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "muravai"}):
+            out = self.run_one(Api(parts, [product(n, **fix) for n in (1, 2, 3, 4)], [client("muravai")]), "muravai")
+        self.assertEqual(out["status"], "REVIEW")
+        for sku in ("MUR003", "MUR004", "MUR005"):
+            self.assertEqual((self.row(out, sku)["quantities"], self.row(out, sku)["notes"]), (None, ["kit_part"]))
+        self.assertEqual((self.row(out, "MUR002")["quantities"], self.row(out, "MUR002")["notes"]), (AMOUNTS, []))
+
+
+class CompleteTests(Base):
+    def many(self, size=1, change=None):
+        return Api([level(n, sku="MYSTERY") for n in (1, 2, 3)], clients=[client(), client("b", "org_b"), client("c", "org_c")],
+                   size=size, change=change)
+
+    def test_all_pages_of_all_lists_are_read(self):
+        self.assertEqual(self.run_one(self.many())["checks"]["complete"], "PASS")
+        self.assertEqual([p for p, *_ in self.api.sent], [CLIENTS] * 3 + [PRODUCTS] * 3 + [LEVELS] * 3)
+        self.assertEqual(self.pauses, [1.0] * 8)
+
+    def test_each_list_must_prove_it_is_complete(self):
+        broken = {"no hasMore": lambda b: {**b, "hasMore": None}, "no total": lambda b: {**b, "totalCount": None},
+                  "text total": lambda b: {**b, "totalCount": "3"}, "true total": lambda b: {**b, "totalCount": True},
+                  "no cursor": lambda b: {**b, "hasMore": True, "nextCursor": None}, "repeated cursor": lambda b: {**b, "hasMore": True, "nextCursor": "1"},
+                  "cursor after the end": lambda b: {**b, "hasMore": False, "nextCursor": "9"}, "cut short": lambda b: {**b, "hasMore": False, "nextCursor": None},
+                  "total too high": lambda b: {**b, "totalCount": 4}, "empty page": lambda b: {**b, "data": []}}
+        for path in (CLIENTS, PRODUCTS, LEVELS):
+            for name, edit in broken.items():
+                seen = []
+
+                def change(n, at, body):
+                    seen.append(at)
+                    return edit(body) if at == path and seen.count(path) == 2 else body
+                with self.subTest(path=path, name=name):
+                    out = self.run_one(self.many(change=change))
+                    self.held(out, "paging")
+                    self.assertEqual(out["checks"]["complete"], "FAIL")
+            with self.subTest(path=path, name="exactly 1,000"):
+                self.held(self.run_one(self.many(change=lambda n, at, b: {**b, "totalCount": 1000} if at == path else b)), "capped")
+
+    def test_an_empty_list_is_unknown_never_zero_stock(self):
+        self.held(self.run_one(Api([], [product(1)])), "empty_stock", "UNKNOWN")
+        self.held(self.run_one(Api([level(1)], [])), "empty_products", "UNKNOWN")
+
+
+class LimitTests(Base):
+    def test_request_21_is_never_sent(self):
+        out = self.run_one(Api([level(n, sku="MYSTERY") for n in range(40)], [product(n) for n in range(40)], size=5))
+        self.assertEqual((out["requests"], len(self.api.sent)), (17, 17))     # 1 + 8 + 8 fits
+        out = self.run_one(Api([level(n, sku="MYSTERY") for n in range(60)], [product(n) for n in range(60)], size=5))
+        self.held(out, "budget")
+        self.assertEqual((out["requests"], len(self.api.sent)), (20, 20))
+
+    def test_a_failed_read_stops_at_once(self):
+        import requests
+        page = sales.Reply(ValueError("<html>"))
+        cases = ((sales.Reply({}, 401), "refused"), (sales.Reply({}, 403), "refused"), (sales.Reply({}, 429), "throttled"), (sales.Reply({}, 302), "unreadable"),
+                 (sales.Reply({}, 500), "unavailable"), (page, "unreadable"), (requests.Timeout("stk_secret_key"), "unavailable"))
+        for at in (1, 2, 3):
+            for reply, code in cases:
+                out = self.run_one(Api([level(1)], change=lambda n, path, body: reply if n == at else body))
+                self.held(out, code)
+                self.assertEqual((len(self.api.sent), out["requests"]), (at, at))
+                self.assertEqual(set(out["fields"].values()), {"UNKNOWN"})
+
+
+class GateTests(Base):
+    def test_the_shipped_gate_is_closed(self):
+        with open(s.__file__) as source:
+            self.assertIn("\nSTOCK_BEHAVIOUR_REVIEWED = False\n", source.read())
+
+    def test_a_closed_gate_reports_checks_and_fields_but_no_numbers(self):
+        approve(self)
+        with patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
+            for value, state in ((50, "PASS"), (None, "FAIL")):
+                out = self.run_one(Api([level(1, amounts={"available": value}), level(2, sku="MYSTERY")]))
+                self.held(out, "not_reviewed", "UNKNOWN")
+                self.assertEqual((set(out["checks"].values()), out["fields"]["available"], out["fields"]["incoming"]), ({"PASS"}, state, "PASS"))
+
+    def test_each_gate_opens_only_its_own_check(self):
+        with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", True), patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
+            self.held(self.run_one(Api([level(1)])), "not_reviewed", "UNKNOWN")
+        with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", False), patch.dict("os.environ", sales.ENV):
+            job = ssk_compare.prepare("puravita", "2026-10-08", sales.TODAY)
+            with patch("ssk_source.requests.get", sales.Store([sales.ship(1)])):
+                out = ssk_compare.compare(job, lambda: (([sales.sale(1)], [2]), None), ssk_compare.Reader(job.key))
+        self.assertEqual((out["status"], "units" in out), ("UNKNOWN", False))
+
+    def test_each_check_needs_its_own_settings(self):
+        with patch.dict("os.environ", {**ENV, "SSK_API_KEY_ALL": "shared"}, clear=True):
+            for name in ("SSK_STOCK_ENABLED", "SSK_STOCK_KEY", "SSK_STOCK_SCOPE"):
+                other = name.replace("STOCK", "COMPARE")
+                with self.subTest(name), patch.dict("os.environ", {name: "", other: ENV[name]}), self.assertRaises(s.Refused):
+                    s.prepare("puravita")
+        both = {**ENV, **sales.ENV, "SSK_API_KEY_ALL": "shared"}
+        with patch.dict("os.environ", both, clear=True):
+            self.assertEqual((s.prepare("puravita").key, ssk_compare.prepare("puravita", "2026-10-08", sales.TODAY).key), ("stk_secret_key", "cmp_secret_key"))
+            for name in ("SSK_COMPARE_ENABLED", "SSK_COMPARE_KEY", "SSK_COMPARE_SCOPE"):
+                with self.subTest(name), patch.dict("os.environ", {name: ""}), self.assertRaises(ssk_compare.Refused):
+                    ssk_compare.prepare("puravita", "2026-10-08", sales.TODAY)
+
+    def test_the_shared_reader_holds_no_gate_or_setting(self):
+        with open(ssk_reader.__file__) as source:
+            text = source.read()
+        for word in ("REVIEWED =", "getenv", "environ"):
+            self.assertNotIn(word, text)
+
+
+class RouteTests(Base):
+    AUTH, URL = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}, "/api/inventory/ssk-stock"
+
+    def setUp(self):
+        super().setUp()
+        self.jobs, self.api = [], Api([level(1)])
+        for target in (patch.object(ssk_reader, "spawn", self.jobs.append), patch("ssk_source.requests.get", lambda *a, **k: self.api(*a, **k))):
+            target.start()
+            self.addCleanup(target.stop)
+        self.web = app.test_client()
+        with self.web.session_transaction() as session:
+            session["csrf"] = "token"
+
+    def post(self, client_id="puravita", headers=None):
+        return self.web.post(self.URL, json={"client_id": client_id}, headers={**self.AUTH, "X-CSRF-Token": "token"} if headers is None else headers)
+
+    def get(self, client_id="puravita", headers=None):
+        return self.web.get(f"{self.URL}?client_id={client_id}", headers=self.AUTH if headers is None else headers)
+
+    def finish(self):
+        self.jobs.pop(0)()
+
+    def untouched(self):
+        self.assertEqual((self.jobs, self.api.sent), ([], []))
+
+    def test_start_poll_and_result(self):
+        self.assertEqual(self.get().json, {"state": "none", "client_id": "puravita"})
+        started = self.post()
+        self.assertEqual((started.status_code, started.json), (202, {"state": "running", "client_id": "puravita"}))
+        self.assertEqual((self.get().json["state"], self.api.sent), ("running", []))
+        self.finish()
+        done = self.get()
+        self.assertEqual((done.json["state"], done.json["result"]["status"], len(self.api.sent)), ("done", "REVIEW", 3))
+        self.assertEqual(done.headers["Cache-Control"], "no-store")
+
+    def test_sign_in_and_page_token_are_always_needed(self):
+        for change in ({}, {"SSK_STOCK_ENABLED": "false"}):
+            with patch.dict("os.environ", change):
+                self.assertEqual((self.get(headers={}).status_code, self.post(headers={"X-CSRF-Token": "token"}).status_code), (401, 401))
+        self.assertEqual(self.post(headers=self.AUTH).status_code, 403)
+        with patch.dict("os.environ", {"WORKSPACE_USER": ""}):
+            self.assertEqual((self.get().status_code, self.post().status_code), (503, 503))
+        self.untouched()
+
+    def test_off_or_incomplete_settings_read_nothing(self):
+        for name, value, code in (("SSK_STOCK_ENABLED", "", "off"), ("SSK_STOCK_ENABLED", "false", "off"), ("SSK_STOCK_KEY", " ", "no_key"),
+                                  ("SSK_STOCK_SCOPE", "", "not_allowed"), ("SSK_STOCK_SCOPE", "all", "not_allowed"), ("SSK_STOCK_SCOPE", "muravai", "not_allowed"),
+                                  ("SSK_STOCK_SCOPE", "puravita muravai", "not_allowed"), ("SSK_API_BASE", ssk_source.TEST, "test_store")):
+            with self.subTest(name=name, value=value), patch.dict("os.environ", {name: value}):
+                for answer in (self.post(), self.get()):
+                    self.assertEqual((answer.status_code >= 400, answer.json["code"]), (True, code))
+        for client_id in ("all", "", "nope", "PURAVITA", None, ["puravita"], {"a": 1}):
+            self.assertEqual((self.post(client_id).status_code, self.post(client_id).json["code"]), (400, "client"))
+        for body in ([], "x", None):
+            self.assertEqual(self.web.post(self.URL, json=body, headers={**self.AUTH, "X-CSRF-Token": "token"}).status_code, 400)
+        with patch.dict(registry._BY_ID, {"puravita": registry.Client("puravita", "PuraVita", "PV", shared_ssk=False)}):
+            self.assertEqual(self.post().json["code"], "no_store")
+        with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "vitalia"}):
+            self.assertEqual(self.post("vitalia").json["code"], "no_rules")
+        self.untouched()
+
+    def test_the_two_checks_share_one_turn_and_ten_minutes(self):
+        with patch.dict("os.environ", sales.ENV), patch("app.warehouse_today", lambda: sales.TODAY), patch("app.daily_sales_rows", lambda c: (([], []), None)):
+            compare = {"json": {"client_id": "puravita", "date": "2026-10-08"}, "headers": {**self.AUTH, "X-CSRF-Token": "token"}}
+
+            def other():
+                return self.web.post("/api/inventory/sales-parity", **compare)
+            for first, second in ((self.post, other), (other, self.post)):
+                self.assertEqual(first().status_code, 202)
+                self.clock[0] += 5000                                    # still running
+                busy = second()
+                self.assertEqual((busy.status_code, busy.json["code"]), (409, "busy"))
+                self.assertNotIn("puravita", busy.json["error"].lower())
+                self.finish()
+                started = self.clock[0] - 5000
+                self.clock[0] = started + ssk_reader.COOLDOWN - 1
+                self.assertEqual((second().status_code, second().json["code"]), (429, "wait"))
+                self.clock[0] += 1
+            self.assertEqual(self.jobs, [])
+
+    def test_neither_check_shows_the_others_result(self):
+        with patch.dict("os.environ", sales.ENV), patch("app.warehouse_today", lambda: sales.TODAY):
+            self.post()
+            self.finish()
+            parity = self.web.get("/api/inventory/sales-parity?client_id=puravita&date=2026-10-08", headers=self.AUTH).json
+            self.assertEqual((parity["state"], self.get().json["state"]), ("none", "done"))
+
+    def test_a_result_belongs_to_one_client_key_and_rule_version_and_expires(self):
+        self.post()
+        self.finish()
+        rules = client_rules.package("puravita")
+        with patch.dict("os.environ", {"SSK_STOCK_KEY": "another"}):
+            self.assertEqual(self.get().json["state"], "none")
+        with patch.dict("os.environ", {"SSK_STOCK_SCOPE": "muravai"}):
+            self.assertEqual((self.get("muravai").json["state"], self.get().json["code"]), ("none", "not_allowed"))
+        with patch.object(client_rules.AliasRules, "version", "changed"):
+            self.assertEqual(self.get().json["state"], "none")
+        with patch.object(rules, "status", "APPROVED"):                    # the same version, another approval status
+            self.assertEqual(self.get().json["state"], "none")
+        self.assertEqual(self.get().json["state"], "done")
+        self.clock[0] += ssk_reader.RESULT_SECONDS
+        self.assertEqual(self.get().json["state"], "none")
+
+    def test_a_new_run_clears_the_old_result_and_a_failure_is_shown(self):
+        self.post()
+        self.finish()
+        self.clock[0] += ssk_reader.COOLDOWN
+        self.post()
+        self.assertEqual(self.get().json, {"state": "running", "client_id": "puravita"})
+        self.api = Api([level(1)], change=lambda *a: sales.Reply({}, 429))
+        self.finish()
+        ordinary = self.get().json["result"]
+        self.assertEqual(ordinary["status"], "INCOMPLETE")
+        self.clock[0] += ssk_reader.COOLDOWN
+        self.api = Api([level(1)])
+        self.post()
+        with patch.object(s, "_link", side_effect=RuntimeError("Secret name")), self.assertLogs(level="WARNING") as logs:
+            self.finish()
+        broke = self.get().json["result"]
+        self.assertEqual((broke["status"], broke["reasons"][0]["code"], set(broke)), ("INCOMPLETE", "failed", set(ordinary)))
+        self.assertEqual(broke["requests"], 3)
+        self.assertNotIn("Secret", json.dumps(broke) + str(logs.output))
+
+    def test_a_thread_that_cannot_start_leaves_nothing_running(self):
+        with patch.object(ssk_reader, "spawn", side_effect=RuntimeError("no threads")):
+            self.assertEqual(self.post().json["code"], "not_started")
+        self.assertEqual((self.get().json["state"], self.post().json["code"]), ("none", "wait"))
+        self.clock[0] += ssk_reader.COOLDOWN
+        self.assertEqual(self.post().status_code, 202)
+
+    def test_nothing_private_leaves_or_stays(self):
+        foreign = [product(1), product(2, organizationSlug="other-store")]
+        for api in (Api([level(1), level(2, sku="MYSTERY")]), Api([level(1)], foreign), Api([level(1), level(1, id="lvl_x")])):
+            s.reset()
+            self.api = api
+            with self.assertLogs(level="DEBUG") as logs:
+                logging.getLogger("test").debug("start")
+                self.post()
+                self.finish()
+                text = self.get().get_data(as_text=True)
+            for word in PRIVATE:
+                self.assertNotIn(word, text + str(logs.output) + repr(s.runs.kept()), word)
+            self.assertNotIn("stk_secret_key", repr(s.prepare("puravita")))
+
+    def test_its_settings_start_nothing_else(self):
+        self.assertFalse(ssk_source.enabled())
+        self.assertEqual(ssk_source.api_key("puravita"), "")
+        self.assertEqual(self.web.get("/api/ssk/inventory", headers=self.AUTH).status_code, 503)
+        self.untouched()
+
+
+if __name__ == "__main__":
+    unittest.main()

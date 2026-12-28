@@ -29,7 +29,7 @@ import registry
 
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
-READ_PATHS = frozenset({"/inventory/levels", "/products", "/orders", "/shipments"})
+READ_PATHS = frozenset({"/clients", "/inventory/levels", "/products", "/orders", "/shipments"})
 PAGE_SIZE = 100
 RETRY_WAIT_MAX = 5  # seconds; the longest one refused read waits before its single retry
 MAX_PAGES = 50  # 5,000 rows per store; more is reported as a warning, never silently dropped.

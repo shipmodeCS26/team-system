@@ -11,6 +11,7 @@ from werkzeug.security import generate_password_hash
 
 import client_rules
 import ssk_compare as c
+import ssk_reader
 import ssk_source
 from app import app
 
@@ -91,7 +92,7 @@ def _dated(row):
 class Base(unittest.TestCase):
     def setUp(self):
         c.reset()
-        for target in (patch.dict("os.environ", ENV, clear=True), patch.object(c, "pause", lambda seconds: self.pauses.append(seconds)),
+        for target in (patch.dict("os.environ", ENV, clear=True), patch.object(ssk_reader, "pause", lambda seconds: self.pauses.append(seconds)),
                        patch.object(c, "API_BEHAVIOUR_REVIEWED", True)):
             target.start()
             self.addCleanup(target.stop)
@@ -429,7 +430,7 @@ class RouteTests(Base):
         self.jobs, self.reads = [], []
         self.fake = Store([ship(1)])
         self.sheet = lambda client: self.reads.append(client) or (([sale(1)], [2]), None)
-        for target in (patch.object(c, "spawn", lambda work: self.jobs.append(work)), patch("app.warehouse_today", lambda: TODAY),
+        for target in (patch.object(ssk_reader, "spawn", lambda work: self.jobs.append(work)), patch("app.warehouse_today", lambda: TODAY),
                        patch("app.daily_sales_rows", lambda client: self.sheet(client)),
                        patch("ssk_source.requests.get", lambda *a, **k: self.fake(*a, **k))):
             target.start()
@@ -513,7 +514,7 @@ class RouteTests(Base):
 
     def test_one_run_at_a_time_then_a_ten_minute_gap(self):
         clock = [1000.0]
-        with patch.object(c, "now", lambda: clock[0]):
+        with patch.object(ssk_reader, "now", lambda: clock[0]):
             self.assertEqual(self.post().status_code, 202)
             self.assertEqual((self.post().status_code, self.post().json["code"]), (409, "busy"))
             clock[0] += 5000                       # still running: time alone never allows a second one
@@ -541,7 +542,7 @@ class RouteTests(Base):
 
     def test_failure_after_success_shows_the_failure(self):
         clock = [1000.0]
-        with patch.object(c, "now", lambda: clock[0]):
+        with patch.object(ssk_reader, "now", lambda: clock[0]):
             self.post()
             self.finish()
             self.assertEqual(self.get().json["result"]["status"], "EQUAL_ON_THIS_DAY")
@@ -562,7 +563,7 @@ class RouteTests(Base):
 
     def test_an_unexpected_error_answers_with_every_field_the_page_reads(self):
         clock = [1000.0]
-        with patch.object(c, "now", lambda: clock[0]):
+        with patch.object(ssk_reader, "now", lambda: clock[0]):
             self.fake = Store([ship(1)], change=lambda *a: Reply({}, 429))
             self.post()
             self.finish()
@@ -581,14 +582,14 @@ class RouteTests(Base):
         self.assertNotIn("Jane", json.dumps(failed))
 
     def test_a_thread_that_cannot_start_does_not_block_the_next_run(self):
-        with patch.object(c, "spawn", side_effect=RuntimeError("no threads")):
+        with patch.object(ssk_reader, "spawn", side_effect=RuntimeError("no threads")):
             self.assertEqual(self.post().json["code"], "not_started")
         self.assertEqual(self.get().json["state"], "none")
         self.assertEqual(self.post().json["code"], "wait")
 
     def test_a_result_expires_and_belongs_to_one_client_day_and_rule_version(self):
         clock = [1000.0]
-        with patch.object(c, "now", lambda: clock[0]):
+        with patch.object(ssk_reader, "now", lambda: clock[0]):
             self.post()
             self.finish()
             other = json.dumps({"puravita": "z" * 44})

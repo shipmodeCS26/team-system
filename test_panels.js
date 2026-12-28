@@ -288,3 +288,76 @@ test("comparison: a lost, foreign or late answer is never shown", async () => {
   await compareRun([running, switched], state).run("2026-10-08");
   assert.strictEqual(state.compare, null);
 });
+
+// #16, Slice 1: the ShipSidekick stock check. The page only repeats what the server proved.
+const AMOUNTS = { on_hand: 70, available: 0, committed: null, reserved: 5, damaged: -3, safety_stock: 2, quality_control: 1, incoming: 400 };
+const stocked = change => ({ client_id: "c", status: "REVIEW", provisional: true, reasons: [{ code: "not_approved", count: 1, text: "SKU mapping not approved." }], requests: 3, rules_status: "PROPOSED", rules_version: "v1",
+  checks: { store: "PASS", complete: "PASS", identity: "PASS", links: "PASS" }, fields: Object.fromEntries(Object.keys(AMOUNTS).map(k => [k, k === "committed" ? "FAIL" : "PASS"])), read: { from: "k1", to: "k2" },
+  skus: [{ sku: "S1", label: "One", quantities: AMOUNTS, notes: ["quantity"] }, { sku: "S2", label: "", quantities: null, notes: ["absent"] }], ...change });
+const stockPage = (stock, client = "c") => { const { context, cells } = comparePage({ state: { client, stock } }, ["renderStock"]); context.renderStock(); return cells; };
+const stockText = cells => cells["stock-status"].textContent + cells["stock-rows"].innerHTML + cells["stock-extra"].innerHTML;
+
+test("stock: each quantity is shown separately, unknown is a dash and zero stays 0", () => {
+  const cells = stockPage({ state: "done", result: stocked({}) });
+  assert.deepStrictEqual(numbers(cells["stock-rows"].innerHTML), ["S1", "70", "0", "—", "5", "-3", "2", "1", "400", "", "S2", "—", "—", "—", "—", "—", "—", "—", "—", ""]);
+  for (const part of ["Needs review", "Provisional", "not a physical count", "SKU mapping not approved.", "proposed", "v1", "k2", "3 of 20", "committed FAIL", "right store PASS"]) assert.ok(stockText(cells).includes(part), part);
+  assert.ok(!/verified|undefined|null|NaN/i.test(stockText(cells)), stockText(cells));
+  assert.ok(stockText(stockPage({ state: "done", result: stocked({ status: "READ", reasons: [] }) })).includes("Read from ShipSidekick"));
+});
+
+test("stock: anything unproven shows its reason and never a number", () => {
+  for (const status of ["INCOMPLETE", "UNKNOWN", "SOMETHING_NEW"]) {
+    for (const skus of [undefined, stocked({}).skus]) {
+      const cells = stockPage({ state: "done", result: stocked({ status, skus, read: null, reasons: [{ code: "x", count: 1, text: "Pages do not agree." }] }) });
+      assert.ok(cells["stock-rows"].innerHTML.includes("Pages do not agree."), status);
+      assert.ok(!/<td>(<strong>)?-?\d/.test(cells["stock-rows"].innerHTML) && !/undefined|null/.test(stockText(cells)), stockText(cells));
+    }
+  }
+});
+
+test("stock: one client is needed, and a running or failed start is named", () => {
+  assert.strictEqual(stockPage(null, "all")["stock-start"].disabled, true);
+  assert.strictEqual(stockPage(null)["stock-start"].disabled, false);
+  assert.strictEqual(stockPage({ state: "running" })["stock-start"].disabled, true);
+  const failed = stockPage({ state: "failed", error: "Switched off." });
+  assert.deepStrictEqual([failed["stock-error"].hidden, failed["stock-error"].textContent, failed["stock-start"].disabled], [false, "Switched off.", false]);
+});
+
+const stockRun = async (answers, state) => {
+  const calls = [];
+  const api = async (url, options = {}) => { calls.push([options.method || "GET", url, options.body]); const next = answers.shift(); if (next instanceof Error) throw next; return typeof next === "function" ? next() : next; };
+  const { context, cells } = comparePage({ state, api }, ["renderStock", "runStock"]);
+  await context.runStock(async () => {});
+  return { calls, cells };
+};
+
+test("stock: one start, then only polling, and a broken run keeps its reason", async () => {
+  const broke = { client_id: "c", status: "INCOMPLETE", provisional: true, reasons: [{ code: "failed", count: 1, text: "The check stopped." }], rules_status: "PROPOSED", rules_version: "v1" };
+  for (const result of [stocked({}), broke]) {
+    const state = { client: "c", panelRequests: {} };
+    const { calls, cells } = await stockRun([{ state: "running" }, { state: "running" }, { state: "done", client_id: "c", result }], state);
+    assert.deepStrictEqual(calls.map(c => c[0]), ["POST", "GET", "GET"]);
+    assert.deepStrictEqual([JSON.parse(calls[0][2]), state.stock.state, cells["stock-error"].hidden], [{ client_id: "c" }, "done", true]);
+    assert.ok(stockText(cells).includes(result.reasons[0].text) && !/undefined|null|NaN/.test(stockText(cells)), stockText(cells));
+  }
+});
+
+test("stock: a refused, lost, foreign or late answer is never shown as stock", async () => {
+  const state = { client: "c", panelRequests: {} };
+  const { calls } = await stockRun([new Error("Switched off.")], state);
+  assert.deepStrictEqual([calls.length, state.stock.state, state.stock.error], [1, "failed", "Switched off."]);
+  for (const answer of [{ state: "none" }, { state: "done", client_id: "d", result: stocked({ client_id: "d" }) }, { state: "done", client_id: "c", result: stocked({ client_id: "d" }) }]) {
+    const other = { client: "c", panelRequests: {} };
+    await stockRun([{ state: "running" }, answer], other);
+    assert.deepStrictEqual([other.stock.state, other.stock.result], ["failed", undefined]);
+  }
+  const moved = { client: "c", panelRequests: {} };
+  await stockRun([{ state: "running" }, () => { moved.client = "d"; resetPanels(moved, ["stock"]); return { state: "done", client_id: "c", result: stocked({}) }; }], moved);
+  assert.strictEqual(moved.stock, null);
+});
+
+test("stock: the page clears it when the client changes and draws it with the inventory page", () => {
+  const source = fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8");
+  assert.match(source, /resetPanels\(state,\[[^\]]*"stock"[^\]]*\]\)/);
+  assert.match(source, /if\(state\.section==="inventory"\)\{[^}]*renderStock\(\)/);
+});

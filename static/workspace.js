@@ -44,7 +44,7 @@ function render(){
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
   $("monitoring-count").textContent=`${rows.filter(r=>r.tier==="monitoring").length} under 5 days · ${rows.filter(r=>r.tier==="delivered").length} delivered`;
   document.querySelectorAll(".selected-client-name").forEach(el=>el.textContent=state.client==="all"?"all clients":clientName(state.client));
-  if(state.section==="inventory"){renderInventory();renderDaily();renderCompare()}
+  if(state.section==="inventory"){renderInventory();renderDaily();renderCompare();renderStock()}
 }
 function renderInventory(){
   const sources=state.inventorySources||[], loaded=sources.filter(s=>!s.error), selected=state.client==="all"?null:loaded[0];
@@ -301,6 +301,40 @@ async function runCompare(day,wait=ms=>new Promise(r=>setTimeout(r,ms))){
     show(mine?answer:{state:"failed",error:"No result is available for this client and day. Wait ten minutes, then try again."});
   }catch(error){show({state:"failed",error:error.message})}
 }
+function renderStock(){
+  // #16: ShipSidekick's own quantities. Each is separate; an unknown one is a dash, never 0.
+  const s=state.stock,r=s&&s.state==="done"?s.result:null,one=state.client!=="all",running=s?.state==="running";
+  const fields=[["on_hand","on hand"],["available","available"],["committed","committed"],["reserved","reserved"],["damaged","damaged"],["safety_stock","safety stock"],["quality_control","quality control"],["incoming","incoming"]];
+  const names={READ:"Read from ShipSidekick",REVIEW:"Needs review",INCOMPLETE:"Incomplete",UNKNOWN:"Unknown"};
+  const proven=!!r&&["READ","REVIEW"].includes(r.status)&&Array.isArray(r.skus),fmt=n=>n==null?"—":Number(n).toLocaleString();
+  const empty=(title,text)=>`<tr><td colspan="10" class="empty-cell"><strong>${esc(title)}</strong>${esc(text)}</td></tr>`;
+  const why=r?r.reasons.map(x=>`${x.text}${x.count>1?` (${x.count})`:""}`):[],text=code=>r.reasons.find(x=>x.code===code)?.text||code;
+  $("stock-start").disabled=!one||running;
+  $("stock-status").textContent=r?names[r.status]||"Unknown":running?"Reading…":"Not checked";
+  $("stock-error").hidden=s?.state!=="failed";$("stock-error").textContent=s?.state==="failed"?s.error:"";
+  $("stock-rows").innerHTML=proven?r.skus.map(x=>`<tr><td><strong>${esc(x.sku)}</strong><small>${esc(x.label)}</small></td>${fields.map(([k])=>`<td>${fmt(x.quantities?.[k])}</td>`).join("")}<td>${x.notes.map(n=>`<small class="finding">${esc(text(n))}</small>`).join("")}</td></tr>`).join("")
+    :r?empty("No numbers shown",why.join(" "))
+    :running?empty("Reading…","ShipSidekick is read slowly on purpose. This can take a few minutes.")
+    :one?empty("Not checked","Press Check stock."):empty("Choose one client","The check runs for one client.");
+  const check=name=>esc(r.checks?.[name]||"UNKNOWN");
+  $("stock-extra").innerHTML=r?`<div class="eod-card"><strong>${esc(clientName(r.client_id))} · Provisional</strong>${proven?why.map(t=>`<span>${esc(t)}</span>`).join(""):""}<small>This is ShipSidekick's record, not a physical count.</small><small>Checks: right store ${check("store")} · complete lists ${check("complete")} · record IDs ${check("identity")} · product links ${check("links")}</small><small>Quantities given for every row: ${fields.map(([k,label])=>`${label} ${esc(r.fields?.[k]||"UNKNOWN")}`).join(" · ")}</small><small>Read ${r.read?`${esc(date(r.read.from,true))} to ${esc(date(r.read.to,true))}`:"not completed"} · ${fmt(r.requests)} of 20 requests</small><small>SKU rules: ${esc(ruleStatusText(r.rules_status))} · version ${esc(r.rules_version)}</small></div>`:"";
+}
+async function runStock(wait=ms=>new Promise(r=>setTimeout(r,ms))){
+  const client=state.client,path="/api/inventory/ssk-stock",ticket=state.panelRequests.stock=(state.panelRequests.stock||0)+1;
+  const current=()=>state.panelRequests.stock===ticket&&state.client===client;
+  const show=value=>{if(current()){state.stock=value;renderStock()}};
+  show({state:"running"});
+  try{
+    let answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client})});
+    for(let i=0;i<160&&answer.state==="running";i++){  // longer than the slowest run the server allows
+      await wait(3000);
+      if(!current())return;
+      answer=await api(`${path}?client_id=${encodeURIComponent(client)}`);
+    }
+    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client);
+    show(mine?answer:{state:"failed",error:"No result is available for this client. Wait ten minutes, then try again."});
+  }catch(error){show({state:"failed",error:error.message})}
+}
 const checkDaily=makeDailyLoader(state,(...a)=>api(...a),()=>renderDaily());
 function exportDaily(){
   const r=state.daily?.result;if(!r||r.error)return;
@@ -480,7 +514,7 @@ function exportQueue(){
 }
 document.querySelectorAll("[data-section]").forEach(el=>el.addEventListener("click",()=>section(el.dataset.section)));
 document.querySelectorAll("[data-tier],[data-filter]").forEach(el=>el.addEventListener("click",()=>{state.filter=el.dataset.tier||el.dataset.filter;state.page=1;render()}));
-$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily","compare"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
+$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily","compare","stock"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
 $("search").addEventListener("input",e=>{state.search=e.target.value;state.page=1;render()});
 $("carrier-filter").addEventListener("change",e=>{state.carrier=e.target.value;state.page=1;render()});
 $("previous").addEventListener("click",()=>{state.page--;render()});$("next").addEventListener("click",()=>{state.page++;render()});
@@ -496,6 +530,7 @@ const today=eastern(new Date()),yesterday=new Date(Date.parse(today+"T12:00:00Z"
 $("daily-date").value=yesterday;$("daily-date").max=today;$("compare-date").max=yesterday}
 $("daily-check").addEventListener("click",()=>{if($("daily-date").value)checkDaily($("daily-date").value)});
 $("daily-export").addEventListener("click",exportDaily);
+$("stock-start").addEventListener("click",()=>runStock());
 $("compare-start").addEventListener("click",()=>{if($("compare-date").value)runCompare($("compare-date").value)});
 $("daily-update-button").addEventListener("click",openDailyUpdate);
 $("eod-button").addEventListener("click",()=>openEodReport(false));

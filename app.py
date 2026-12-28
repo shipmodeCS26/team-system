@@ -41,6 +41,7 @@ import daily_orders
 import order_check
 import ssk_check
 import ssk_compare
+import ssk_stock
 import ssk_source
 
 app = Flask(__name__)
@@ -680,6 +681,33 @@ def start_sales_parity():
     except ssk_compare.Refused as error:
         return refused(error)
     return ssk_compare.view(job), 202
+
+
+@app.get("/api/inventory/ssk-stock")
+@always_signed_in
+def stock_snapshot():
+    """#16: the state of the one-client ShipSidekick stock check. Never reads ShipSidekick."""
+    try:
+        return ssk_stock.view(ssk_stock.prepare(request.args.get("client_id")))
+    except ssk_stock.Refused as error:
+        return refused(error)
+
+
+@app.post("/api/inventory/ssk-stock")
+@always_signed_in
+def start_stock_snapshot():
+    """#16: starts that check for the one client the private settings allow. Read-only."""
+    if not csrf_ok():
+        return jsonify(error="Refresh the workspace and try again."), 403
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(error="Send the client as a JSON object."), 400
+    try:
+        job = ssk_stock.prepare(body.get("client_id"))
+        ssk_stock.start(job)
+    except ssk_stock.Refused as error:
+        return refused(error)
+    return ssk_stock.view(job), 202
 
 
 @app.get("/api/shopify/sku-check")
