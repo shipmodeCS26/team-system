@@ -31,6 +31,12 @@ def _names(quantities, test):
     return ", ".join(k.replace("_", " ") for k, value in quantities.items() if test(value))
 
 
+def unknown_note(quantities):
+    """Names the quantities ShipSidekick did not give for a record it did return, or None."""
+    names = _names(quantities or {}, lambda v: v is None)
+    return f"ShipSidekick gave no usable number for: {names}" if names else None
+
+
 KIT_USED = "Used to split kits (see MUR003–MUR005)"
 
 
@@ -154,9 +160,8 @@ def compare(client_id, levels, sheet, truncated=False):
                          + "); not added together")
         else:
             notes.append("Not found in ShipSidekick")
-        unknown = _names(quantities or {}, lambda v: v is None)
-        if unknown:
-            notes.append(f"ShipSidekick gave no usable number for: {unknown}")
+        if unknown := unknown_note(quantities):
+            notes.insert(0, unknown)  # first: the evidence page shows only the first few
         diffs = {"vs_available": None, "vs_available_committed": None}
         if quantities and sheet_value is not None:
             available, committed = quantities["available"], quantities["committed"]

@@ -179,6 +179,17 @@ test("ssk card: an unknown quantity is a dash and a real zero stays 0", () => {
   assert.ok(cells["ssk-extra"].innerHTML.includes("Gift · — available"), cells["ssk-extra"].innerHTML);
 });
 
+test("evidence: a missing ShipSidekick number and its reason stay visible when the Sheet fails", async () => {
+  const reason = "ShipSidekick gave no usable number for: available, reserved";
+  const row = { sku: "S1", label: "One", sheet: { state: "UNAVAILABLE", reason: "Sheet did not load" }, ssk: { state: "SOURCE_OBSERVED", available: null, committed: 0, reserved: null, read_at: "unknown" },
+    calculated: { state: "UNAVAILABLE", reason: "Not connected" }, physical_on_hand: { reason: "No count" }, incoming_note: "", issues: [reason] };
+  const { context, cells } = page(["loadEvidence"], { state: { client: "c" }, api: async () => ({ skus: [row], sources: {} }) });
+  await context.loadEvidence();
+  const html = cells["evidence-rows"].innerHTML;
+  assert.ok(html.includes("— available<small>0 committed"), html);
+  assert.ok(html.includes(`<small class="finding">${reason}</small>`), html);
+});
+
 test("ssk export: unknown is written UNKNOWN, zero is 0 and not applicable is blank", () => {
   let csv = "";
   const { context } = page(["sskRows", "sskReviewRows", "exportSsk"], { state: { ssk: [sskClient()] },

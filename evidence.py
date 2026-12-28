@@ -8,6 +8,8 @@ Read-only. Nothing is stored, written or sent, and no number is changed or combi
 """
 from __future__ import annotations
 
+from ssk_check import unknown_note
+
 OBSERVED, PROVISIONAL, UNAVAILABLE, UNKNOWN = "SOURCE_OBSERVED", "PROVISIONAL_CALCULATION", "UNAVAILABLE", "UNKNOWN"
 
 
@@ -82,6 +84,8 @@ def combine(client_id: str, skus: list[str], labels: dict, compare: dict | None,
             issues += [f"Sheet vs ShipSidekick: {note}" for note in row.get("notes", [])]
             if row.get("status") == "DIFFERENT":
                 issues.append("The Sheet and ShipSidekick disagree; neither is treated as physical stock.")
+        elif not ssk_error and (unknown := unknown_note(row.get("ssk"))):
+            issues.append(unknown)  # true of ShipSidekick alone, so a failed Sheet must not hide it
         balance = by_ledger.get(sku)
         if ledger_error:
             calc_view, last_count = {**_unavailable(ledger_error), "value": None, "ledger_status": "INCOMPLETE",
