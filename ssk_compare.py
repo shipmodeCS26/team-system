@@ -18,8 +18,6 @@ import logging
 import os
 import re
 import secrets
-import threading
-import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -30,7 +28,9 @@ import eod
 import inventory
 import ledger_sources
 import registry
+import ssk_reader
 import ssk_source
+from ssk_reader import COOLDOWN, PAUSE, POSSIBLE_CAP, RESULT_SECONDS, Held, identifier as _id  # noqa: F401
 
 log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
@@ -41,11 +41,6 @@ ET = ZoneInfo("America/New_York")
 API_BEHAVIOUR_REVIEWED = False
 
 MAX_REQUESTS = 60        # HTTP requests per run, order lookups included
-PAUSE = 1.0              # seconds between two requests
-COOLDOWN = 600           # seconds between two starts
-RESULT_SECONDS = 1800    # how long a finished result can be shown
-PAGE_SIZE = 100
-POSSIBLE_CAP = 1000      # lists were seen to stop here (#111), so this exact total proves nothing
 
 INCOMPLETE, UNKNOWN, NO_OVERLAP = "INCOMPLETE", "UNKNOWN", "NO_OVERLAP"
 REVIEW, DIFFERENT, EQUAL = "REVIEW", "DIFFERENT", "EQUAL_ON_THIS_DAY"
@@ -95,8 +90,8 @@ REFUSALS = {
     "no_key": (503, "The comparison key is not set."),
     "no_rules": (409, "No SKU rules are defined for this client yet."),
     "no_sheet": (503, "This client's workbook is not connected."),
-    "busy": (409, "Another comparison is still running."),
-    "wait": (429, "Wait ten minutes between two comparisons."),
+    "busy": (409, "Another ShipSidekick check is still running."),
+    "wait": (429, "Wait ten minutes between two ShipSidekick checks."),
     "not_started": (503, "The comparison could not be started."),
 }
 
@@ -107,14 +102,6 @@ class Refused(Exception):
     def __init__(self, code):
         super().__init__(REFUSALS[code][1])
         self.code, self.status = code, REFUSALS[code][0]
-
-
-class Held(Exception):
-    """The run stopped, and no ShipSidekick number may be shown."""
-
-    def __init__(self, code):
-        super().__init__(code)
-        self.code = code
 
 
 # --- What may run ---------------------------------------------------------------------------------------------
@@ -176,18 +163,6 @@ def _version(rules) -> str:
 
 # --- Reading ShipSidekick -------------------------------------------------------------------------------------
 
-def pause(seconds):
-    time.sleep(seconds)
-
-
-ID = re.compile(r"[!-~]{1,200}")
-CURSOR = re.compile(r"[!-~]{1,4000}")
-
-
-def _id(value) -> str | None:
-    return value if isinstance(value, str) and ID.fullmatch(value) else None
-
-
 def _time(value) -> datetime:
     try:
         moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -215,61 +190,12 @@ def _placed(raw: dict, day: date) -> bool:
     return moment < end
 
 
-class Reader:
-    """One run's requests: one at a time, never repeated, and never more than MAX_REQUESTS.
-    `times` holds when each source was read, so a run that breaks can still say what it finished."""
+class Reader(ssk_reader.Reader):
+    """`times` holds when each source was read, so a run that breaks can still say what it finished."""
 
     def __init__(self, key):
-        self.key, self.sent = key, 0
+        super().__init__(key, MAX_REQUESTS)
         self.times = {"sheet_read": None, "shipsidekick_read": None}
-
-    def get(self, path, params) -> dict:
-        if self.sent >= MAX_REQUESTS:
-            raise Held("budget")
-        if self.sent:
-            pause(PAUSE)
-        self.sent += 1
-        try:
-            return ssk_source._get(self.key, path, params, once=True)
-        except ssk_source.SourceError as error:
-            code = {429: "throttled", 401: "refused", 403: "refused", 400: "rejected"}.get(error.status)
-            raise Held(code or ("unavailable" if error.code == "unavailable" else "unreadable")) from None
-        except ValueError:
-            raise Held("unreadable") from None  # a security page, not data
-
-    def all(self, path, params, keep) -> dict:
-        """Every record of one list as {ID: keep(record)}, only when the list proves it is complete."""
-        found, cursors, cursor, total = {}, set(), None, None
-        while True:
-            body = self.get(path, {**params, "limit": PAGE_SIZE, **({"cursor": cursor} if cursor else {})})
-            more, following, count = body.get("hasMore"), body.get("nextCursor"), body.get("totalCount")
-            if (type(more) is not bool or type(count) is not int or count < 0 or len(body["data"]) > PAGE_SIZE
-                    or (total is not None and count != total)
-                    or (not (isinstance(following, str) and CURSOR.fullmatch(following)) if more else following is not None)):
-                raise Held("paging")
-            if count == POSSIBLE_CAP:
-                raise Held("capped")
-            total, before = count, len(found)
-            for raw in body["data"]:
-                if not isinstance(raw, dict):
-                    raise Held("malformed")
-                identity = _id(raw.get("id"))
-                if identity is None:
-                    raise Held("bad_id")
-                record = keep(raw)
-                if found.setdefault(identity, record) != record:
-                    raise Held("id_conflict")
-            if (cursor or more) and len(found) == before:
-                raise Held("paging")  # a repeated or empty page
-            if not more:
-                break
-            if following in cursors:
-                raise Held("paging")
-            cursors.add(following)
-            cursor = following
-        if len(found) != total:
-            raise Held("paging")
-        return found
 
 
 @dataclass(frozen=True)
@@ -461,64 +387,26 @@ def compare(job: Job, read_sheet, reader: Reader) -> dict:
     return answer(EQUAL if sheet == shipped else DIFFERENT, {}, units=units, rows=rows)
 
 
-# --- One run at a time ----------------------------------------------------------------------------------------
-# This holds for one server process. Render starts one worker today; more would need shared storage.
+# --- One run at a time, shared with the stock snapshot (ssk_reader.py) -----------------------------------------
 
-_lock = threading.Lock()
-_state = None      # {"job": basis, "result": dict or None while running, "at": when it finished}
-_last_start = None
-
-
-def now() -> float:
-    return time.monotonic()
-
-
-def spawn(work):
-    threading.Thread(target=work, daemon=True).start()
+_runs = ssk_reader.Runs("comparison")
+kept = _runs.kept
 
 
 def reset():
     """For tests: forget the kept result and the last start."""
-    global _state, _last_start
-    with _lock:
-        _state = _last_start = None
-
-
-def kept() -> dict | None:
-    """The running or finished run. A result past its time is forgotten."""
-    global _state
-    with _lock:
-        if _state and _state["result"] is not None and now() - _state["at"] >= RESULT_SECONDS:
-            _state = None
-        return _state
+    ssk_reader.reset()
+    _runs.forget()
 
 
 def start(job: Job, read_sheet):
     """Starts a run in the background, or raises Refused. The previous result is forgotten first."""
-    global _state, _last_start
-    with _lock:
-        if _state and _state["result"] is None:
-            raise Refused("busy")
-        if _last_start is not None and now() - _last_start < COOLDOWN:
-            raise Refused("wait")
-        _last_start, mine = now(), {"job": job.basis, "result": None, "at": None}
-        _state = mine
-
-    def work():
-        reader = Reader(job.key)
-        try:
-            result = compare(job, read_sheet, reader)
-        except Exception as error:  # noqa: BLE001 - a run always ends, and only the error's type is logged
-            log.warning("comparison failed type=%s", type(error).__name__)
-            result = _result(job, INCOMPLETE, {"failed": 1}, requests=reader.sent, **reader.times)
-        with _lock:
-            mine.update(result=result, at=now())
+    reader = Reader(job.key)
     try:
-        spawn(work)
-    except RuntimeError:
-        with _lock:
-            _state = None
-        raise Refused("not_started") from None
+        _runs.start(job.basis, lambda: compare(job, read_sheet, reader),
+                    lambda: _result(job, INCOMPLETE, {"failed": 1}, requests=reader.sent, **reader.times))
+    except ssk_reader.NotStarted as error:
+        raise Refused(error.code) from None
 
 
 def view(job: Job) -> dict:
