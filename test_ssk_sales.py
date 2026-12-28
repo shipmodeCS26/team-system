@@ -243,6 +243,7 @@ class ParityTests(unittest.TestCase):
     def test_parity_route_requires_sign_in(self):
         env = {"SSK_API_ENABLED": "true", "WORKSPACE_USER": "owner", "SECRET_KEY": "s",
                "WORKSPACE_PASSWORD_HASH": generate_password_hash("pw", method="pbkdf2:sha256")}
+        env.update(SSK_COMPARE_ENABLED="true")  # the route is the one-day comparison now (test_ssk_compare.py)
         with patch.dict("os.environ", env, clear=True):
             self.assertEqual(app.test_client().get("/api/inventory/sales-parity?client_id=puravita").status_code, 401)
             auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}

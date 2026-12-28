@@ -210,6 +210,21 @@ Without the key every store shows "not configured"; if one store's read fails, t
 ShipSidekick number should equal the Sheet's Remaining is undecided (#16), so
 both differences are shown.
 
+One-day ShipSidekick check (#100): the Inventory tab can compare one client's ShipSidekick shipments with its
+Daily Sales rows for one finished Eastern day. It replaces the 30-day `sales-parity` comparison, changes no balance,
+report or usage source, and stores nothing. Private Render settings, all needed, all unset by default:
+
+- `SSK_COMPARE_ENABLED=true`
+- `SSK_COMPARE_KEY`: a key used only here. No other ShipSidekick read uses it.
+- `SSK_COMPARE_SCOPE`: the one allowed client and day, for example `client-x 2027-01-04`.
+
+`POST /api/inventory/sales-parity` starts a run (sign-in and page token); `GET` only shows its state. A run sends at most
+60 requests, one second apart, with no retry, and the next can start ten minutes later. These limits hold for one
+server process. Every shipment's order must name the client's own store, and the pages and totals must agree;
+otherwise no ShipSidekick number is shown. **Even with the settings on, results stay UNKNOWN** until ShipSidekick's
+live behaviour is reviewed and `API_BEHAVIOUR_REVIEWED` is changed in code. Equal means the two records agree for that
+day. It is not a stock count and does not approve a SKU rule. To turn it off, remove `SSK_COMPARE_ENABLED`.
+
 No Movement from ShipSidekick (#17): with `SSK_API_ENABLED=true` (and not
 `APP_MODE=live`), the No Movement queue shows each store's real shipments
 instead of sample data. For each store it reads, GET only, every shipment
