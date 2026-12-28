@@ -441,6 +441,137 @@ class CompareTests(unittest.TestCase):
         self.assertEqual([v["sku"] for v in result["unmatched_ssk"]], ["CAP-MAGNESIUM-360"])
 
 
+FIELDS = {"available": "availableQuantity", "committed": "committedQuantity", "incoming": "incomingQuantity",
+          "reserved": "reservedQuantity", "damaged": "damagedQuantity", "quality_control": "qualityControlQuantity",
+          "safety_stock": "safetyStockQuantity"}
+COMPARED = [name for name in FIELDS if name != "safety_stock"]
+GONE = object()
+NOT_NUMBERS = (GONE, None, "12", "", True, False, 3.5, 3.0, [], {})
+
+
+def given(row, **quantities):
+    """A raw ShipSidekick row with some quantities replaced; GONE leaves the field out."""
+    row = {**row, **{FIELDS[name]: value for name, value in quantities.items()}}
+    return {name: value for name, value in row.items() if value is not GONE}
+
+
+class UnknownQuantityTests(SskTestCase):
+    """#16: a quantity ShipSidekick did not give is unknown. It is never 0 and never a match."""
+    CODE, LABEL = "CAP-MAGNESIUM-360", "Magnesium Performance Capsules"
+
+    def levels(self, *rows, client="puravita"):
+        ssk_source._cache.clear()
+        return self.read(FakeSsk({client: [list(rows)]}), [client])[client]["levels"]
+
+    def row(self, remaining, available=0, **quantities):
+        items = self.levels(given(level(self.CODE, "Magnesium", available), **quantities))
+        return ssk_check.compare("puravita", items, sheet((self.LABEL, remaining)))["skus"][0]
+
+    def test_each_quantity_is_a_whole_number_or_unknown(self):
+        for name in FIELDS:
+            for value in NOT_NUMBERS:
+                item = self.levels(given(level("A", "Thing", 5), **{name: value}))[0]
+                self.assertIsNone(item[name], (name, value))
+                self.assertTrue(all(item[other] is not None for other in FIELDS if other != name), (name, value))
+            for value in (0, 7, -4):
+                item = self.levels(given(level("A", "Thing", 5), **{name: value}))[0]
+                self.assertEqual((type(item[name]), item[name]), (int, value))
+
+    def test_one_unknown_warehouse_makes_only_that_total_unknown(self):
+        known, unknown = level("A", "Thing", 10, 2), given(level("A", "Thing", 0, 3), available=None)
+        for rows in ((known, unknown), (unknown, known), (known, unknown, known)):
+            item = self.levels(*rows)[0]
+            self.assertEqual((item["available"], item["committed"], item["locations"]),
+                             (None, sum(r["committedQuantity"] for r in rows), len(rows)))
+        self.assertEqual(self.levels(known, known)[0]["available"], 20)
+
+    def test_a_missing_number_never_matches_a_sheet_zero(self):
+        for value in NOT_NUMBERS:
+            row = self.row("0", available=value)
+            self.assertEqual((row["status"], row["ssk"]["available"], row["vs_available"], row["vs_available_committed"]),
+                             ("REVIEW", None, None, None), value)
+            self.assertIn("ShipSidekick gave no usable number for: available", row["notes"])
+        real = self.row("0")
+        self.assertEqual((real["status"], real["ssk"]["available"], real["vs_available"], real["notes"]), ("MATCH", 0, 0, []))
+
+    def test_each_difference_needs_only_its_own_numbers(self):
+        row = self.row("8", available=5, committed=None)
+        self.assertEqual((row["vs_available"], row["vs_available_committed"], row["status"]), (-3, None, "REVIEW"))
+        row = self.row("8", available=None, committed=5)
+        self.assertEqual((row["vs_available"], row["vs_available_committed"], row["ssk"]["committed"]), (None, None, 5))
+
+    def test_any_unknown_compared_quantity_prevents_a_match(self):
+        self.assertEqual(self.row("6", available=6)["status"], "MATCH")
+        for name in COMPARED:
+            row = self.row("6", **{"available": 6, name: None})
+            self.assertEqual(row["status"], "REVIEW", name)
+            self.assertIn("ShipSidekick gave no usable number for: " + name.replace("_", " "), row["notes"])
+        self.assertEqual(self.row("6", available=6, safety_stock=None)["status"], "MATCH")  # never compared
+
+    def test_an_unknown_and_a_negative_are_both_named(self):
+        notes = self.row("6", available=6, incoming=None, damaged=-1)["notes"]
+        self.assertIn("Negative ShipSidekick quantity (damaged)", notes)
+        self.assertIn("ShipSidekick gave no usable number for: incoming", notes)
+
+    def kit(self, tape=10, hose=25, connector=30, name="available"):
+        items = levels(("T", "Teflon Tape", 1, 1), ("H", "Shower Hose", 2, 2), ("C", "Shower Connector", 3, 3))
+        for item, value in zip(items, (tape, hose, connector)):
+            item[name] = value
+        result = ssk_check.compare("muravai", items, None)
+        json.dumps(result, allow_nan=False)
+        rows = {r["sku"]: r for r in result["skus"]}
+        return [rows[sku] for sku in ("MUR003", "MUR004", "MUR005")]
+
+    def test_an_unknown_kit_part_affects_only_what_is_calculated_from_it(self):
+        for name in COMPARED:
+            for parts, expected in (({}, [10, 15, 20]), ({"tape": None}, [None, None, None]),
+                                    ({"hose": None}, [10, None, 20]), ({"connector": None}, [10, 15, None])):
+                rows = self.kit(name=name, **parts)
+                self.assertEqual([r["ssk"][name] for r in rows], expected, (name, parts))
+                for row, value in zip(rows, expected):
+                    note = "ShipSidekick gave no usable number for: " + name.replace("_", " ")
+                    self.assertEqual(note in row["notes"], value is None)
+                    self.assertTrue(all(v is None or type(v) is int for v in row["ssk"].values()))
+
+    def test_the_client_rules_never_see_a_changed_input(self):
+        items = levels(("T", "Teflon Tape", 10, 0), ("H", "Shower Hose", 20, 0), ("C", "Shower Connector", 20, 0))
+        items[0]["available"] = None
+        before = json.dumps(items)
+        ssk_check.compare("muravai", items, None)
+        self.assertEqual(json.dumps(items), before)
+
+    def test_unknowns_are_kept_and_replaced_in_the_cache_like_any_value(self):
+        clock, seen = [1000.0], []
+        with patch("ssk_source.time.monotonic", lambda: clock[0]):
+            for value in (9, None, 4):
+                fake = FakeSsk({"puravita": [[given(level(self.CODE, "Magnesium", 0), available=value)]]})
+                for _ in range(2):                                   # the second read comes from the cache
+                    seen.append(self.read(fake, ["puravita"])["puravita"]["levels"][0]["available"])
+                self.assertEqual(len(fake.calls), 1)
+                clock[0] += ssk_source.CACHE_SECONDS
+        self.assertEqual(seen, [9, 9, None, None, 4, 4])
+
+    def test_the_route_returns_null_with_its_reason_and_other_clients_are_unchanged(self):
+        raw = {"puravita": [[given(level(self.CODE, "Magnesium", 0), available=None),
+                             given(level("GIFT", "Gift card", 0), available=GONE)]],
+               "fascial-labs": [[level("FASCSUPP-1", "Support", 110)]]}
+        env = {**KEYS, "SSK_API_ENABLED": "true", "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD": "pw", "SECRET_KEY": "s"}
+        auth = {"Authorization": "Basic " + base64.b64encode(b"owner:pw").decode()}
+
+        def ask(stores):
+            ssk_source._cache.clear()
+            with patch.dict("os.environ", env, clear=True), patch("ssk_source.requests.get", FakeSsk(stores).get), \
+                    patch("app.CLIENTS", [{"id": c, "name": c} for c in raw]):
+                return {c["client_id"]: c for c in app.test_client().get("/api/ssk/inventory", headers=auth).get_json()["clients"]}
+        out = ask(raw)
+        row = out["puravita"]["skus"][0]
+        self.assertEqual((row["ssk"]["available"], row["ssk"]["committed"], row["status"]), (None, 0, "REVIEW"))
+        self.assertIn("ShipSidekick gave no usable number for: available", row["notes"])
+        self.assertEqual([(v["sku"], v["available"], v["committed"]) for v in out["puravita"]["unmatched_ssk"]], [("GIFT", None, 0)])
+        good = ask({**raw, "puravita": [[level(self.CODE, "Magnesium", 5)]]})
+        self.assertEqual(out["fascial-labs"]["skus"], good["fascial-labs"]["skus"])
+
+
 class SskApiTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()

@@ -183,6 +183,47 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(data["skus"])
         self.assertTrue(all(row["physical_on_hand"]["state"] == "UNKNOWN" for row in data["skus"]))
 
+    MISSING = "ShipSidekick gave no usable number for: "
+
+    def unknown_quantities(self, sheet, levels=1, truncated=False, **unknown):
+        """The evidence row for one SKU when ShipSidekick loaded, with the given quantities replaced."""
+        quantities = dict.fromkeys(("available", "committed", "incoming", "reserved", "damaged", "quality_control", "safety_stock"), 0)
+        level = {"sku": "CAP-MAGNESIUM-360", "title": "Magnesium", "product": "", "aliases": [], "bundle": False,
+                 "locations": 1, **quantities, **unknown}
+        store = {"id": "puravita", "levels": [level] * levels, "truncated": truncated, "fetched_at": "2026-12-21T07:01:00+00:00"}
+        with patch.dict("os.environ", {**self.ENV, "SSK_API_ENABLED": "true"}, clear=True), \
+                patch("app.ssk_source.read_stores", return_value=[store]), patch("app.read_dashboards", return_value=[sheet]), \
+                patch("app.read_incoming", return_value=[dict(INCOMING, id="puravita")]):
+            data = self.client.get("/api/inventory/evidence?client_id=puravita", headers=self.AUTH).get_json()
+        return data["skus"][0]
+
+    def test_an_unknown_shipsidekick_quantity_stays_unknown_and_is_an_issue(self):
+        row = self.unknown_quantities(dict(SHEET, rows=[]), available=None)
+        self.assertEqual((row["ssk"]["available"], row["ssk"]["committed"]), (None, 0))
+        self.assertEqual([i for i in row["issues"] if self.MISSING in i], ["Sheet vs ShipSidekick: " + self.MISSING + "available"])
+
+    def test_an_unknown_quantity_keeps_its_reason_when_the_sheet_fails(self):
+        failed = {"id": "puravita", "error_code": "read_failed", "error": "Could not read."}
+        row = self.unknown_quantities(failed, available=None, reserved=None)
+        self.assertEqual((row["sheet"]["state"], row["ssk"]["state"]), ("UNAVAILABLE", "SOURCE_OBSERVED"))
+        self.assertEqual((row["ssk"]["available"], row["ssk"]["reserved"], row["ssk"]["committed"]), (None, None, 0))
+        self.assertEqual([i for i in row["issues"] if self.MISSING in i], [self.MISSING + "available, reserved"])
+        self.assertFalse(any("Sheet vs ShipSidekick" in i or "disagree" in i for i in row["issues"]))
+
+    def test_the_missing_number_is_among_the_six_issues_the_page_shows(self):
+        sheet = dict(SHEET, rows=[], as_of="", may_continue=True, report_status="REVIEW")
+        issues = self.unknown_quantities(sheet, truncated=True, available=None, damaged=-1)["issues"]
+        self.assertGreater(len(issues), 6)
+        self.assertTrue(any(self.MISSING in i for i in issues[:6]), issues)
+
+    def test_no_missing_number_is_claimed_when_all_are_known_or_there_is_no_record(self):
+        failed = {"id": "puravita", "error_code": "read_failed", "error": "Could not read."}
+        for sheet in (failed, dict(SHEET, rows=[])):
+            for levels, state in ((1, "SOURCE_OBSERVED"), (0, "UNAVAILABLE")):
+                row = self.unknown_quantities(sheet, levels=levels)
+                self.assertEqual(row["ssk"]["state"], state)
+                self.assertFalse(any(self.MISSING in i for i in row["issues"]))
+
     def test_a_client_without_rules_shows_nothing_as_zero(self):
         data = self.get("?client_id=vitalia")[0].get_json()
         self.assertEqual((data["skus"], data["rule_status"]), ([], "NONE"))
