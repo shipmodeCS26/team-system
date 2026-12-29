@@ -598,8 +598,9 @@ test("expiry: changing the client clears both cards, whichever section is open",
 const ROSTER = [{ id: "a", name: "Client A" }, { id: "b", name: "Client B" }, { id: "c", name: "Client C" }];
 const READ = "2026-12-29T10:00:00+00:00", LATER = "2026-12-29T11:30:00+00:00";
 let nextId = 1;
+const AGE = { monitoring: 1, watch: 6, urgent: 8, critical: 12 };
 const parcel = (client, tier = "watch", extra = {}) => ({ id: nextId++, client_id: client, order_number: "#" + nextId, tracking_number: "TRK-" + client + nextId,
-  carrier: "usps", carrier_status: "in_transit", fulfillment_status: "fulfilled", shipped_at: READ, last_movement_at: READ, days: tier === "data_gap" ? null : 6, tier, case_status: "open", never_scanned: false, ...extra });
+  carrier: "usps", carrier_status: ["delivered", "cancelled"].includes(tier) ? tier : "in_transit", fulfillment_status: "fulfilled", shipped_at: READ, last_movement_at: READ, days: AGE[tier] ?? null, tier, case_status: "open", never_scanned: false, ...extra });
 const full = (client, n, extra = {}) => ({ client_id: client, shipments: n, truncated: false, skipped_statuses: [], left_out: 0, order_date_unknown: 0, environment: "production", fetched_at: READ, ...extra });
 const cut = (client, n, extra = {}) => full(client, n, { truncated: true, ...extra });
 const noKey = client => ({ client_id: client, error_code: "not_configured", error: "The main ShipSidekick key is not set." });
@@ -740,7 +741,7 @@ test("#117 loading together with a failure stays loading for all clients", async
 
 // Each of these is one client's entry that must never count as a complete read.
 const without = key => { const s = full("a", 1); delete s[key]; return s; };
-const UNCLEAR = { "missing entry": [], "null entry": [null], "text entry": ["a"], "two entries": [full("a", 1), full("a", 1)], "good and failed entries": [full("a", 1), down("a")],
+const UNCLEAR = { ...Object.fromEntries([undefined, null, "", "staging", ["test"]].map(v => ["environment = " + JSON.stringify(v), [full("a", 1, { environment: v })]])), "missing entry": [], "null entry": [null], "text entry": ["a"], "two entries": [full("a", 1), full("a", 1)], "good and failed entries": [full("a", 1), down("a")],
   "success with an error": [full("a", 1, { error_code: "unavailable", error: "x" })], "success with only an error text": [full("a", 1, { error: "x" })],
   "success still loading": [full("a", 1, { loading: true })], "loading as text": [full("a", 1, { loading: "false" })], "only loading, as text": [{ client_id: "a", loading: "true" }], "an error although rows came": [down("a")], "loading with a count": [{ ...reading("a"), shipments: 1 }],
   "loading with an error": [{ ...down("a"), loading: true }], "an error with a count": [{ ...down("a"), shipments: 1 }], "error code of the wrong kind": [{ client_id: "a", error_code: 7 }], "empty entry": [{ client_id: "a" }] };
@@ -769,7 +770,7 @@ for (const [name, entries] of Object.entries(UNCLEAR)) {
 }
 
 test("#117 a not-connected list that contradicts or cannot be read is unclear", async () => {
-  for (const not_connected of [["a"], null, "a", {}]) {
+  for (const not_connected of [["a"], null, "a", {}, [["a"]], [null]]) {
     const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { not_connected }), "a");
     assert.strictEqual(web.counts()[0], "1+", JSON.stringify(not_connected));
   }
@@ -1071,9 +1072,9 @@ test("#117 details open only for the chosen client", async () => {
 
 const TEXT = ["order_number", "tracking_number", "carrier_status", "fulfillment_status", "case_status", "notes", "reason", "anchor_source", "tracking_url", "ssk_id"];
 const DATES = ["shipped_at", "label_created_at", "last_movement_at", "last_received_at", "anchor_at"];
-const BROKEN = [...TEXT.flatMap(k => [{ toString: null }, 5, [], true, "\ud800"].map(v => [k, v])), ...DATES.flatMap(k => [{ toString: null }, 5, "soon", true].map(v => [k, v])),
-  ...[undefined, null, "false", 0].map(v => ["never_scanned", v]), ["days", { toString: null }], ["days", -1], ["id", 1.5], ["id", 2 ** 60],
-  ...["x", {}, [null], ["x"], [5], [{ description: {} }], [{ at: "soon" }], [{ at: {} }]].map(v => ["events", v]), ...["x", {}, [null], [5], [{ name: {} }], [{ sku: 5 }], [{ qty: "2" }]].map(v => ["items", v])];
+const BROKEN = [...TEXT.flatMap(k => [{ toString: null }, 5, [], true, "\ud800"].map(v => [k, v])), ...DATES.flatMap(k => [{ toString: null }, 5, "soon", "5", "2026-99-99", true].map(v => [k, v])),
+  ...[undefined, null, "false", 0].map(v => ["never_scanned", v]), ...[["critical"], { toString: null }, 5].map(v => ["tier", v]), ["days", { toString: null }], ["days", -1], ["id", 1.5], ["id", 2 ** 60],
+  ...["x", {}, [null], ["x"], [5], [{ description: {} }], [{ at: "soon" }], [{ at: {} }], ...["false", "true", 0, 1, {}, []].map(movement => [{ description: "Label created", at: READ, movement }])].map(v => ["events", v]), ...["x", {}, [null], [5], [{ name: {} }], [{ sku: 5 }], [{ qty: "2" }]].map(v => ["items", v])];
 test("#117 a refresh with any malformed row field never replaces good rows with a plain number", async () => {
   for (const [key, value] of BROKEN) {
     const name = `${key} = ${JSON.stringify(value)}`;
@@ -1110,7 +1111,7 @@ test("#117 a malformed first answer is a minimum too, and later failures keep it
 
 test("#117 a row with its optional fields missing or empty is still a normal shipment", async () => {
   for (const empty of [undefined, null, ""]) {
-    const row = parcel("a", "watch", Object.fromEntries([...TEXT, ...DATES].map(k => [k, empty])));
+    const row = parcel("a", "watch", { ...Object.fromEntries([...TEXT, ...DATES].map(k => [k, empty])), never_scanned: true });
     if (empty !== "") Object.assign(row, { events: empty, items: empty });
     const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
     assert.strictEqual(web.counts()[0], "1");
@@ -1131,6 +1132,7 @@ test("#117 if drawing a new answer fails, everything goes back to the last good 
   const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { tracking_number: "GOOD" })]));
   const seen = () => [web.counts(), web.missing(), web.table(), web.notice(), web.text("side-connection"), web.text("showing"), web.line()];
   const before = seen(), data = web.state.data;
+  assert.ok(web.csv());
   for (const step of ["updateExport", "showReadTime", "showSources", "amount"]) {
     web.run(`{ const real = ${step}; ${step} = (...x) => { if (state.data?.queue_start === "bad") throw new Error("drawing failed"); return real(...x); }; }`);
     await web.refresh(workspace([full("a", 2, { fetched_at: LATER }), full("b", 0), full("c", 0)], [parcel("a"), parcel("a")], { queue_start: "bad" }));
@@ -1191,4 +1193,104 @@ test("#117 the README tells people to count by the marker, not by the tracking n
   const text = fs.readFileSync(require("node:path").join(__dirname, "README.md"), "utf8").replace(/\s+/g, " ");
   assert.match(text, /starts with `COVERAGE ONLY`/);
   assert.doesNotMatch(text, /it has no tracking number, so do not count it/);
+});
+
+// Second PR #118 review: values that only look right, and returning completely to the page before a failure.
+test("#117 a tier that is not plain text is never a false all-clear", async () => {
+  for (const extra of [[], [parcel("a")]]) {
+    const odd = parcel("a", "critical", { tier: ["critical"], days: 10, tracking_number: "ODD" });
+    const web = await site(workspace([full("a", 1 + extra.length), full("b", 0), full("c", 0)], [odd, ...extra]));
+    for (const client of ["all", "a"]) for (const filter of ["exceptions", "all"]) {
+      web.choose(client); web.show(filter);
+      assert.strictEqual(web.counts()[0], extra.length ? "1+" : "—");
+      assert.ok(!web.counts().includes("0") && !web.table().includes("ODD") && !/No shipments match/.test(web.table()));
+      assert.match(web.line(), /Unclear: Client A/);
+      assert.match(web.csv()[1].at(-1), /INCOMPLETE: server answer unclear/);
+    }
+  }
+});
+
+test("#117 a row that contradicts itself is left out", async () => {
+  const wrong = [["monitoring", { days: 12 }], ["monitoring", { days: 5 }], ["watch", { days: 4 }], ["watch", { days: 7 }], ["urgent", { days: 6 }], ["urgent", { days: 10 }], ["critical", { days: 9 }],
+    ["watch", { never_scanned: true }], ["watch", { last_movement_at: null }], ["delivered", { carrier_status: "in_transit" }], ["cancelled", { carrier_status: "in_transit" }], ["watch", { carrier_status: "delivered" }], ["watch", { carrier_status: "cancelled" }]];
+  for (const [tier, extra] of wrong) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, extra)]), "a");
+    assert.deepStrictEqual(web.counts(), all("—"), tier + JSON.stringify(extra));
+  }
+  for (const [tier, days] of [["monitoring", 0], ["monitoring", 4], ["watch", 5], ["watch", 6], ["urgent", 7], ["urgent", 9], ["critical", 10], ["critical", 400]]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, { days })]), "a");
+    web.show("all");
+    assert.strictEqual(web.text("queue-total"), "1", tier + days);
+  }
+});
+
+test("#117 details call a scan physical only when the server says exactly that", async () => {
+  for (const [movement, words] of [[true, "Physical scan"], [false, "Does not reset movement clock"], [undefined, "Scan type not reported"], [null, "Scan type not reported"]]) {
+    const row = parcel("a", "watch", { events: [{ description: "Label created", at: READ, movement }] });
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
+    web.run(`details(${row.id})`);
+    const found = ["Physical scan", "Does not reset movement clock", "Scan type not reported"].filter(w => detail(web).includes(w));
+    assert.deepStrictEqual(found, [words]);
+  }
+});
+
+test("#117 details and the table never print code or 'undefined' for an unusual value", async () => {
+  const row = parcel("a", "data_gap", { days: undefined, carrier: "constructor", carrier_status: "constructor", case_status: "constructor" });
+  const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, "a");
+  web.show("all"); web.run(`details(${row.id})`);
+  assert.doesNotMatch(web.table() + detail(web), /native code|undefined days|function/);
+  assert.match(detail(web), /Date needed/);
+});
+
+const good12 = () => workspace([full("a", 12), full("b", 0), full("c", 0)], Array.from({ length: 12 }, (_, i) => parcel("a", "watch", { tracking_number: "ROW" + i })));
+const breakDraw = (web, step = "updateExport") => web.run(`{ const real = ${step}; ${step} = (...x) => { real(...x); if (state.data?.queue_start === "bad") throw new Error("drawing failed"); }; }`);
+test("#117 a failed drawing returns to the same page of the table", async () => {
+  const web = await site(good12());
+  web.state.page = 2; web.run("render()"); breakDraw(web);
+  const before = [web.table(), web.text("page-number"), web.text("showing")];
+  assert.strictEqual(before[1], "2 / 2");
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { queue_start: "bad" }));
+  assert.strictEqual(web.state.page, 2);
+  assert.deepStrictEqual([web.table(), web.text("page-number"), web.text("showing")], before);
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(web.text("page-number"), "1 / 1");
+});
+
+const MODES = {
+  demo: { mode: "demo", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a")], as_of: READ },
+  live: { mode: "live", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a")], as_of: READ },
+  ssk: workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]) };
+const banner = web => [web.cells["mode-notice"].querySelector("strong").textContent, web.notice(), web.text("side-connection"), web.cells["setup-button"].hidden, web.text("as-of").replace(/\(.*\)/, ""), web.text("monitoring-count")];
+const START = { demo: ["Sample workspace", "Illustrative shipments only. Live carrier tracking is not connected.", "Not connected", false], live: ["Live workspace", "Check each client’s tracking feed before relying on coverage.", "Verify client feeds", false] };
+test("#117 the notice, sidebar and setup button always match the data on screen, whatever came before", async () => {
+  const html = fs.readFileSync(require("node:path").join(__dirname, "templates/workspace.html"), "utf8");
+  for (const words of START.demo.slice(0, 3)) assert.ok(html.includes(words), words);
+  for (const [name, answer] of Object.entries(MODES)) {
+    const fresh = banner(await site(answer));
+    if (START[name]) assert.deepStrictEqual(fresh.slice(0, 4), START[name]);
+    const failed = await site(new Error("offline"));
+    assert.match(banner(failed)[0], /not loaded/);
+    await failed.refresh(answer);
+    assert.deepStrictEqual(banner(failed), fresh, "first failure, then " + name);
+    assert.strictEqual(failed.counts()[0], "1");
+    for (const [other, next] of Object.entries(MODES)) {
+      const web = await site(answer);
+      breakDraw(web);
+      await web.refresh({ ...next, queue_start: "bad" });
+      assert.deepStrictEqual(banner(web).filter((_, i) => i !== 4), fresh.filter((_, i) => i !== 4), `${name}, failed ${other}, back to ${name}`);
+      assert.ok(web.text("as-of").includes("Update failed") && web.text("as-of").includes(fresh[4].trim()));
+      await web.refresh(next);
+      assert.deepStrictEqual(banner(web), banner(await site(next)), `${name} to ${other}`);
+    }
+  }
+});
+
+test("#117 a failed drawing leaves nothing of the new answer in the page's memory", async () => {
+  const web = await site(good12());
+  web.state.page = 2; web.state.search = "ROW"; web.state.filter = "all"; web.run("render()"); breakDraw(web);
+  const { refresh, stale, ...before } = { ...web.state };
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { queue_start: "bad" }));
+  const { refresh: r, stale: s, ...after } = { ...web.state };
+  for (const key of Object.keys(before)) assert.strictEqual(after[key], before[key], key);
+  assert.strictEqual(s, true);
 });

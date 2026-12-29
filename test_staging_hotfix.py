@@ -14,7 +14,7 @@ class ModeNoticeTests(unittest.TestCase):
         # #mode-notice is itself a div, so "div span" matched the .notice-icon span and the
         # long status text was written into the small "i" icon, overlapping the heading.
         self.assertNotIn('querySelector("div span")', JS)
-        self.assertGreaterEqual(JS.count('querySelector(":scope > div > span")'), 2)
+        self.assertEqual(JS.count('querySelector(":scope > div > span")'), 1)  # one place writes it, for every mode
 
     def test_template_keeps_icon_outside_the_message_div(self):
         block = re.search(r'id="mode-notice".*?</div>\s*</div>', HTML, re.S)
@@ -46,6 +46,19 @@ class LoadingStateTests(unittest.TestCase):
         # Every count goes through amount(); test_panels.js (#117) checks what the page then shows.
         self.assertIn('kind==="loading"?"…"', JS)
         self.assertIn("Loading shipments from ShipSidekick", JS)
+
+    def test_the_page_checks_ages_with_the_same_limits_as_the_server(self):
+        # The page refuses a row whose tier and days disagree (#117), so both sides must share their limits.
+        from datetime import datetime, timedelta, timezone
+        from tracking import classify
+        limits = {name: (int(low), int(high) if high != "Infinity" else 10 ** 6)
+                  for name, low, high in re.findall(r"(\w+):\[(\d+),(\d+|Infinity)\]", re.search(r"const tierDays = (.*)", JS).group(1))}
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        for days in range(40):
+            row = classify({"carrier_status": "in_transit", "last_movement_at": (now - timedelta(days=days)).isoformat()}, now)
+            low, high = limits[row["tier"]]
+            self.assertTrue(low <= row["days"] <= high, row)
+            self.assertIs(row["never_scanned"], False)
 
 
 if __name__ == "__main__":
