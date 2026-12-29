@@ -1,0 +1,49 @@
+# Proves on a real PostgreSQL that two people saving one follow-up at the same moment cannot silently replace
+# each other's note (#119). The database is a throwaway container with invented rows; no secrets are used.
+name: Follow-up save test
+
+on:
+  pull_request:
+    paths: ["app.py", "tracking.py", "registry.py", "requirements.txt", "test_follow_up*.py", ".github/workflows/follow-up-save-test.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    name: PostgreSQL, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [exact head, trial merge]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: shipmode_test
+          POSTGRES_PASSWORD: shipmode_test
+          POSTGRES_DB: shipmode_test
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U shipmode_test" --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.version == 'exact head' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet -r requirements.txt
+      - name: Run the tests; a skipped one is a failure
+        shell: bash
+        env:
+          FOLLOW_UP_DB_TEST: "1"
+        run: |
+          git log -1 --format='Testing %H (tree %T)'
+          python -B -m unittest -v test_follow_up_db test_follow_up 2>&1 | tee result.txt
+          grep -qE '^OK$' result.txt
+          if grep -qi 'skipped' result.txt; then echo 'A test was skipped'; exit 1; fi
+          grep -q 'test_two_different_saves_from_one_version_keep_exactly_one.*ok' result.txt

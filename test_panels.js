@@ -619,7 +619,7 @@ const workspace = (sources, shipments = [], extra = {}) => ({ mode: "ssk", clien
 function element() {
   const inner = {}, listeners = {};
   return { textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, options: [], listeners, open: false,
-    classList: { toggle() {}, add() {}, remove() {} }, dataset: {}, setAttribute() {}, removeAttribute() {}, showModal() {}, close() {},
+    classList: { toggle() {}, add() {}, remove() {} }, dataset: {}, setAttribute() {}, removeAttribute() {}, showModal() { this.open = true; }, close() { this.open = false; listeners.close?.(); },
     add(option) { this.options.push(option); }, addEventListener(type, fn) { listeners[type] = fn; }, querySelector(q) { return inner[q] = inner[q] || element(); } };
 }
 async function site(first, client = "all") {
@@ -632,7 +632,7 @@ async function site(first, client = "all") {
     setTimeout: (fn, ms) => timers.push({ fn, ms }), localStorage: { getItem: k => saved[k], setItem() {} }, Option: function (text, value) { this.text = text; this.value = value; },
     Blob: function (parts) { this.text = parts.join(""); }, URL: { createObjectURL: blob => { files.pending = blob.text; return "blob:x"; }, revokeObjectURL() {} },
     AbortSignal: { timeout: ms => ({ ms }) },
-    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, answer: body => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(body)) }), fail: reject })) });
+    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, answer: (body, status = 200) => resolve({ ok: status < 400, status, json: async () => JSON.parse(JSON.stringify(body)) }), fail: reject })) });
   for (const file of ["panels.js", "workspace.js"]) vm.runInContext(fs.readFileSync(require("node:path").join(__dirname, "static", file), "utf8"), context);
   const run = code => vm.runInContext(code, context);
   const text = id => cells[id]?.textContent ?? "";
@@ -1079,7 +1079,7 @@ test("#117 details open only for the chosen client", async () => {
 });
 
 const TEXT = ["order_number", "tracking_number", "carrier_status", "fulfillment_status", "case_status", "notes", "reason", "anchor_source", "tracking_url", "ssk_id"];
-const DATES = ["shipped_at", "label_created_at", "last_movement_at", "last_received_at", "anchor_at"];
+const DATES = ["shipped_at", "label_created_at", "last_movement_at", "last_received_at", "anchor_at", "reviewed_at"];
 const BROKEN = [...TEXT.flatMap(k => [{ toString: null }, 5, [], true, "\ud800"].map(v => [k, v])), ...DATES.flatMap(k => [{ toString: null }, 5, "soon", "5", "2026-99-99", true].map(v => [k, v])),
   ...[undefined, null, "false", 0].map(v => ["never_scanned", v]), ...[["critical"], { toString: null }, 5].map(v => ["tier", v]), ["days", { toString: null }], ["days", -1], ["id", 1.5], ["id", 2 ** 60],
   ...["x", {}, [null], ["x"], [5], [{ description: {} }], [{ at: "soon" }], [{ at: {} }], ...["false", "true", 0, 1, {}, []].map(movement => [{ description: "Label created", at: READ, movement }])].map(v => ["events", v]), ...["x", {}, [null], [5], [{ name: {} }], [{ sku: 5 }], [{ qty: "2" }]].map(v => ["items", v])];
@@ -1245,7 +1245,7 @@ test("#117 details call a scan physical only when the server says exactly that",
 
 test("#117 details and the table never print code or 'undefined' for an unusual value", async () => {
   const row = parcel("a", "data_gap", { days: undefined, shipped_at: null, carrier: "constructor", carrier_status: "constructor", case_status: "constructor" });
-  const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, "a");
+  const web = await site({ mode: "demo", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, "a");
   web.show("all"); web.run(`details(${row.id})`);
   assert.doesNotMatch(web.table() + detail(web), /native code|undefined days|function/);
   assert.match(detail(web), /Date needed/);
@@ -1453,4 +1453,571 @@ test("#117 a first load that never answers is not replaced by the minute timer",
   assert.match(web.text("load-error"), /took too long/);
   assert.deepStrictEqual(web.counts(), all("—"));
   minute(); assert.strictEqual(reads(web).length, 2);
+});
+
+// ---- #119: follow-up notes in live database mode. A note is never lost, shown wrongly or silently replaced.
+const noted = (client, notes, case_revision, extra = {}) => parcel(client, "watch", { notes, case_status: "open", reviewed_at: READ, ...(case_revision === undefined ? {} : { case_revision }), ...extra });
+const liveWith = rows => ({ mode: "live", clients: ROSTER, not_connected: [], shipments: rows, as_of: READ });
+const words = (row, notes, case_revision, case_status = "open") => ({ id: row.id, client_id: row.client_id, case_status, notes, case_revision, reviewed_at: LATER });
+const clone = v => JSON.parse(JSON.stringify(v));
+async function desk(...rows) {
+  const web = await site(liveWith(rows));
+  const box = id => web.cells[id], settle = async () => { await flush(); await flush(); await flush(); };
+  return Object.assign(web, { settle,
+    open(row) { web.run(`details(${row.id})`); }, close() { web.cells["detail-dialog"].close(); }, isOpen: () => box("detail-dialog").open,
+    type(text, status) { box("case-notes").value = text; box("case-notes").listeners.input(); if (status) { box("case-status").value = status; box("case-status").listeners.change(); } },
+    note: () => box("case-notes").value, status: () => box("case-status").value, says: () => box("case-notice").innerHTML, button: () => box("save-case").textContent,
+    save() { web.run("saveCase()"); return web.sent().at(-1); },
+    sent: () => web.requests.filter(r => r.options?.method === "PATCH"), body: r => JSON.parse(r.options.body), gets: () => reads(web),
+    async reply(r, body, status) { body instanceof Error ? r.fail(body) : r.answer(body, status); await settle(); },
+    async page(answer) { const r = reads(web).at(-1); answer instanceof Error ? r.fail(answer) : r.answer(answer); await settle(); } });
+}
+const kept = web => web.run("drafts.size");
+
+test("#119 a normal save sends what was typed with the revision that was shown, and shows what was saved", async () => {
+  for (const [revision, seen] of [[undefined, 0], [0, 0], [6, 6]]) {
+    const row = noted("a", "old", revision), web = await desk(row);
+    web.open(row);
+    assert.deepStrictEqual([web.note(), web.status(), web.button()], ["old", "open", "Save follow-up"]);
+    web.type("new", "investigating");
+    assert.match(web.says(), /Not saved yet/);
+    const sent = web.save();
+    assert.strictEqual(sent.url, `/api/shipments/${row.id}`);
+    assert.deepStrictEqual(web.body(sent), { case_status: "investigating", notes: "new", case_revision: seen });
+    assert.deepStrictEqual([sent.options.signal.ms, web.cells["save-case"].disabled], [45000, true]);
+    web.run("saveCase()"); assert.strictEqual(web.sent().length, 1, "one save at a time");
+    await web.reply(sent, { saved: true, changed: true, ...words(row, "new", seen + 1, "investigating") });
+    await web.page(liveWith([{ ...row, ...words(row, "new", seen + 1, "investigating") }]));
+    assert.deepStrictEqual([web.note(), web.status(), web.text("toast"), web.cells["save-case"].disabled], ["new", "investigating", "Follow-up saved.", false]);
+    assert.doesNotMatch(web.says(), /Not saved yet|could not/);
+    web.type("newer"); assert.strictEqual(web.body(web.save()).case_revision, seen + 1);
+  }
+});
+
+test("#119 saved but the page could not update: the new note stays, and the old one is never sent", async () => {
+  for (const late of [false, true]) {
+    const row = noted("a", "old", 1), web = await desk(row);
+    web.open(row); web.type("new", "investigating");
+    await web.reply(web.save(), { saved: true, changed: true, ...words(row, "new", 2, "investigating") });
+    await web.page(new Error("offline"));
+    assert.match(web.says(), /Saved, but the page could not update/);
+    assert.match(web.text("as-of"), /Update failed/);
+    assert.strictEqual(web.cells["export-button"].disabled, true);
+    assert.match(web.table(), /Investigating/);
+    web.close(); web.open(row);
+    assert.deepStrictEqual([web.note(), web.status()], ["new", "investigating"]);
+    assert.deepStrictEqual(web.body(web.save()), { case_status: "investigating", notes: "new", case_revision: 2 });
+    if (late) { // an answer that was read before the save must not bring the old note back
+      await web.reply(web.sent().at(-1), { saved: true, changed: false, ...words(row, "new", 2, "investigating") });
+      await web.page(liveWith([clone(row)]));
+      web.close(); web.open(row);
+      assert.deepStrictEqual([web.note(), web.status()], ["new", "investigating"]);
+      assert.match(web.table(), /Investigating/);
+    }
+  }
+});
+
+test("#119 a finished save never opens a closed window or touches another shipment", async () => {
+  for (const [body, status] of [[r => ({ saved: true, changed: true, ...words(r, "new", 2) }), 200], [r => ({ error: "x", conflict: words(r, "theirs", 5) }), 409], [() => ({ error: "bad" }), 400], [() => new Error("offline")]]) {
+    const row = noted("a", "old", 1), other = noted("b", "other", 3), web = await desk(row, other);
+    web.open(row); web.type("new"); let sent = web.save(); web.close();
+    await web.reply(sent, body(row), status);
+    if (status === 200) await web.page(liveWith([{ ...row, ...words(row, "new", 2) }, other]));
+    assert.strictEqual(web.isOpen(), false);
+    assert.notStrictEqual(web.text("toast"), "");
+    const again = await desk(row, other);
+    again.open(row); again.type("new"); sent = again.save(); again.close(); again.open(other); again.type("typing here");
+    await again.reply(sent, body(row), status);
+    if (status === 200) await again.page(liveWith([{ ...row, ...words(row, "new", 2) }, other]));
+    assert.deepStrictEqual([again.note(), again.state.selected, again.isOpen()], ["typing here", other.id, true]);
+    assert.doesNotMatch(again.says(), /theirs|not saved:|Saved/);
+    const next = again.save();
+    assert.deepStrictEqual([next.url, again.body(next).case_revision, again.body(next).notes], [`/api/shipments/${other.id}`, 3, "typing here"]);
+  }
+});
+
+test("#119 text typed during a save is kept, and is saved on top of that exact save", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("first"); const sent = web.save(); web.type("first and more");
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "first", 2) });
+  await web.page(liveWith([{ ...row, ...words(row, "first", 2) }]));
+  assert.strictEqual(web.note(), "first and more");
+  assert.match(web.says(), /Not saved yet/);
+  assert.doesNotMatch(web.says(), /changed/i);
+  assert.deepStrictEqual(web.body(web.save()), { case_status: "open", notes: "first and more", case_revision: 2 });
+});
+
+test("#119 a third person's change found by the refresh after a save is a conflict, never adopted silently", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("first"); const sent = web.save(); web.type("first and more");
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "first", 2) });
+  await web.page(liveWith([{ ...row, ...words(row, "third person", 3) }]));
+  assert.strictEqual(web.note(), "first and more");
+  assert.match(web.says(), /third person/);
+  assert.strictEqual(web.button(), "Replace with my version");
+});
+
+test("#119 a conflict keeps both texts, and only the button that says so replaces the other one", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("mine", "carrier_contacted");
+  await web.reply(web.save(), { error: "changed", conflict: words(row, "theirs <b>&", 2, "investigating") }, 409);
+  assert.deepStrictEqual([web.note(), web.status(), web.button(), web.sent().length], ["mine", "carrier_contacted", "Replace with my version", 1]);
+  assert.match(web.says(), /Yours is not saved/);
+  assert.match(web.says(), /theirs &lt;b&gt;&amp;/);
+  assert.match(web.says(), /Investigating/);
+  assert.match(web.table(), /Investigating/);
+  assert.strictEqual(web.gets().length, 1, "no refresh is needed to show it");
+  // a further change must be shown and acknowledged again
+  let sent = web.save(); assert.strictEqual(web.body(sent).case_revision, 2);
+  await web.reply(sent, { error: "changed", conflict: words(row, "third", 3) }, 409);
+  assert.match(web.says(), /third/); assert.doesNotMatch(web.says(), /theirs/);
+  assert.strictEqual(web.note(), "mine");
+  sent = web.save(); assert.deepStrictEqual(web.body(sent), { case_status: "carrier_contacted", notes: "mine", case_revision: 3 });
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "mine", 4, "carrier_contacted") });
+  assert.deepStrictEqual([web.button(), web.note()], ["Save follow-up", "mine"]);
+  assert.doesNotMatch(web.says(), /third/);
+});
+
+test("#119 the saved version can be taken instead", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); assert.strictEqual(web.cells["case-discard"].hidden, true);
+  web.type("mine"); assert.strictEqual(web.cells["case-discard"].hidden, false);
+  const sent = web.save(); assert.strictEqual(web.cells["case-discard"].hidden, true, "not while saving");
+  await web.reply(sent, { error: "changed", conflict: words(row, "theirs", 2) }, 409);
+  web.cells["case-discard"].listeners.click();
+  assert.deepStrictEqual([web.note(), web.button(), web.says(), web.cells["case-discard"].hidden], ["theirs", "Save follow-up", "", true]);
+  web.type("theirs plus"); assert.strictEqual(web.body(web.save()).case_revision, 2);
+});
+
+test("#119 no clear answer is never called saved, and saving again is safe", async () => {
+  const row = noted("a", "old", 1), good = { saved: true, changed: true, ...words(row, "new", 2) };
+  for (const [body, status] of [[new Error("offline")], [Object.assign(new Error("t"), { name: "TimeoutError" })], [{ error: "down" }, 500], [{ error: "down" }, 503], [null], [5], [{}], [{ saved: true, changed: true }],
+    [{ ...good, saved: "yes" }], [{ ...good, changed: undefined }], [{ ...good, changed: null }], [{ ...good, changed: "true" }], [{ ...good, changed: 1 }], [{ ...good, case_revision: 3 }], [{ ...good, changed: false, case_revision: 1 }], [{ ...good, id: row.id + 1 }], [{ ...good, client_id: "b" }], [{ ...good, notes: "else" }], [{ ...good, notes: null }], [{ ...good, case_status: "investigating" }],
+    [{ ...good, case_revision: 0 }], [{ ...good, case_revision: "2" }], [{ ...good, case_revision: true }], [{ ...good, reviewed_at: { toString: null } }]]) {
+    const name = JSON.stringify([body, status]), web = await desk(clone(row));
+    web.open(row); web.type("new");
+    await web.reply(web.save(), body, status);
+    assert.match(web.says(), /Not confirmed/, name);
+    assert.deepStrictEqual([web.note(), web.cells["save-case"].disabled, web.text("toast"), web.gets().length], ["new", false, "", 1], name);
+    const again = web.save(); assert.deepStrictEqual(web.body(again), { case_status: "open", notes: "new", case_revision: 1 }, name);
+    await web.reply(again, good); await web.page(liveWith([{ ...row, ...words(row, "new", 2) }]));
+    assert.strictEqual(web.text("toast"), "Follow-up saved.");
+    assert.doesNotMatch(web.says(), /Not confirmed|Not saved/);
+  }
+});
+
+test("#119 after an unconfirmed save the conflict message says it may be the person's own", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new"); await web.reply(web.save(), new Error("offline"));
+  web.type("new and more");
+  await web.reply(web.save(), { error: "changed", conflict: words(row, "new", 2) }, 409);
+  assert.match(web.says(), /earlier save/);
+  assert.strictEqual(web.note(), "new and more");
+});
+
+test("#119 a refused save keeps the text and says why", async () => {
+  const row = noted("a", "old", 1), bad = words(row, "theirs", 2);
+  for (const [body, status] of [[null, 400], [{ error: "c", conflict: bad }, 400], [{ error: "c", conflict: { ...bad, case_status: "odd" } }, 409], [{ error: "Refresh <i>" }, 400], [{ error: "gone" }, 404], [{ error: "token" }, 403], [{ error: "Sample workspace is read-only." }, 409],
+    [{ error: "c", conflict: { ...bad, id: 0 } }, 409], [{ error: "c", conflict: { ...bad, client_id: "b" } }, 409], [{ error: "c", conflict: { ...bad, case_revision: 1 } }, 409], [{ error: "c", conflict: { ...bad, case_revision: 0 } }, 409], [{ error: "c", conflict: { ...bad, reviewed_at: null } }, 409], [{ error: "c", conflict: { ...bad, notes: 5 } }, 409]]) {
+    const web = await desk(clone(row));
+    web.open(row); web.type("new"); await web.reply(web.save(), body, status);
+    assert.match(web.says(), /Not saved: /); assert.doesNotMatch(web.says(), /<i>|theirs/);
+    assert.deepStrictEqual([web.note(), web.button(), web.cells["save-case"].disabled, web.text("toast")], ["new", "Save follow-up", false, ""], JSON.stringify(body));
+    web.type("new, edited"); assert.doesNotMatch(web.says(), /Not saved: /);
+    assert.strictEqual(web.body(web.save()).case_revision, 1);
+  }
+});
+
+test("#119 a sign-in page instead of an answer is a refusal, not an unknown", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.run('fetch=async()=>({ok:false,status:401,json:async()=>{throw new Error("x")}})');
+  web.open(row); web.type("new"); web.run("saveCase()"); await web.settle();
+  assert.match(web.says(), /Not saved: /); assert.strictEqual(web.note(), "new");
+});
+
+test("#119 unsaved text survives closing, a refresh and other shipments, and shows only on its own", async () => {
+  const row = noted("a", "old", 1), other = noted("b", "other", 1), web = await desk(row, other);
+  web.open(row); web.type("draft", "investigating"); web.close();
+  web.open(other); assert.deepStrictEqual([web.note(), web.status(), web.says()], ["other", "open", ""]); web.close();
+  await web.refresh(liveWith([clone(row), clone(other)]));
+  await web.refresh(new Error("offline"));
+  web.open(row);
+  assert.deepStrictEqual([web.note(), web.status()], ["draft", "investigating"]);
+  assert.match(web.says(), /Not saved yet.*only while this page stays open/);
+  assert.strictEqual(web.body(web.save()).case_revision, 1);
+});
+
+test("#119 a draft keeps its own revision: a change made meanwhile is a conflict when it is reopened", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("draft"); web.close();
+  await web.refresh(liveWith([{ ...row, ...words(row, "theirs", 2) }]));
+  web.open(row);
+  assert.strictEqual(web.note(), "draft"); assert.match(web.says(), /theirs/); assert.strictEqual(web.button(), "Replace with my version");
+  // with nothing typed, the newer note is simply shown
+  const plain = await desk(row); plain.open(row); plain.close();
+  await plain.refresh(liveWith([{ ...row, ...words(row, "theirs", 2) }])); plain.open(row);
+  assert.deepStrictEqual([plain.note(), plain.says(), plain.button()], ["theirs", "", "Save follow-up"]);
+});
+
+test("#119 the same shipment closed and opened again during a save gets that save's result", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new"); const sent = web.save(); web.close(); web.open(row);
+  assert.deepStrictEqual([web.note(), web.cells["save-case"].disabled], ["new", true]);
+  web.type("new, continued");
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "new", 2) });
+  assert.deepStrictEqual([web.note(), web.cells["save-case"].disabled], ["new, continued", false]);
+  assert.strictEqual(web.body(web.save()).case_revision, 2);
+});
+
+test("#119 replies that arrive out of order never go back to an older note", async () => {
+  const row = noted("a", "old", 1), other = noted("b", "other", 1), web = await desk(row, other);
+  web.open(row); web.type("new"); const slow = web.save(); web.close();
+  web.open(other); web.type("other new"); const quick = web.save();
+  await web.refresh(liveWith([{ ...row, ...words(row, "third person", 3) }, clone(other)]));
+  await web.reply(slow, { saved: true, changed: true, ...words(row, "new", 2) });
+  assert.strictEqual(web.cells["save-case"].disabled, true, "the other shipment is still saving");
+  await web.reply(quick, { saved: true, changed: true, ...words(other, "other new", 2) });
+  web.close(); web.open(row);
+  assert.strictEqual(web.note(), "third person");
+  assert.strictEqual(web.body(web.save()).case_revision, 3);
+  // a late refusal that names an older revision than the page already knows shows the newer one
+  const two = await desk(row); two.open(row); two.type("mine"); const late = two.save();
+  await two.refresh(liveWith([{ ...row, ...words(row, "newest", 4) }]));
+  await two.reply(late, { error: "changed", conflict: words(row, "middle", 2) }, 409);
+  assert.match(two.says(), /newest/); assert.strictEqual(two.body(two.save()).case_revision, 4);
+});
+
+test("#119 a refresh that shows the person's own save while it is still pending is not a conflict", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new"); const sent = web.save(); web.type("new and more");
+  await web.refresh(liveWith([{ ...row, ...words(row, "new", 2) }]));
+  assert.doesNotMatch(web.says(), /changed/);
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "new", 2) });
+  assert.doesNotMatch(web.says(), /changed/); assert.strictEqual(web.note(), "new and more");
+});
+
+test("#119 a shipment that is gone, shared or unusable cannot be saved, and the text is kept", async () => {
+  const row = noted("a", "old", 1);
+  for (const rows of [[], [row, { ...noted("b", "x", 1), id: row.id }], [{ ...row, tier: "odd" }], [{ ...row, tracking_number: "OTHER" }], [{ ...row, id: row.id + 5000 }], [{ ...row, client_id: "zz" }]]) {
+    const web = await desk(clone(row)); web.open(row); web.type("new");
+    await web.refresh(liveWith(clone(rows)));
+    web.run("saveCase()"); await web.settle();
+    assert.deepStrictEqual([web.sent().length, web.note()], [0, "new"], JSON.stringify(rows));
+    assert.match(web.says(), /Not saved: /);
+  }
+});
+
+test("#119 a draft never reaches another shipment that reuses its ID, or sample and ShipSidekick mode", async () => {
+  const row = noted("a", "old", 1), web = await desk(row); web.open(row); web.type("secret draft"); web.close();
+  const reused = { ...noted("b", "other", 1), id: row.id };
+  await web.refresh(liveWith([reused])); web.open(reused);
+  assert.deepStrictEqual([web.note(), web.says()], ["other", ""]);
+  web.close();
+  for (const answer of [{ mode: "demo", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, workspace([full("a", 1), full("b", 0), full("c", 0)], [row])]) {
+    await web.refresh(clone(answer)); web.cells["case-notes"].value = ""; web.open(row);
+    assert.deepStrictEqual([web.note(), web.run("openCase")], ["", null]);
+    assert.ok(!detail(web).includes("secret draft")); assert.match(detail(web), /disabled/); assert.match(detail(web), /old/);
+    web.run("saveCase()"); assert.strictEqual(web.sent().length, 0); web.close();
+  }
+  await web.refresh(liveWith([row])); web.open(row); assert.strictEqual(web.note(), "secret draft");
+  // the mode changes while the window is open
+  await web.refresh({ mode: "demo", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ });
+  web.run("saveCase()"); assert.strictEqual(web.sent().length, 0); assert.strictEqual(web.note(), "secret draft");
+});
+
+test("#119 a malformed revision makes the row unusable instead of counting as 0", async () => {
+  for (const case_revision of [null, "1", -1, 1.5, true, 2 ** 53, {}]) {
+    const web = await desk(parcel("a", "watch", { case_revision })); assert.strictEqual(web.counts()[0], "—", String(case_revision));
+  }
+});
+
+test("#119 line endings alone are not a change, and nothing is written to browser storage or the log", async () => {
+  const row = noted("a", "one\r\ntwo", 1), web = await desk(row);
+  web.open(row); assert.strictEqual(web.note(), "one\ntwo"); web.type("one\ntwo"); assert.strictEqual(web.says(), "");
+  web.close(); assert.strictEqual(kept(web), 0);
+  const source = fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8");
+  assert.deepStrictEqual(source.match(/localStorage\.setItem\([^)]*\)/g), ['localStorage.setItem("shipmode-client",state.client)']);
+  assert.doesNotMatch(source, /sessionStorage|indexedDB|console\./);
+});
+
+test("#119 a refresh reports whether it worked, failed or was replaced", async () => {
+  const web = await desk(noted("a", "x", 1));
+  web.run("one=load();two=load()");
+  const [, one, two] = web.gets(); one.fail(new Error("offline")); two.answer(liveWith([])); assert.strictEqual(await web.run("one"), "replaced"); assert.strictEqual(await web.run("two"), "done");
+  web.run("three=load()"); web.gets().at(-1).fail(new Error("offline")); assert.strictEqual(await web.run("three"), "failed");
+});
+
+test("#119 a waiting save that a refresh already shows as saved needs no second save", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new"); const sent = web.save();
+  await web.refresh(liveWith([{ ...row, ...words(row, "new", 2) }]));
+  await web.reply(sent, new Error("offline"));
+  assert.match(web.says(), /matches your text/); assert.doesNotMatch(web.says(), /Not confirmed|Not saved|changed/);
+  assert.strictEqual(web.button(), "Save follow-up");
+});
+
+test("#119 an open window with nothing typed follows a newer note and says so", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); await web.refresh(liveWith([{ ...row, ...words(row, "theirs", 2, "investigating") }]));
+  assert.deepStrictEqual([web.note(), web.status()], ["theirs", "investigating"]); assert.match(web.says(), /was changed after you opened it/);
+});
+
+test("#119 a save of unchanged text is still one save when the window is closed and opened again", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.save(); web.cells["case-discard"].listeners.click(); web.close(); web.open(row);
+  assert.strictEqual(web.cells["save-case"].disabled, true);
+  web.run("saveCase()"); assert.strictEqual(web.sent().length, 1);
+  web.type("typed while saving"); web.cells["case-discard"].listeners.click();
+  assert.strictEqual(web.note(), "typed while saving", "nothing is discarded during a save");
+});
+
+test("#119 a conflict is kept when the person goes back to the text they first saw", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("mine"); await web.reply(web.save(), { error: "c", conflict: words(row, "theirs", 2) }, 409);
+  web.type("old"); web.close(); web.open(row);
+  assert.deepStrictEqual([web.note(), web.button()], ["old", "Replace with my version"]);
+});
+
+test("#119 an old message is gone once the page has updated again", async () => {
+  const row = noted("a", "old", 1), web = await desk(row), now = { ...row, ...words(row, "new", 2) };
+  web.open(row); web.type("new"); const sent = web.save(); web.close();
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "new", 2) }); await web.page(new Error("offline"));
+  await web.refresh(liveWith([now])); web.open(row);
+  assert.deepStrictEqual([web.note(), web.says()], ["new", ""]);
+});
+
+test("#119 a confirmed note never repairs a malformed row and never reaches sample mode", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new", "investigating"); await web.reply(web.save(), { saved: true, changed: true, ...words(row, "new", 2, "investigating") });
+  await web.page(liveWith([{ ...row, case_revision: null }])); assert.strictEqual(web.counts()[0], "—");
+  await web.refresh({ mode: "demo", clients: ROSTER, not_connected: [], shipments: [clone(row)], as_of: READ });
+  assert.doesNotMatch(web.table(), /Investigating/);
+});
+
+test("#119 an unconfirmed save is not also called unsaved, and an earlier success message is gone", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.open(row); web.type("new"); await web.reply(web.save(), { saved: true, changed: true, ...words(row, "new", 2) });
+  await web.page(liveWith([{ ...row, ...words(row, "new", 2) }])); assert.strictEqual(web.cells.toast.hidden, false);
+  web.type("newer"); const sent = web.save(); assert.strictEqual(web.cells.toast.hidden, true);
+  await web.reply(sent, new Error("offline"));
+  assert.strictEqual(web.cells.toast.hidden, true);
+  assert.match(web.says(), /Not confirmed.*kept only while this page stays open/); assert.doesNotMatch(web.says(), /Not saved yet/);
+  web.type("newest"); assert.match(web.says(), /kept only while/); assert.doesNotMatch(web.says(), /Not saved yet/);
+});
+
+// ---- #119, second review: four ways the page could still lose, regress or invent a saved follow-up.
+test("#119 text put back to the starting value during a save is kept, whatever the answer is", async () => {
+  const edits = [web => { web.type("my first edit"); }, web => { web.type("initial", "carrier_contacted"); }];
+  for (const edit of edits) for (const reopen of [false, true]) {
+    const start = async () => {
+      const row = noted("a", "initial", 1), web = await desk(row);
+      web.open(row); edit(web); const sent = web.save(); web.type("initial", "open");
+      if (reopen) { web.close(); web.open(row); }
+      return { row, web, sent, first: web.body(sent) };
+    };
+    const kept = (web, label) => assert.deepStrictEqual([web.note(), web.status(), web.button()], ["initial", "open", label]);
+    let { row, web, sent, first } = await start();
+    await web.reply(sent, { error: "c", conflict: words(row, "other user's latest text", 2, "investigating") }, 409);
+    kept(web, "Replace with my version"); assert.match(web.says(), /other user&#39;s latest text/); assert.match(web.says(), /Yours is not saved/);
+    assert.deepStrictEqual(web.body(web.save()), { case_status: "open", notes: "initial", case_revision: 2 });
+    // confirmed: the first edit is saved, and what is typed now is a change on top of it
+    ({ row, web, sent, first } = await start());
+    const saved = words(row, first.notes, 2, first.case_status);
+    await web.reply(sent, { saved: true, changed: true, ...saved }); await web.page(liveWith([{ ...row, ...saved }]));
+    kept(web, "Save follow-up"); assert.match(web.says(), /Not saved yet/); assert.strictEqual(web.body(web.save()).case_revision, 2);
+    // confirmed, then a third person's change
+    ({ row, web, sent, first } = await start());
+    await web.reply(sent, { saved: true, changed: true, ...words(row, first.notes, 2, first.case_status) }); await web.page(liveWith([{ ...row, ...words(row, "third", 3) }]));
+    kept(web, "Replace with my version"); assert.match(web.says(), /third/);
+    // no clear answer: the first edit may have been saved, so the text is not dropped, also not by closing
+    ({ row, web, sent, first } = await start());
+    await web.reply(sent, new Error("offline")); kept(web, "Save follow-up"); assert.match(web.says(), /Not confirmed.*kept only while/);
+    web.close(); await web.refresh(liveWith([{ ...row, ...words(row, first.notes, 2, first.case_status) }])); web.open(row);
+    kept(web, "Replace with my version"); assert.match(web.says(), /earlier save/);
+  }
+});
+
+test("#119 only a window nobody typed in or saved from follows a newer note", async () => {
+  const row = noted("a", "initial", 1), newer = liveWith([{ ...row, ...words(row, "theirs", 2) }]);
+  for (const touch of [web => { web.type("x"); web.type("initial"); }, web => { web.type("initial", "investigating"); web.type("initial", "open"); }]) {
+    const web = await desk(clone(row)); web.open(row); touch(web); await web.refresh(clone(newer));
+    assert.deepStrictEqual([web.note(), web.button()], ["initial", "Replace with my version"]);
+    web.cells["case-discard"].listeners.click(); assert.strictEqual(web.note(), "theirs");
+    await web.refresh(liveWith([{ ...row, ...words(row, "after", 3) }])); assert.strictEqual(web.note(), "after", "taking the saved version makes it clean again");
+  }
+  const pressed = await desk(clone(row)); pressed.open(row);
+  await pressed.reply(pressed.save(), { error: "c", conflict: words(row, "theirs", 2) }, 409);
+  assert.deepStrictEqual([pressed.note(), pressed.button()], ["initial", "Replace with my version"], "a refused save is shown as refused");
+});
+
+test("#119 a note the page has read is never replaced by an older answer", async () => {
+  const row = noted("a", "old", 1), at = (text, n, status) => liveWith([{ ...row, ...words(row, text, n, status) }]);
+  const web = await desk(row);
+  web.open(row); web.type("my saved", "investigating"); await web.reply(web.save(), { saved: true, changed: true, ...words(row, "my saved", 2, "investigating") });
+  await web.page(at("other newest", 3, "carrier_contacted")); assert.strictEqual(web.note(), "other newest"); web.close();
+  for (const stale of [at("my saved", 2, "investigating"), liveWith([clone(row)])]) {
+    await web.refresh(stale); web.open(row);
+    assert.deepStrictEqual([web.note(), web.status()], ["other newest", "carrier_contacted"]); assert.strictEqual(web.says(), "");
+    assert.strictEqual(web.run('[coverage("a").rows[0].case_revision,coverage("a").rows[0].reviewed_at].join()'), "3," + LATER); assert.match(web.table(), /Carrier contacted/);
+    assert.strictEqual(web.body(web.save()).case_revision, 3);
+    await web.reply(web.sent().at(-1), new Error("offline")); web.cells["case-discard"].listeners.click(); web.close();
+  }
+  // with no save at all, and with a conflict already on screen
+  const plain = await desk(row); await plain.refresh(at("read", 5)); await plain.refresh(at("older", 4)); plain.open(row);
+  assert.strictEqual(plain.note(), "read"); plain.type("mine"); await plain.refresh(at("newer", 6)); await plain.refresh(at("read", 5));
+  assert.match(plain.says(), /newer/); assert.strictEqual(plain.body(plain.save()).case_revision, 6);
+  // a late refusal and a late confirmation that name an older version than the page has read
+  for (const [body, status] of [[{ error: "c", conflict: words(row, "middle", 2) }, 409], [{ saved: true, changed: true, ...words(row, "mine", 2) }, 200]]) {
+    const late = await desk(row); late.open(row); late.type("mine"); const sent = late.save(); late.type("mine and more");
+    await late.refresh(at("newest", 4)); await late.reply(sent, body, status);
+    assert.strictEqual(late.note(), "mine and more"); assert.match(late.says(), /newest/); assert.strictEqual(late.body(late.save()).case_revision, 4);
+  }
+});
+
+test("#119 an answer that fails to draw teaches the page nothing", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  web.run("realAll=showAll;once=0;showAll=()=>{if(!once++)throw new Error('x');realAll()}");
+  await web.refresh(liveWith([{ ...row, ...words(row, "never shown", 7) }])); web.run("showAll=realAll"); web.open(row);
+  assert.strictEqual(web.note(), "old"); assert.strictEqual(web.body(web.save()).case_revision, 1);
+});
+
+test("#119 two different notes with one revision are unclear, never one or the other", async () => {
+  const row = noted("a", "old", 3), good = noted("b", "fine", 1);
+  for (const other of [{ notes: "different" }, { case_status: "investigating" }]) {
+    const web = await desk(row, good); await web.refresh(liveWith([{ ...row, ...other }, clone(good)]));
+    assert.strictEqual(web.run('coverage("all").rows.length'), 1); assert.strictEqual(web.run('coverage("a").clients[0].state'), "unclear");
+    web.open(row); assert.strictEqual(web.isOpen() || false, false);
+    await web.refresh(liveWith([clone(row), clone(good)])); assert.strictEqual(web.run('coverage("all").rows.length'), 2);
+  }
+  // the same in the server's answer to a save
+  const web = await desk(row); web.open(row); web.type("mine"); const sent = web.save();
+  await web.refresh(liveWith([{ ...row, ...words(row, "theirs", 4) }]));
+  await web.reply(sent, { saved: true, changed: true, ...words(row, "mine", 4) });
+  assert.match(web.says(), /Not confirmed/); assert.match(web.says(), /theirs/); assert.strictEqual(web.note(), "mine"); assert.strictEqual(web.text("toast"), "");
+  const two = await desk(row); two.open(row); two.type("mine"); const refused = two.save();
+  await two.refresh(liveWith([{ ...row, ...words(row, "theirs", 4) }]));
+  await two.reply(refused, { error: "c", conflict: words(row, "something else", 4) }, 409);
+  assert.match(two.says(), /theirs/); assert.doesNotMatch(two.says(), /something else/);
+});
+
+test("#119 a confirmed note never hides a malformed row", async () => {
+  const row = noted("a", "old", 1), good = noted("b", "fine", 1);
+  const bad = [{ notes: { toString: null }, reviewed_at: "not a date" }, { notes: 5 }, { notes: ["x"] }, { case_status: 5 }, { case_status: "odd" }, { case_status: {} }, { reviewed_at: "not a date" }, { reviewed_at: 5 }, { case_revision: null }, { case_revision: "1" }, { tier: "odd" }, { client_id: "zz" }];
+  for (const fields of bad) {
+    const name = JSON.stringify(fields), web = await desk(clone(row), clone(good));
+    web.open(row); web.type("new"); await web.reply(web.save(), { saved: true, changed: true, ...words(row, "new", 2) });
+    await web.page(liveWith([{ ...clone(row), ...fields }, clone(good)]));
+    assert.deepStrictEqual(web.run('coverage("all").rows.map(r=>r.client_id).join()'), "b", name);
+    if (!fields.client_id) assert.strictEqual(web.run('coverage("a").clients[0].state'), "unclear", name);
+    assert.ok(!web.table().includes(`data-detail="${row.id}"`), name); assert.notStrictEqual(web.text("coverage-line"), "", name);
+    web.type("again"); const before = web.sent().length; web.run("saveCase()"); await web.settle();
+    assert.strictEqual(web.sent().length, before, name); assert.strictEqual(web.note(), "again");
+    // a sound older answer is still shown with the confirmed note
+    await web.refresh(liveWith([clone(row), clone(good)])); assert.strictEqual(web.run('coverage("a").rows[0].notes'), "new", name);
+  }
+});
+
+test("#119 a changed note without a new revision or a real time is not a confirmation", async () => {
+  const row = noted("a", "initial", 1), ok = { saved: true, changed: true, ...words(row, "changed", 2) };
+  for (const wrong of [{ case_revision: 1 }, { reviewed_at: null }, { reviewed_at: "" }, { reviewed_at: "2026-12-29" }, { reviewed_at: undefined }]) {
+    const web = await desk(clone(row)); web.open(row); web.type("changed"); await web.reply(web.save(), { ...ok, ...wrong });
+    assert.match(web.says(), /Not confirmed/, JSON.stringify(wrong)); assert.deepStrictEqual([web.note(), web.text("toast")], ["changed", ""]);
+    const again = web.save(); assert.strictEqual(web.body(again).case_revision, 1); await web.reply(again, ok);
+    assert.match(web.text("toast"), /saved/); assert.doesNotMatch(web.says(), /Not confirmed/);
+  }
+  // the same for a status-only change, and for replacing a conflict
+  const web = await desk(clone(row)); web.open(row); web.type("initial", "investigating"); await web.reply(web.save(), { saved: true, changed: true, ...words(row, "initial", 1, "investigating") });
+  assert.match(web.says(), /Not confirmed/);
+  const two = await desk(clone(row)); two.open(row); two.type("mine"); await two.reply(two.save(), { error: "c", conflict: words(row, "theirs", 2) }, 409);
+  await two.reply(two.save(), { saved: true, changed: true, ...words(row, "mine", 2) });
+  assert.match(two.says(), /Not confirmed/); assert.strictEqual(two.button(), "Replace with my version");
+});
+
+test("#119 a save that changed nothing, or repeats an uncertain one, says only what is known", async () => {
+  const row = noted("a", "same", 1);
+  let web = await desk(clone(row)); web.open(row); await web.reply(web.save(), { saved: true, changed: false, ...words(row, "same", 1) });
+  assert.strictEqual(web.text("toast"), "Nothing to change: the saved follow-up already matches."); assert.doesNotMatch(web.says(), /Not/);
+  const legacy = noted("a", "same", undefined, { reviewed_at: undefined });  // never saved before: no revision and no time
+  web = await desk(legacy); web.open(legacy); await web.reply(web.save(), { saved: true, changed: false, ...words(legacy, "same", 0), reviewed_at: null });
+  assert.strictEqual(web.text("toast"), "Nothing to change: the saved follow-up already matches.");
+  web = await desk(clone(row)); web.open(row); await web.reply(web.save(), { saved: true, changed: false, ...words(row, "same", 4) });
+  assert.strictEqual(web.text("toast"), "The saved follow-up matches your text."); assert.strictEqual(web.body(web.save()).case_revision, 4);
+  web = await desk(clone(row)); web.open(row); web.type("mine"); await web.reply(web.save(), new Error("offline")); await web.reply(web.save(), { saved: true, changed: false, ...words(row, "mine", 2) });
+  assert.strictEqual(web.text("toast"), "The saved follow-up matches your text.");
+});
+
+test("#119 a match at any later revision is called a match, not a new save", async () => {
+  const row = noted("a", "same", 1);
+  for (const [text, revision] of [["same", 2], ["mine", 3]]) {
+    const web = await desk(clone(row)); web.open(row); web.type(text); await web.reply(web.save(), { saved: true, changed: false, ...words(row, text, revision) });
+    assert.strictEqual(web.text("toast"), "The saved follow-up matches your text.");
+  }
+});
+
+test("#119 a refusal is shown even when the shipment has left the list meanwhile", async () => {
+  const row = noted("a", "old", 1), web = await desk(row); web.open(row); web.type("mine"); const sent = web.save();
+  await web.refresh(liveWith([])); await web.reply(sent, { error: "c", conflict: words(row, "theirs", 2) }, 409);
+  assert.match(web.says(), /theirs/); assert.strictEqual(web.note(), "mine");
+});
+
+test("#119 sample rows teach the live list nothing, and an event without a change is not an edit", async () => {
+  const row = noted("a", "old", 1), web = await desk(row);
+  await web.refresh({ mode: "demo", clients: ROSTER, not_connected: [], shipments: [{ ...row, ...words(row, "sample", 9) }], as_of: READ });
+  await web.refresh(liveWith([clone(row)])); web.open(row); assert.strictEqual(web.note(), "old");
+  web.type("old"); await web.refresh(liveWith([{ ...row, ...words(row, "theirs", 2) }])); assert.strictEqual(web.note(), "theirs");
+});
+
+// ---- #119, third review: one definition of a saved follow-up, and a receipt that says what happened.
+const SHAPES = JSON.parse(fs.readFileSync(require("node:path").join(__dirname, "test_follow_up_shapes.json"), "utf8"));
+test("#119 every stored shape is usable or malformed exactly as on the server", async () => {
+  const good = noted("b", "fine", 1);
+  for (const [kind, list] of Object.entries(SHAPES)) for (const fields of list) {
+    const name = kind + " " + JSON.stringify(fields), row = { ...parcel("a"), case_status: undefined, ...fields };
+    const web = await desk(clone(row), clone(good));
+    web.open(row);
+    if (kind === "usable") {
+      assert.deepStrictEqual([web.isOpen(), web.note(), web.status()], [true, (fields.notes ?? "").replace("\r\n", "\n"), fields.case_status ?? "open"], name);
+      assert.strictEqual(web.body(web.save()).case_revision, fields.case_revision ?? 0, name); continue;
+    }
+    assert.ok(!web.isOpen(), name); web.run("saveCase()"); assert.strictEqual(web.sent().length, 0, name);
+    assert.strictEqual(web.run('coverage("all").rows.map(r=>r.client_id).join()'), "b", name);
+    assert.strictEqual(web.run('coverage("a").clients[0].state'), "unclear", name);
+    assert.ok(!web.table().includes(`data-detail="${row.id}"`), name);
+  }
+});
+
+test("#119 a malformed follow-up in the server's answer to a save is never shown or trusted", async () => {
+  const row = noted("a", "old", 1);
+  for (const fields of SHAPES.damaged.filter(f => f.case_revision === 1)) {
+    const web = await desk(clone(row)), name = JSON.stringify(fields); web.open(row); web.type("mine");
+    await web.reply(web.save(), { error: "c", conflict: { id: row.id, client_id: "a", ...fields, case_revision: 2 } }, 409);
+    assert.match(web.says(), /Not saved: /, name); assert.strictEqual(web.button(), "Save follow-up", name);
+  }
+});
+
+test("#119 the page says saved only when this request wrote it", async () => {
+  const row = noted("a", "old", 1), reply = (changed, text, revision) => ({ saved: true, changed, ...words(row, text, revision) });
+  for (const [typed, answer, says] of [["mine", reply(true, "mine", 2), "Follow-up saved."], ["mine", reply(false, "mine", 2), "The saved follow-up matches your text."],
+    ["old", reply(false, "old", 1), "Nothing to change: the saved follow-up already matches."], ["old", reply(false, "old", 3), "The saved follow-up matches your text."]]) {
+    const web = await desk(clone(row)); web.open(row); web.type(typed); await web.reply(web.save(), answer);
+    assert.strictEqual(web.text("toast"), says); assert.doesNotMatch(web.says(), /Not confirmed/);
+    await web.page(new Error("offline"));
+    assert.match(web.says(), answer.changed ? /^<p class="muted">Saved, but the page could not update/ : /matches your text, but the page could not update/);
+  }
+  // a receipt that contradicts itself
+  for (const [typed, answer] of [["old", reply(true, "old", 2)], ["old", reply(true, "old", 1)], ["mine", reply(true, "mine", 1)], ["mine", reply(false, "mine", 1)], ["mine", reply(true, "mine", 3)]]) {
+    const web = await desk(clone(row)); web.open(row); web.type(typed); await web.reply(web.save(), answer);
+    assert.match(web.says(), /Not confirmed/, JSON.stringify([typed, answer])); assert.strictEqual(web.text("toast"), "");
+  }
+});
+
+test("#119 a receipt must name every field, and a conflict note must be real text", async () => {
+  const row = noted("a", "", undefined, { reviewed_at: undefined }), ok = { saved: true, changed: false, ...words(row, "", 0), reviewed_at: null };
+  for (const missing of ["case_status", "notes", "case_revision"]) {
+    const web = await desk(clone(row)); web.open(row); await web.reply(web.save(), { ...ok, [missing]: undefined });
+    assert.match(web.says(), /Not confirmed/, missing);
+    await web.reply(web.save(), ok); assert.match(web.text("toast"), /Nothing to change/);
+  }
+  const web = await desk(clone(row)); web.open(row); web.type("mine");
+  await web.reply(web.save(), { error: "c", conflict: words(row, "broken \ud800", 1) }, 409); assert.match(web.says(), /Not saved: /);
 });

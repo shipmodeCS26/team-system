@@ -15,6 +15,8 @@ const clientName = id => state.data?.clients.find(c=>c.id===id)?.name || id;
 // table and CSV all use this, so none of them can show 0 for shipments that were not read. "full" means the
 // server reports it read its whole queue; anything missing, duplicated or contradictory is "unclear".
 const wholeNumber = n => Number.isInteger(n) && n>=0;
+const goodRevision = v => Number.isSafeInteger(v) && v>=0;
+const lines = v => String(v??"").replace(/\r\n?/g,"\n");
 const words = v => typeof v==="string" && v.trim()!=="";
 const UNCLEAR = "The server's answer for this client is unclear.";
 function realTime(v){
@@ -57,21 +59,21 @@ function usableRow(r,at){
   return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier)
     && r.never_scanned===!r.last_movement_at
     && [r.order_number,r.tracking_number,r.carrier_status,r.fulfillment_status,r.case_status,r.notes,r.reason,r.anchor_source,r.tracking_url,r.ssk_id].every(textOk)
-    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
+    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at,r.reviewed_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
     && daysFit(r,at) && r.tier===expectedTier(r);
 }
 // Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
 function sortRows(data){
-  if(sortRows.data===data)return sortRows.result;
+  if(sortRows.data===data&&sortRows.cases===newestCase.changes)return sortRows.result;
   const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
   for(const r of data.shipments)ids.set(r?.id,(ids.get(r?.id)||0)+1);
   for(const r of data.shipments){
-    const id=r?.client_id;
+    const id=r?.client_id, row=good.has(id)&&usableRow(r,at)&&ids.get(r.id)===1?data.mode==="live"?newestCase(r):r:null;
     if(!good.has(id))strays++;
-    else if(usableRow(r,at)&&ids.get(r.id)===1){good.set(id,good.get(id)+1);rows.push(r)}
+    else if(row){good.set(id,good.get(id)+1);rows.push(row)}
     else bad.set(id,bad.get(id)+1);
   }
-  sortRows.data=data;return sortRows.result={good,bad,rows,strays};
+  sortRows.data=data;sortRows.cases=newestCase.changes;return sortRows.result={good,bad,rows,strays};
 }
 function classifyClient(data,id,count,unusable){
   const listed=Array.isArray(data.not_connected)&&data.not_connected.every(words)?data.not_connected.includes(id):null;
@@ -601,14 +603,24 @@ function trackingUrl(row){
 }
 function details(id){
   const r=coverage().rows.find(r=>r.id===id);if(!r)return;state.selected=id;
-  const link=trackingUrl(r), demo=state.data.mode!=="live", ssk=state.data.mode==="ssk";
-  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div class="dialog-actions"><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>`;
-  if(!demo)$("save-case").addEventListener("click",saveCase);
+  const link=trackingUrl(r), demo=state.data.mode!=="live", draft=demo?null:openDraft(r), ssk=state.data.mode==="ssk";
+  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div id="case-notice" role="status"></div><div class="dialog-actions"><button id="case-discard" class="button secondary" hidden>Use the saved version</button><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>`;
+  openCase=draft;
+  if(draft){
+    fillCase(draft);
+    const typed=()=>{
+      const now={status:$("case-status").value,notes:lines($("case-notes").value)};if(sameCase(now,draft))return;
+      Object.assign(draft,now,{touched:true,edits:draft.edits+1,message:""});showCase(draft);
+    };
+    $("case-notes").addEventListener("input",typed);$("case-status").addEventListener("change",typed);
+    $("save-case").addEventListener("click",saveCase);$("case-discard").addEventListener("click",()=>useSaved(draft));
+  }
   if(ssk&&Array.isArray(state.data.shopify_orders)&&state.data.shopify_orders.includes(r.client_id)&&r.ssk_id){
     $("detail-content").insertAdjacentHTML("beforeend",`<h3 class="detail-section-title">Shopify order</h3><div id="order-panel"><p class="muted">Read-only. The shipping address is shown here only and is never saved.</p><button class="button secondary" id="order-load">Show Shopify order and address</button></div>`);
     $("order-load").addEventListener("click",()=>loadOrder(r));
   }
   if(!$("detail-dialog").open)$("detail-dialog").showModal();
+  if(draft){syncCase(draft);showCase(draft)}
 }
 async function loadOrder(r){
   const panel=$("order-panel"),id=r.id,ticket=++state.orderRequest;if(!panel)return;
@@ -624,12 +636,115 @@ async function loadOrder(r){
 }
 async function api(url,options={}){
   const response=await fetch(url,{...options,headers:{"Content-Type":"application/json","X-CSRF-Token":document.querySelector('meta[name="csrf-token"]').content,...options.headers}});
-  let body;try{body=await response.json()}catch{throw new Error("The server returned an unexpected response. Please try again.")}
-  if(!response.ok)throw new Error(body.error||"Request failed.");return body;
+  let body;try{body=await response.json()}catch{throw Object.assign(new Error("The server returned an unexpected response. Please try again."),{status:response.status})}
+  if(!response.ok)throw Object.assign(new Error(body?.error||"Request failed."),{status:response.status,body});return body;
 }
+// ---- Follow-up notes, live database mode only (#119). What a person types lives in a draft for that exact shipment,
+// in this page's memory only: notes can hold customer details, so they never go to browser storage. The server
+// numbers each change (case_revision) and refuses a save that was not based on the newest one.
+const drafts=new Map(), savedCases=new Map();  // savedCases: the newest saved version read from the server, per shipment
+let openCase=null;  // the draft in the open window
+const caseKey=r=>JSON.stringify([r.client_id,r.carrier,r.tracking_number,r.id]);
+const sameCase=(a,b)=>a.status===b.status&&a.notes===b.notes;
+const caseOf=r=>({status:r.case_status??"open",notes:lines(r.notes),revision:r.case_revision??0,at:r.reviewed_at});
+// The one form a review time is ever written in: the server's own pattern (app.REVIEW_TIME), then a day that month has.
+function reviewTime(v){
+  const m=typeof v==="string" && /^(2\d{3})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{6})?(Z|\+00:00)$/.exec(v);
+  return !!m && +m[3]<=new Date(Date.UTC(m[1],m[2],0)).getUTCDate();
+}
+// The server's rule for a stored follow-up (app.saved_follow_up); a test runs both on the same list. Only one that was
+// never changed under a revision may lack a status, a note or a review time.
+function goodCase(r){
+  const revision=r.case_revision===undefined?0:r.case_revision, given=v=>v!==undefined||revision===0;
+  return goodRevision(revision) && given(r.case_status) && given(r.notes)
+    && (r.case_status===undefined||typeof r.case_status==="string"&&Object.hasOwn(caseNames,r.case_status))
+    && (r.notes===undefined||typeof r.notes==="string"&&textOk(r.notes)&&!r.notes.includes("\0"))
+    && (reviewTime(r.reviewed_at)||revision===0&&r.reviewed_at==null);
+}
+// The server's own words about this very shipment, or null. Anything else is not an answer to this save.
+const readCase=(c,d)=>c&&c.id===d.id&&c.client_id===d.client&&[c.case_status,c.notes,c.case_revision].every(v=>v!==undefined)&&goodCase(c)?caseOf(c):null;
+// Untouched: nothing was typed or saved here since this version was shown, so a newer one may take its place.
+// Text typed back to where it started is still the person's own choice.
+function openDraft(r){
+  const key=caseKey(r), old=drafts.get(key);
+  if(old?.touched)return old;
+  const base=caseOf(r), d={key,id:r.id,client:r.client_id,order:r.order_number||"Unlinked order",status:base.status,notes:base.notes,base,conflict:null,saving:false,touched:false,edits:0,unsure:false,message:""};
+  drafts.set(key,d);return d;
+}
+function fillCase(d){$("case-status").value=d.status;$("case-notes").value=d.notes}
+// Remembers a saved version if it is newer. False: it contradicts what was already read under the same number.
+function learnCase(key,c){
+  const known=savedCases.get(key);
+  if(known&&known.revision===c.revision)return sameCase(known,c);
+  if(!known||known.revision<c.revision){savedCases.set(key,c);newestCase.changes++}
+  return true;
+}
+// A row that passed every check, with the newest follow-up read so far; null when it contradicts that one,
+// or when its own follow-up is damaged.
+function newestCase(r){
+  if(!goodCase(r))return null;
+  const now=caseOf(r), known=savedCases.get(caseKey(r));
+  if(!known||known.revision<now.revision)return r;
+  if(known.revision===now.revision)return sameCase(known,now)?r:null;
+  return {...r,case_status:known.status,notes:known.notes,case_revision:known.revision,reviewed_at:known.at};
+}
+newestCase.changes=0;
+const caseRow=d=>state.data?.mode==="live"?coverage("all").rows.find(r=>caseKey(r)===d.key):undefined;
+// Compares a draft with the newest saved version known. Typed text is never replaced; it becomes a conflict instead.
+function syncCase(d){
+  if(d.saving)return;
+  const now=savedCases.get(d.key);
+  if(!now||now.revision<=d.base.revision)return;
+  if(sameCase(d,now)){Object.assign(d,{base:now,conflict:null,unsure:false,message:"The saved follow-up matches your text."})}
+  else if(!d.touched){
+    Object.assign(d,{status:now.status,notes:now.notes,base:now,message:"This follow-up was changed after you opened it. The newest version is shown."});
+    if(openCase===d)fillCase(d);
+  }else d.conflict=now;
+}
+function useSaved(d){
+  if(d.saving)return;
+  const now=d.conflict||d.base;
+  Object.assign(d,{status:now.status,notes:now.notes,base:now,conflict:null,touched:false,unsure:false,message:""});
+  if(openCase===d)fillCase(d);
+  syncCase(d);showCase(d);
+}
+function showCase(d){
+  if(openCase!==d||!$("detail-dialog").open)return;
+  const c=d.conflict, unsaved=d.unsure||!sameCase(d,d.base), say=text=>`<p class="muted">${esc(text)}</p>`;
+  $("case-notice").innerHTML=d.saving?say("Saving… You can keep typing."):(d.message?say(d.message):"")
+    +(c?`<div class="setup-note" role="alert"><strong>${d.unsure?"The saved follow-up is not the one you opened. Someone else changed it, or an earlier save of yours did go through.":"Someone else changed this follow-up after you opened it."} Yours is not saved.</strong><p>Saved now: ${esc(nameOf(caseNames,c.status))}${c.at?" · "+esc(date(c.at,true)):""}</p><p class="case-saved">${esc(c.notes)||"(no note)"}</p></div>`:"")
+    +(unsaved?say((d.unsure?"":"Not saved yet. ")+"This text is kept only while this page stays open."):"");
+  $("save-case").textContent=c?"Replace with my version":"Save follow-up";$("save-case").disabled=d.saving;
+  $("case-discard").hidden=d.saving||!unsaved&&!c;
+}
+// Everything after the wait uses this draft, never whichever shipment is open by then.
 async function saveCase(){
-  $("save-case").disabled=true;
-  try{await api(`/api/shipments/${state.selected}`,{method:"PATCH",body:JSON.stringify({case_status:$("case-status").value,notes:$("case-notes").value})});await load();details(state.selected);toast("Follow-up saved.")}catch(e){toast(e.message);$("save-case").disabled=false}
+  const d=openCase;if(!d||d.saving)return;
+  if(!caseRow(d)){d.message="Not saved: this shipment is not on the current live list. Your text is still here.";showCase(d);return}
+  const over=d.conflict||d.base, sent={status:d.status,notes:d.notes,revision:over.revision}, edits=d.edits;let saved=null,changed=false;
+  d.saving=d.touched=true;d.message="";$("toast").hidden=true;showCase(d);
+  try{
+    const reply=await api(`/api/shipments/${d.id}`,{method:"PATCH",signal:AbortSignal.timeout(45000),body:JSON.stringify({case_status:sent.status,notes:sent.notes,case_revision:sent.revision})});
+    const c=reply?.saved===true?readCase(reply,d):null;
+    // The server says whether this request wrote it. A write gives a change the very next number; without one, the
+    // number is the one that was sent only if nothing was changed, or a later one.
+    const fits=c&&sameCase(c,sent)&&(reply.changed===true?c.revision===sent.revision+1&&!sameCase(sent,over)
+      :reply.changed===false&&(c.revision>sent.revision||c.revision===sent.revision&&sameCase(sent,over)));
+    if(!fits||!learnCase(d.key,c))throw new Error("Not a confirmation of this save.");
+    saved=c;changed=reply.changed;
+  }catch(e){
+    const newer=e.status===409?readCase(e.body?.conflict,d):null;
+    if(newer&&newer.revision>sent.revision&&learnCase(d.key,newer));
+    else if(e.status>=400&&e.status<500)d.message="Not saved: "+e.message;
+    else{d.unsure=true;d.message="Not confirmed. Your text is still here. Press Save again."}
+  }
+  d.saving=false;
+  if(saved)Object.assign(d,{base:saved,conflict:null,unsure:false,touched:d.edits!==edits});
+  if(state.data)render();
+  syncCase(d);showCase(d);
+  if(saved)toast(changed?"Follow-up saved.":saved.revision===sent.revision?"Nothing to change: the saved follow-up already matches.":"The saved follow-up matches your text.");
+  else if(openCase!==d)toast(`The follow-up for ${d.order} was not confirmed as saved. Open it to see why.`);
+  if(saved&&await load()==="failed"&&!d.saving&&d.base===saved&&sameCase(d,saved)){d.message=(changed?"Saved":"The saved follow-up matches your text")+", but the page could not update.";showCase(d)}
 }
 // Why the export is off, or "" when it is on. The export itself checks this too, not only the button.
 function exportBlocked(view){
@@ -708,24 +823,28 @@ function accept(answer){
     if(before.data)showAll();
     throw e;
   }
+  if(answer.mode==="live")for(const r of coverage("all").rows)learnCase(caseKey(r),caseOf(r));  // only once it is shown
 }
 async function load(){
   const ticket=load.waiting=++state.refresh;  // a late answer or failure from an older refresh changes nothing
   try{
     // Every refresh ends, so a stalled one is reported.
     const answer=await api("/api/workspace",{signal:AbortSignal.timeout(45000)});
-    if(ticket!==state.refresh)return;
+    if(ticket!==state.refresh)return "replaced";
     const first=!state.data;accept(answer);$("load-error").hidden=true;
     if(first){
       for(const c of state.data.clients){$("client-select").add(new Option(c.name,c.id));$("import-client").add(new Option(c.name,c.id))}
       $("client-select").value=state.client;$("evidence-load").disabled=state.client==="all";
       if(state.section==="inventory")loadInventory();
     }
+    if(openCase){syncCase(openCase);showCase(openCase)}
+    return "done";
   }catch(e){
-    if(ticket!==state.refresh)return;
+    if(ticket!==state.refresh)return "replaced";
     state.stale=true;$("load-error").textContent=e.name==="TimeoutError"?"The server took too long to answer.":e.message;$("load-error").hidden=false;
     if(!state.data)showNothing();
     showReadTime();updateExport(state.data&&coverage());
+    return "failed";
   }finally{if(load.waiting===ticket)load.waiting=0}
 }
 // Both timers (each minute, and the short check while a store is loading) come through here: neither may replace a
@@ -764,7 +883,12 @@ $("previous").addEventListener("click",()=>{state.page--;render()});$("next").ad
 $("shipment-rows").addEventListener("click",e=>{const button=e.target.closest("[data-detail]");if(button)details(Number(button.dataset.detail))});
 for(const id of ["setup-button","connection-details"])$(id).addEventListener("click",()=>$("setup-dialog").showModal());
 document.querySelectorAll(".close-dialog").forEach(el=>el.addEventListener("click",()=>el.closest("dialog").close()));
-$("detail-dialog").addEventListener("close",()=>{state.orderRequest++;const panel=$("order-panel");if(panel)panel.innerHTML=""});  // customer address leaves the page
+$("detail-dialog").addEventListener("close",()=>{
+  if(!$("detail-dialog").open){
+    if(openCase&&!openCase.saving&&!openCase.conflict&&!openCase.unsure&&sameCase(openCase,openCase.base))drafts.delete(openCase.key);
+    openCase=null;
+  }
+  state.orderRequest++;const panel=$("order-panel");if(panel)panel.innerHTML=""});  // customer address leaves the page
 $("export-button").addEventListener("click",exportQueue);
 $("inventory-refresh").addEventListener("click",loadInventory);
 {// The comparison day is US Eastern, whatever the browser's time zone.
