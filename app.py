@@ -10,10 +10,11 @@ import json
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from zoneinfo import ZoneInfo
 
+import click
 from flask import Flask, Response, jsonify, render_template, request, session
 from werkzeug.security import check_password_hash
 
@@ -127,6 +128,14 @@ def init_db():
             client_id TEXT NOT NULL, event_id TEXT NOT NULL,
             received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY(client_id,event_id))""")
+        # Follow-ups that were replaced (#119). An empty field was never recorded, which only the version from
+        # before revisions existed may have. No cascade: deleting a shipment must not silently delete its history.
+        conn.execute("""CREATE TABLE IF NOT EXISTS follow_up_history (
+            shipment_id BIGINT NOT NULL REFERENCES shipments(id),
+            case_revision BIGINT NOT NULL CHECK (case_revision BETWEEN 0 AND 9007199254740990),
+            case_status TEXT, notes TEXT, written_at TIMESTAMPTZ, replaced_at TIMESTAMPTZ NOT NULL,
+            PRIMARY KEY(shipment_id,case_revision),
+            CHECK (case_revision = 0 OR (case_status IS NOT NULL AND notes IS NOT NULL AND written_at IS NOT NULL)))""")
     print("Workspace tables ready.")
 
 
@@ -963,6 +972,28 @@ def saved_follow_up(record):
     return status, notes, revision
 
 
+HISTORY_PAGE = 50  # replaced versions in one answer; the page asks again for older ones
+
+
+def history_days():
+    """How many whole days a replaced follow-up is kept, or None. There is no default: the period is Gly's decision."""
+    text = os.getenv("FOLLOW_UP_HISTORY_DAYS", "")
+    return int(text) if re.fullmatch(r"[1-9]\d{0,3}", text, re.ASCII) and int(text) <= 3650 else None
+
+
+def history_cutoff(now):
+    """A version replaced at this moment or earlier has expired. The same rule for reading and for pruning."""
+    return now - timedelta(days=history_days())
+
+
+def follow_up_failure(error):
+    """Logs a database failure and returns its code. Never its message: PostgreSQL quotes the row, and so the note."""
+    code = getattr(error, "sqlstate", None)
+    code = code if isinstance(code, str) and re.fullmatch(r"[0-9A-Z]{5}", code, re.ASCII) else ""
+    app.logger.warning("follow-up database failure type=%s code=%s", type(error).__name__, code or "none")
+    return code
+
+
 @app.patch("/api/shipments/<int:identity>")
 @writable
 def update_case(identity):
@@ -981,6 +1012,17 @@ def update_case(identity):
         return jsonify(error="This page is out of date. Refresh it, then save again."), 400
     lines = lambda text: text.replace("\r\n", "\n").replace("\r", "\n")
     notes = lines(notes)
+    try:
+        return save_follow_up(identity, status, notes, seen)
+    except Exception as error:  # the transaction is already undone, unless the answer to its commit was lost
+        if follow_up_failure(error)[:2] in {"23", "42"}:  # refused by a rule or for a missing table: surely not saved
+            return jsonify(error="The version being replaced could not be kept, so nothing was changed.", saved=False), 503
+        return jsonify(error="The save could not be confirmed. Press Save again."), 503
+
+
+def save_follow_up(identity, status, notes, seen):
+    """One transaction under the shipment's row lock: the replaced version and the new one are both stored, or neither."""
+    lines = lambda text: text.replace("\r\n", "\n").replace("\r", "\n")
     from psycopg.types.json import Jsonb
     with db() as conn:
         found = conn.execute("SELECT record FROM shipments WHERE id=%s FOR UPDATE", (identity,)).fetchone()
@@ -989,7 +1031,7 @@ def update_case(identity):
         record = found[0]
         stored = saved_follow_up(record)
         if not stored:
-            return jsonify(error="The saved follow-up could not be checked, so nothing was changed."), 503
+            return jsonify(error="The saved follow-up could not be checked, so nothing was changed.", saved=False), 503
         old_status, old_notes, revision = stored
         saved = lambda: {"id": identity, "client_id": record.get("client_id"), "case_status": record.get("case_status", "open"),
                          "notes": record.get("notes", ""), "case_revision": record.get("case_revision", 0), "reviewed_at": record.get("reviewed_at")}
@@ -1000,10 +1042,109 @@ def update_case(identity):
         if seen < revision:
             return jsonify(error="This follow-up was changed after you opened it. Yours is not saved.", conflict=saved()), 409
         if revision == MAX_REVISION:
-            return jsonify(error="The saved follow-up could not be checked, so nothing was changed."), 503
-        record.update(case_status=status, notes=notes, case_revision=revision + 1, reviewed_at=utcnow().isoformat())
+            return jsonify(error="The saved follow-up could not be checked, so nothing was changed.", saved=False), 503
+        if not history_days():
+            return jsonify(error="Saving is off until it is decided how long replaced follow-ups are kept. Nothing was changed.", saved=False), 503
+        now = utcnow()
+        conn.execute("INSERT INTO follow_up_history(shipment_id,case_revision,case_status,notes,written_at,replaced_at) VALUES(%s,%s,%s,%s,%s,%s)",
+                     (identity, revision, record.get("case_status"), record.get("notes"), record.get("reviewed_at"), now))
+        record.update(case_status=status, notes=notes, case_revision=revision + 1, reviewed_at=now.isoformat())
         conn.execute("UPDATE shipments SET record=%s WHERE id=%s", (Jsonb(record), identity))
         return {"saved": True, "changed": True, **saved()}
+
+
+@app.get("/api/shipments/<int:identity>/follow-up-history")
+@protected
+def follow_up_history(identity):
+    """Replaced versions of one follow-up, newest first. Asked for by hand; never part of the workspace answer or an export."""
+    if not live():
+        return jsonify(error="Earlier versions exist only in the live workspace."), 409
+    before = request.args.get("before")
+    if before is not None and not (re.fullmatch(r"[1-9]\d{0,15}", before, re.ASCII) and int(before) <= MAX_REVISION):
+        return jsonify(error="Open the earlier versions again."), 400
+    if not history_days():
+        return jsonify(error="Earlier versions are off until it is decided how long they are kept."), 503
+    unclear = jsonify(error="The earlier versions could not be checked, so none are shown."), 503
+    if identity >= 2 ** 63:
+        return jsonify(error="Shipment not found."), 404
+    try:
+        with db() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")  # every answer below is from one moment
+            found = conn.execute("SELECT client_id,carrier,tracking_number,record FROM shipments WHERE id=%s", (identity,)).fetchone()
+            if not found:
+                return jsonify(error="Shipment not found."), 404
+            *key, record = found
+            stored = saved_follow_up(record)
+            if not stored or key != [record.get(k) for k in ("client_id", "carrier", "tracking_number")] or key[0] not in {c["id"] for c in CLIENTS}:
+                return unclear
+            revision, now = stored[2], utcnow()
+            cutoff = history_cutoff(now)
+            kept, impossible = conn.execute("SELECT count(*), count(*) FILTER (WHERE case_revision>=%s) FROM follow_up_history WHERE shipment_id=%s AND replaced_at>%s",
+                                            (revision, identity, cutoff)).fetchone()
+            rows = conn.execute("SELECT case_revision,case_status,notes,written_at,replaced_at FROM follow_up_history WHERE shipment_id=%s AND replaced_at>%s"
+                                " AND case_revision<%s ORDER BY case_revision DESC LIMIT %s",
+                                (identity, cutoff, min(revision, int(before or revision)), HISTORY_PAGE + 1)).fetchall()
+        utc = lambda moment: moment and moment.astimezone(timezone.utc).isoformat()
+        versions = [{"case_revision": number, "case_status": status, "notes": notes, "written_at": utc(written), "replaced_at": utc(replaced),
+                     "expires_at": utc(replaced + timedelta(days=history_days()))} for number, status, notes, written, replaced in rows]
+        # The rule for a stored follow-up, with a field that was never recorded left out as it was in the record.
+        if impossible or not all(saved_follow_up({"case_revision": v["case_revision"], "reviewed_at": v["written_at"],
+                                                  **{k: v[k] for k in ("case_status", "notes") if v[k] is not None}}) for v in versions):
+            return unclear
+    except Exception as error:
+        follow_up_failure(error)
+        return unclear
+    more = len(versions) > HISTORY_PAGE
+    versions = versions[:HISTORY_PAGE]
+    return {"id": identity, "client_id": key[0], "case_revision": revision, "as_of": now.isoformat(), "versions": versions, "kept": kept,
+            "unavailable": revision - kept, "next": versions[-1]["case_revision"] if more else None}
+
+
+def history_command(work, confirm):
+    """Runs one deletion and prints only a count or a fixed message, never what was stored."""
+    if not live() or not ready():
+        raise click.ClickException("Only for the configured live workspace. Nothing was changed.")
+    try:
+        with db() as conn:
+            count = work(conn)
+    except Exception as error:
+        follow_up_failure(error)
+        raise click.ClickException("The database did not confirm this. Run it again without --confirm to see what is left.") from None
+    if count is None:
+        raise click.ClickException("No such shipment. Nothing was changed.")
+    click.echo(f"Replaced follow-ups deleted: {count}." if confirm else f"Replaced follow-ups that would be deleted: {count}. Nothing was changed; add --confirm to delete them.")
+
+
+@app.cli.command("prune-follow-up-history")
+@click.option("--confirm", is_flag=True, help="Delete them. Without this, only count them.")
+def prune_follow_up_history(confirm):
+    """Delete replaced follow-ups older than FOLLOW_UP_HISTORY_DAYS."""
+    if not history_days():
+        raise click.ClickException("FOLLOW_UP_HISTORY_DAYS is not a whole number from 1 to 3650. Nothing was changed.")
+
+    def work(conn):
+        if confirm:
+            return conn.execute("DELETE FROM follow_up_history WHERE replaced_at<=%s", (history_cutoff(utcnow()),)).rowcount
+        return conn.execute("SELECT count(*) FROM follow_up_history WHERE replaced_at<=%s", (history_cutoff(utcnow()),)).fetchone()[0]
+    history_command(work, confirm)
+
+
+@app.cli.command("delete-follow-up-history")
+@click.argument("shipment")
+@click.option("--confirm", is_flag=True, help="Delete them. Without this, only count them.")
+def delete_follow_up_history(shipment, confirm):
+    """Delete every replaced follow-up of one shipment ID. The current note, and any backup, are not touched."""
+    if not re.fullmatch(r"[1-9]\d{0,18}", shipment, re.ASCII) or int(shipment) >= 2 ** 63:
+        raise click.ClickException("Give one shipment ID, a whole number. Nothing was changed.")
+
+    def work(conn):
+        # The same lock a save takes, so a save comes wholly before or wholly after this.
+        if not conn.execute("SELECT id FROM shipments WHERE id=%s FOR UPDATE", (int(shipment),)).fetchone():
+            return None
+        if confirm:
+            return conn.execute("DELETE FROM follow_up_history WHERE shipment_id=%s", (int(shipment),)).rowcount
+        return conn.execute("SELECT count(*) FROM follow_up_history WHERE shipment_id=%s", (int(shipment),)).fetchone()[0]
+    history_command(work, confirm)
 
 
 @app.post("/api/shipsidekick/<client_id>")
