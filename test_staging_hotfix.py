@@ -43,8 +43,8 @@ class LoadingStateTests(unittest.TestCase):
     def test_stores_still_loading_never_show_zero(self):
         # After a restart every store is re-read in the background; until then the page
         # must say it is loading, not show 0 shipments as if nothing were stalled.
-        self.assertIn("const stillLoading", JS)
-        self.assertIn('busy?"…":rows.filter(exception).length', JS)
+        # Every count goes through amount(); test_panels.js (#117) checks what the page then shows.
+        self.assertIn('kind==="loading"?"…"', JS)
         self.assertIn("Loading shipments from ShipSidekick", JS)
 
 
