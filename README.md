@@ -149,7 +149,9 @@ none, ending in `+00:00` or `Z`.
 A save that changes a follow-up first copies the replaced version to the table
 `follow_up_history`, in the same transaction: both are stored, or neither is. Such a
 save is refused while `FOLLOW_UP_HISTORY_DAYS` (a whole number from 1 to 3650, with no
-default) is not set, or while the table is missing. "Earlier versions" in the
+default) is not set, or while the table is missing. It is also refused when the
+stored record names another client, carrier or tracking number than its own row, or is
+dated later than now. "Earlier versions" in the
 follow-up window reads them on request. "Use this text" copies the words into the
 note box; the person still has to press Save. Versions that expired, were deleted or
 were never recorded are counted as not available. The app cannot say who made a

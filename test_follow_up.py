@@ -21,6 +21,7 @@ class Store:
     """One shipment. Reads hand out a copy, so only an UPDATE can change what is stored."""
     def __init__(self, record):
         self.record, self.writes, self.reads, self.history, self.fail = record, 0, [], [], {}
+        self.key = tuple(ROW[k] for k in ("client_id", "carrier", "tracking_number"))  # the row's own columns, beside its record
 
     def __enter__(self):
         self.before = copy.deepcopy(self.record), self.writes, list(self.history)
@@ -38,7 +39,11 @@ class Store:
         for words, error in self.fail.items():
             if sql.startswith(words):
                 raise error
-        if sql.startswith("SELECT record") or sql.startswith("SELECT id,record"):
+        if sql.startswith("SELECT client_id,carrier,tracking_number,record"):
+            self.reads.append(sql)
+            if self.record is not None:
+                self.answer = (*self.key, copy.deepcopy(self.record))
+        elif sql.startswith("SELECT record") or sql.startswith("SELECT id,record"):
             self.reads.append(sql)
             if self.record is not None:
                 self.answer = (copy.deepcopy(self.record),) if sql.startswith("SELECT record") else (7, copy.deepcopy(self.record))
@@ -149,6 +154,7 @@ class FollowUpTests(unittest.TestCase):
 
     def test_every_stored_shape_is_usable_or_refused_exactly_as_on_the_page(self):
         """The page tests read the same list, so the two rules cannot drift apart."""
+        self.enterContext(patch("app.utcnow", return_value=datetime(2999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)))  # later than every listed time
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_follow_up_shapes.json"), encoding="utf-8") as file:
             shapes = json.load(file)
         base = {k: v for k, v in ROW.items() if k not in ("case_status", "notes")}
@@ -229,7 +235,7 @@ class FollowUpTests(unittest.TestCase):
             sqlstate = "23505"
         class Missing(Broken):
             sqlstate = "42P01"
-        for where in ("SELECT record", "INSERT INTO follow_up_history", "UPDATE shipments", "commit"):
+        for where in ("SELECT client_id", "INSERT INTO follow_up_history", "UPDATE shipments", "commit"):
             for kind, definite in ((Broken, False), (Refused, True), (Missing, True)):
                 store = self.store(case_revision=1)
                 before, store.fail = copy.deepcopy(store.record), {where: kind("Failing row contains MARKER-second")}
@@ -240,6 +246,27 @@ class FollowUpTests(unittest.TestCase):
                     self.assertEqual((store.record, store.history), (before, []), where)
                 self.assertNotIn("MARKER", str(logs.output) + reply.text)
                 self.assertNotIn("second", str(logs.output) + reply.text)
+
+    def test_a_follow_up_that_names_another_shipment_is_never_confirmed_shown_or_kept(self):
+        wrong = [{"client_id": "muravai"}, {"client_id": "other"}, {"client_id": None}, {"carrier": "ups"}, {"tracking_number": "T-9"}]
+        cases = [(self.store(case_revision=2, notes="MARKER", **extra), None) for extra in wrong]
+        cases.append((self.store(case_revision=2, notes="MARKER", client_id="other"), ("other", "usps", "T-1")))  # they agree, but on no known client
+        for store, key in cases:
+            store.key, before = key or store.key, copy.deepcopy(store.record)
+            for body in ({**self.BODY, "case_revision": 2}, {"case_status": "open", "notes": "MARKER", "case_revision": 2}, self.BODY, {**self.BODY, "case_revision": 3}):
+                reply = self.save(store, body)  # a change, the same text again, a conflict, a number never given
+                self.assertEqual((reply.status_code, reply.json.get("saved"), "conflict" in reply.json), (503, False, False), before)
+                self.assertNotIn("MARKER", reply.text)
+            self.assertEqual((store.record, store.writes, store.history), (before, 0, []))
+
+    def test_a_version_dated_after_now_is_not_replaced(self):
+        from datetime import timedelta
+        now = datetime(2026, 12, 29, 10, tzinfo=timezone.utc)
+        for ahead, status in ((timedelta(microseconds=1), 503), (timedelta(0), 200), (-timedelta(days=1), 200)):
+            store = self.store(case_revision=1, reviewed_at=(now + ahead).isoformat())
+            with patch("app.utcnow", return_value=now):
+                reply = self.save(store, {**self.BODY, "case_revision": 1})
+            self.assertEqual((reply.status_code, reply.json["saved"], store.writes, len(store.history)), (status, status == 200, int(status == 200), int(status == 200)))
 
     def test_reading_the_history_needs_live_mode_and_the_sign_in(self):
         store = self.store()

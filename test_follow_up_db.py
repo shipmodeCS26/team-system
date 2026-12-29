@@ -118,7 +118,6 @@ class DatabaseTests(unittest.TestCase):
         return replies
 
 
-
 class SimultaneousSaveTests(DatabaseTests):
     def test_two_different_saves_from_one_version_keep_exactly_one(self):
         for turn in range(10):
@@ -256,6 +255,38 @@ class HistoryTests(DatabaseTests):
             identity = self.add(case_revision=2)
             self.past(identity, revision, **fields)
             self.assertEqual(self.read(identity).status_code, 503, repr((revision, fields)))
+
+    def test_a_follow_up_that_names_another_shipment_is_not_saved_or_kept(self):
+        for damage in ({"client_id": "muravai"}, {"client_id": "other"}, {"carrier": "ups"}, {"tracking_number": "T-9"}):
+            identity = self.add(case_revision=1, **damage)
+            before = self.stored()
+            for notes, status, revision in (("new", "investigating", 1), ("first", "open", 1), ("new", "investigating", 0)):
+                reply = self.save(identity, notes, revision, status)
+                self.assertEqual((reply.status_code, reply.json.get("saved"), "first" in reply.text), (503, False, False), repr(damage))
+            self.assertEqual((self.stored(), self.kept()), (before, []))
+
+    def test_a_damaged_version_on_a_later_page_is_never_counted_as_kept(self):
+        now = datetime.now(timezone.utc)
+        good = {"written": now - timedelta(days=2), "age": timedelta(days=1)}
+        for damage in ({"status": "odd"}, {"written": now}, {"age": -timedelta(hours=1)}, {"written": "-infinity"}, {"written": "1999-12-31T23:59:59+00:00"}, {}):
+            identity = self.add(case_revision=53)
+            for revision in range(52):
+                self.past(identity, revision, **{**good, **(damage if revision == 0 else {})})
+            for query in ("", "?before=2"):
+                reply = self.read(identity, query)
+                self.assertEqual((reply.status_code, "old" in reply.text), (503, False) if damage else (200, True), repr((damage, query)))
+        self.assertEqual((reply.json["kept"], reply.json["unavailable"]), (52, 1))
+
+    def test_history_times_must_be_in_order(self):
+        now = datetime.now(timezone.utc)
+        for written, age, status in ((now, timedelta(days=1), 503), (now + timedelta(days=2), -timedelta(days=3), 503), (now - timedelta(days=2), -timedelta(hours=1), 503),
+                                     (now - timedelta(days=2), timedelta(days=1), 200), (None, timedelta(days=1), 200), (now, timedelta(days=40), 200)):  # the last has expired
+            identity = self.add(case_revision=1)
+            self.past(identity, 0, age, written=written)
+            self.assertEqual(self.read(identity).status_code, status, repr((written, age)))
+        identity = self.add(case_revision=1, reviewed_at=(now + timedelta(days=1)).isoformat())
+        before, reply = self.stored(), self.save(identity, "new", 1)
+        self.assertEqual((reply.status_code, reply.json["saved"], self.stored(), self.kept()), (503, False, before, []))
 
     def test_the_database_itself_refuses_an_impossible_version(self):
         import psycopg

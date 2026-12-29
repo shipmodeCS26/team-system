@@ -2071,7 +2071,8 @@ test("#119 an answer that is damaged, contradictory or about something else show
     { unavailable: 1 }, { unavailable: -1 }, { next: 0 }, { next: "0" }, { next: undefined }, { versions: [oldOne(1, "SECRET"), oldOne(2, "b"), oldOne(0, "c")] }, { versions: [oldOne(2, "SECRET"), oldOne(2, "b"), oldOne(0, "c")] },
     { versions: [oldOne(3, "SECRET"), oldOne(1, "b"), oldOne(0, "c")] }, { versions: [null, oldOne(1, "SECRET"), oldOne(0, "c")] },
     ...["case_status", "notes", "written_at"].map(gone => ({ versions: [oldOne(2, "SECRET"), oldOne(1, "b"), oldOne(0, "c", { [gone]: undefined })] })),
-    ...[{ case_revision: -1 }, { case_revision: 2.5 }, { case_status: null }, { case_status: "odd" }, { notes: null }, { notes: 5 }, { written_at: null }, { written_at: "x" }, { replaced_at: null }, { replaced_at: "2026-12-29T24:00:00Z" }, { expires_at: null }, { expires_at: READ }, { expires_at: stamp(-1) }].map(first)]) {
+    ...[{ case_revision: -1 }, { case_revision: 2.5 }, { case_status: null }, { case_status: "odd" }, { notes: null }, { notes: 5 }, { written_at: null }, { written_at: "x" }, { replaced_at: null }, { replaced_at: "2026-12-29T24:00:00Z" }, { expires_at: null }, { expires_at: READ }, { expires_at: stamp(-1) },
+      { written_at: stamp(-DAY + 1) }, { replaced_at: stamp(1) }, { written_at: stamp(1), replaced_at: stamp(2) }].map(first)]) {
     const web = await shelf(row); await web.reply(web.press("past"), { ...good(), ...extra });
     assert.doesNotMatch(web.past(), /SECRET|data-use/, JSON.stringify(extra)); assert.match(web.past(), /could not be shown|has changed/, JSON.stringify(extra));
     assert.strictEqual(web.body((web.type("mine"), web.save())).case_revision, 3, "the history never moves what a save is based on");
@@ -2149,6 +2150,7 @@ test("#119 what was typed, saved, closed, deleted or expired during the check wi
     assert.strictEqual(web.note(), typed); assert.match(web.past(), /Nothing was copied/);
   }
   for (const [answer, status] of [[pastOf(row, [oldOne(0, "zero")])], [pastOf(row, [])], [pastOf(row, [oldOne(1, "other"), oldOne(0, "zero")])], [pastOf(row, [oldOne(1, "old", { case_status: "investigating" }), oldOne(0, "zero")])],
+    [pastOf(row, [oldOne(1, "old", { written_at: stamp(-DAY + 1) }), oldOne(0, "zero")])], [pastOf(row, [oldOne(1, "old", { replaced_at: stamp(1) }), oldOne(0, "zero")])],
     [pastOf({ ...row, case_revision: 3 }, versions)], [new Error("offline")], [{ error: "x" }, 503], [{}]]) {
     const { web, check } = await using(row, versions); await web.reply(check, answer, status);
     assert.strictEqual(web.note(), "now", JSON.stringify(answer)); assert.ok(!web.canUse(1)); assert.match(web.past(), /could not be shown|has changed|no longer available/);
@@ -2158,6 +2160,20 @@ test("#119 what was typed, saved, closed, deleted or expired during the check wi
   const saving = await using(row, versions); saving.web.save(); await saving.web.reply(saving.check, pastOf(row, versions)); assert.strictEqual(saving.web.note(), "now"); assert.match(saving.web.past(), /Nothing was copied/);
   const slow = await using(row, [oldOne(1, "old", { expires_at: stamp(60000) }), oldOne(0, "zero")]); slow.web.run("past.at.wall-=61000");
   await slow.web.reply(slow.check, pastOf(row, versions)); assert.strictEqual(slow.web.note(), "now"); assert.match(slow.web.past(), /no longer available/);
+});
+
+test("#119 the newest expiry the server gave counts at the moment of copying", async () => {
+  const row = noted("a", "now", 2), versions = [oldOne(1, "old"), oldOne(0, "zero")];
+  const shorter = pastOf(row, [oldOne(1, "old", { expires_at: stamp(5000) }), oldOne(0, "zero", { expires_at: stamp(5000) })]);
+  for (const answer of [shorter, pastOf(row, versions, { as_of: stamp(29 * DAY - 5000) })]) for (const clock of ["wall", "steady"]) {
+    const late = await using(row, versions); late.web.run(`past.at.${clock}-=6000`); await late.web.reply(late.check, answer);
+    assert.strictEqual(late.web.note(), "now", "it expired on the way"); assert.doesNotMatch(late.web.past(), /old|zero|data-use/); assert.match(late.web.past(), /no longer available/);
+    const { web, check } = await using(row, versions); await web.reply(check, answer);
+    assert.strictEqual(web.note(), "old", "still in time"); web.type("now");
+    web.run(`past.at.${clock}-=6000;expirePast()`); assert.doesNotMatch(web.past(), /data-use/, "every version keeps its newest, shorter time"); assert.match(web.past(), /2 earlier versions are not available/);
+  }
+  const longer = pastOf(row, versions), early = await listed(row, shorter.versions), check = early.press("use", 1);
+  early.run("past.at.wall-=6000"); await early.reply(check, longer); assert.strictEqual(early.note(), "now", "a later answer never extends an earlier limit");
 });
 
 test("#119 a list is dropped when the follow-up it belongs to moves on", async () => {
@@ -2187,4 +2203,7 @@ test("#119 a refusal that surely saved nothing is not called unconfirmed", async
   for (const [body, says] of [[{ error: "Saving is off.", saved: false }, /Not saved: Saving is off\./], [{ error: "x" }, /Not confirmed/], [{ error: "x", saved: "false" }, /Not confirmed/]]) {
     const web = await desk(clone(row)); web.open(row); web.type("mine"); await web.reply(web.save(), body, 503); assert.match(web.says(), says); assert.strictEqual(web.note(), "mine");
   }
+  const web = await desk(clone(row)); web.open(row); web.type("mine"); await web.reply(web.save(), new Error("lost"));
+  await web.reply(web.save(), { error: "Saving is off.", saved: false }, 503);
+  assert.match(web.says(), /This attempt was not saved: Saving is off\. An earlier one may have been\./, "it says nothing about the save whose answer was lost");
 });

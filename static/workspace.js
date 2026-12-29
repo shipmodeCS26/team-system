@@ -740,7 +740,7 @@ async function saveCase(){
   }catch(e){
     const newer=e.status===409?readCase(e.body?.conflict,d):null;
     if(newer&&newer.revision>sent.revision&&learnCase(d.key,newer));
-    else if(e.status>=400&&e.status<500||e.body?.saved===false)d.message="Not saved: "+e.message;
+    else if(e.status>=400&&e.status<500||e.body?.saved===false)d.message=d.unsure?`This attempt was not saved: ${e.message} An earlier one may have been.`:"Not saved: "+e.message;
     else{d.unsure=true;d.message="Not confirmed. Your text is still here. Press Save again."}
   }
   d.saving=false;
@@ -768,7 +768,8 @@ function readPast(a,d,before){
     if(!v||[v.case_status,v.notes,v.written_at].includes(undefined)||!goodRevision(v.case_revision)||v.case_revision>=below
       ||!goodCase({case_revision:v.case_revision,case_status:given(v.case_status),notes:given(v.notes),reviewed_at:v.written_at})
       ||!reviewTime(v.replaced_at)||!reviewTime(v.expires_at))return null;
-    const left=Date.parse(v.expires_at)-Date.parse(a.as_of);if(left<=0)return null;
+    const [replaced,asOf,expires]=[v.replaced_at,a.as_of,v.expires_at].map(t=>Date.parse(t)), left=expires-asOf;
+    if(v.written_at!==null&&Date.parse(v.written_at)>replaced||replaced>asOf||left<=0)return null;  // saved, replaced, read, expired: in that order
     below=v.case_revision;
     versions.push({revision:below,status:v.case_status,notes:v.notes===null?null:lines(v.notes),written:v.written_at,replaced:v.replaced_at,left});
   }
@@ -806,7 +807,10 @@ async function usePast(revision){
   const edits=d.edits;Object.assign(p,{busy:true,note:"Checking that this version is still kept…"});showPast();
   const a=await askPast(p,revision+1);
   if(past!==p)return;
-  p.busy=false;expirePast();
+  p.busy=false;
+  // This answer's own expiry counts from now on too, never to a later time, and is applied right before the copy.
+  a?.versions.forEach(n=>{const old=p.list.find(o=>o.revision===n.revision);if(old)old.until=Math.min(old.until,n.until)});
+  expirePast();
   const now=a?.versions[0];
   if(!a)return failPast(UNSHOWN);
   if(a.revision!==p.revision)return failPast("The saved follow-up has changed since this page read it. Refresh the page, then open the earlier versions again.");

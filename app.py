@@ -972,6 +972,15 @@ def saved_follow_up(record):
     return status, notes, revision
 
 
+def checked_follow_up(found):
+    """A shipment's row (client_id, carrier, tracking_number, record) as its stored (status, note, revision), or None
+    when that is damaged or the record names another shipment. Saving and reading its history both ask this first."""
+    *key, record = found
+    if key != [record.get(k) for k in ("client_id", "carrier", "tracking_number")] or key[0] not in {c["id"] for c in CLIENTS}:
+        return None
+    return saved_follow_up(record)
+
+
 HISTORY_PAGE = 50  # replaced versions in one answer; the page asks again for older ones
 
 
@@ -1025,11 +1034,10 @@ def save_follow_up(identity, status, notes, seen):
     lines = lambda text: text.replace("\r\n", "\n").replace("\r", "\n")
     from psycopg.types.json import Jsonb
     with db() as conn:
-        found = conn.execute("SELECT record FROM shipments WHERE id=%s FOR UPDATE", (identity,)).fetchone()
+        found = conn.execute("SELECT client_id,carrier,tracking_number,record FROM shipments WHERE id=%s FOR UPDATE", (identity,)).fetchone()
         if not found:
             return jsonify(error="Shipment not found."), 404
-        record = found[0]
-        stored = saved_follow_up(record)
+        record, stored = found[3], checked_follow_up(found)
         if not stored:
             return jsonify(error="The saved follow-up could not be checked, so nothing was changed.", saved=False), 503
         old_status, old_notes, revision = stored
@@ -1045,9 +1053,11 @@ def save_follow_up(identity, status, notes, seen):
             return jsonify(error="The saved follow-up could not be checked, so nothing was changed.", saved=False), 503
         if not history_days():
             return jsonify(error="Saving is off until it is decided how long replaced follow-ups are kept. Nothing was changed.", saved=False), 503
-        now = utcnow()
+        now, written = utcnow(), record.get("reviewed_at")
+        if written and datetime.fromisoformat(written.replace("Z", "+00:00")) > now:  # it cannot be kept with a true time
+            return jsonify(error="The saved follow-up is dated later than now, so nothing was changed.", saved=False), 503
         conn.execute("INSERT INTO follow_up_history(shipment_id,case_revision,case_status,notes,written_at,replaced_at) VALUES(%s,%s,%s,%s,%s,%s)",
-                     (identity, revision, record.get("case_status"), record.get("notes"), record.get("reviewed_at"), now))
+                     (identity, revision, record.get("case_status"), record.get("notes"), written, now))
         record.update(case_status=status, notes=notes, case_revision=revision + 1, reviewed_at=now.isoformat())
         conn.execute("UPDATE shipments SET record=%s WHERE id=%s", (Jsonb(record), identity))
         return {"saved": True, "changed": True, **saved()}
@@ -1073,14 +1083,19 @@ def follow_up_history(identity):
             found = conn.execute("SELECT client_id,carrier,tracking_number,record FROM shipments WHERE id=%s", (identity,)).fetchone()
             if not found:
                 return jsonify(error="Shipment not found."), 404
-            *key, record = found
-            stored = saved_follow_up(record)
-            if not stored or key != [record.get(k) for k in ("client_id", "carrier", "tracking_number")] or key[0] not in {c["id"] for c in CLIENTS}:
+            stored = checked_follow_up(found)
+            if not stored:
                 return unclear
             revision, now = stored[2], utcnow()
             cutoff = history_cutoff(now)
-            kept, impossible = conn.execute("SELECT count(*), count(*) FILTER (WHERE case_revision>=%s) FROM follow_up_history WHERE shipment_id=%s AND replaced_at>%s",
-                                            (revision, identity, cutoff)).fetchone()
+            # Every version still kept is checked, not only the page shown: a damaged one must never be counted as kept.
+            kept, damaged = conn.execute("SELECT count(*), count(*) FILTER (WHERE (case_revision<%s AND replaced_at<=%s"
+                                         " AND (case_status=ANY(%s) OR case_status IS NULL AND case_revision=0) AND (notes IS NOT NULL OR case_revision=0)"
+                                         " AND (written_at BETWEEN '2000-01-01T00:00:00Z' AND replaced_at OR written_at IS NULL AND case_revision=0)) IS NOT TRUE)"
+                                         " FROM follow_up_history WHERE shipment_id=%s AND replaced_at>%s",
+                                         (revision, now, sorted(CASE_STATUSES), identity, cutoff)).fetchone()
+            if damaged:
+                return unclear
             rows = conn.execute("SELECT case_revision,case_status,notes,written_at,replaced_at FROM follow_up_history WHERE shipment_id=%s AND replaced_at>%s"
                                 " AND case_revision<%s ORDER BY case_revision DESC LIMIT %s",
                                 (identity, cutoff, min(revision, int(before or revision)), HISTORY_PAGE + 1)).fetchall()
@@ -1088,7 +1103,7 @@ def follow_up_history(identity):
         versions = [{"case_revision": number, "case_status": status, "notes": notes, "written_at": utc(written), "replaced_at": utc(replaced),
                      "expires_at": utc(replaced + timedelta(days=history_days()))} for number, status, notes, written, replaced in rows]
         # The rule for a stored follow-up, with a field that was never recorded left out as it was in the record.
-        if impossible or not all(saved_follow_up({"case_revision": v["case_revision"], "reviewed_at": v["written_at"],
+        if not all(saved_follow_up({"case_revision": v["case_revision"], "reviewed_at": v["written_at"],
                                                   **{k: v[k] for k in ("case_status", "notes") if v[k] is not None}}) for v in versions):
             return unclear
     except Exception as error:
@@ -1096,7 +1111,7 @@ def follow_up_history(identity):
         return unclear
     more = len(versions) > HISTORY_PAGE
     versions = versions[:HISTORY_PAGE]
-    return {"id": identity, "client_id": key[0], "case_revision": revision, "as_of": now.isoformat(), "versions": versions, "kept": kept,
+    return {"id": identity, "client_id": found[0], "case_revision": revision, "as_of": now.isoformat(), "versions": versions, "kept": kept,
             "unavailable": revision - kept, "next": versions[-1]["case_revision"] if more else None}
 
 
