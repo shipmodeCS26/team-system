@@ -603,6 +603,38 @@ class RouteTests(Base):
         self.clock[0] += ssk_reader.RESULT_SECONDS
         self.assertEqual(self.get().json["state"], "none")
 
+    def test_a_finished_result_says_how_long_it_may_still_be_shown(self):
+        begun = self.clock[0]
+        self.assertNotIn("expires_in", self.get().json)
+        self.assertNotIn("expires_in", self.post().json)
+        self.assertNotIn("expires_in", self.get().json)
+        self.finish()
+        for passed, left in ((0, 1800), (0.5, 1799), (900, 900), (1798.2, 1), (1799, 1)):
+            self.clock[0] = begun + passed
+            self.assertEqual((self.get().json["state"], self.get().json["expires_in"]), ("done", left), passed)
+        self.assertIs(type(self.get().json["expires_in"]), int)
+        with patch.dict("os.environ", {"SSK_STOCK_KEY": "another"}):
+            self.assertEqual(self.get().json, {"state": "none", "client_id": "puravita"})
+        self.clock[0] = begun + 1799.01                                    # less than one whole second left
+        self.assertEqual(self.get().json, {"state": "none", "client_id": "puravita"})
+
+    def test_a_run_that_ends_while_it_is_being_shown_stays_running_in_that_answer(self):
+        self.post()
+        real = ssk_reader.Runs.kept
+
+        def then_finish(runs):
+            seen = real(runs)
+            self.finish()
+            return seen
+        with patch.object(ssk_reader.Runs, "kept", then_finish):
+            self.assertEqual(self.get().json, {"state": "running", "client_id": "puravita"})
+        self.assertEqual((self.get().json["state"], self.get().json["expires_in"]), ("done", 1800))
+
+    def test_a_start_that_ends_at_once_also_says_how_long(self):
+        with patch.object(ssk_reader, "spawn", lambda work: work()):
+            started = self.post()
+        self.assertEqual((started.status_code, started.json["state"], started.json["expires_in"]), (202, "done", 1800))
+
     def test_a_new_run_clears_the_old_result_and_a_failure_is_shown(self):
         self.post()
         self.finish()

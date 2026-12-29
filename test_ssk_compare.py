@@ -608,6 +608,27 @@ class RouteTests(Base):
             self.assertEqual(self.get().json["state"], "none")
             self.assertIsNone(c.kept())
 
+    def test_a_finished_result_says_how_long_it_may_still_be_shown(self):
+        clock = [1000.0]
+        with patch.object(ssk_reader, "now", lambda: clock[0]):
+            self.assertNotIn("expires_in", self.get().json)
+            self.assertNotIn("expires_in", self.post().json)
+            seen = c.kept()
+            self.finish()
+            self.assertIsNone(seen["result"], "a copy, so it cannot become a result without its time")
+            for passed, left in ((0, 1800), (0.5, 1799), (900, 900), (1799, 1)):
+                clock[0] = 1000.0 + passed
+                self.assertEqual((self.get().json["state"], self.get().json["expires_in"]), ("done", left), passed)
+            with patch.dict("os.environ", {"SSK_COMPARE_KEY": "another"}):
+                self.assertEqual(self.get().json, {"state": "none", "client_id": "puravita", "date": "2026-10-08"})
+            clock[0] = 1000.0 + 1799.01
+            self.assertEqual(self.get().json, {"state": "none", "client_id": "puravita", "date": "2026-10-08"})
+
+    def test_a_start_that_ends_at_once_also_says_how_long(self):
+        with patch.object(ssk_reader, "now", lambda: 1000.0), patch.object(ssk_reader, "spawn", lambda work: work()):
+            started = self.post()
+        self.assertEqual((started.status_code, started.json["state"], started.json["expires_in"]), (202, "done", 1800))
+
     def test_nothing_private_leaves_or_stays(self):
         cases = [(Store([ship(1), ship(2, sku="NOPE", name="Mystery")]), [sale(1), sale(2, Items="1x Mystery (NOPE)")]),
                  (Store([ship(1), ship(2)], [order(1), order(2, slug="onset")]), [sale(1)]), (Store([ship(1), ship(3)]), [sale(1), sale(2)])]
