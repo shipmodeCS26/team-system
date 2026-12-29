@@ -60,6 +60,12 @@ class LoadingStateTests(unittest.TestCase):
             self.assertTrue(low <= row["days"] <= high, row)
             self.assertIs(row["never_scanned"], False)
 
+    def test_sample_shipments_never_share_an_id(self):
+        # The page leaves out rows that share an ID (#117), so the sample rows must each have their own.
+        from tracking import sample_shipments
+        ids = [row["id"] for row in sample_shipments()]
+        self.assertEqual(len(set(ids)), len(ids))
+
 
 if __name__ == "__main__":
     unittest.main()

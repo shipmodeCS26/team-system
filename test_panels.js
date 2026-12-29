@@ -624,7 +624,8 @@ async function site(first, client = "all") {
   const context = vm.createContext({ document, performance, Intl, console, addEventListener() {}, setInterval() {}, clearInterval() {}, clearTimeout() {},
     setTimeout: (fn, ms) => timers.push({ fn, ms }), localStorage: { getItem: k => saved[k], setItem() {} }, Option: function (text, value) { this.text = text; this.value = value; },
     Blob: function (parts) { this.text = parts.join(""); }, URL: { createObjectURL: blob => { files.pending = blob.text; return "blob:x"; }, revokeObjectURL() {} },
-    fetch: url => new Promise((resolve, reject) => requests.push({ url, answer: body => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(body)) }), fail: reject })) });
+    AbortSignal: { timeout: ms => ({ ms }) },
+    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, answer: body => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(body)) }), fail: reject })) });
   for (const file of ["panels.js", "workspace.js"]) vm.runInContext(fs.readFileSync(require("node:path").join(__dirname, "static", file), "utf8"), context);
   const run = code => vm.runInContext(code, context);
   const text = id => cells[id]?.textContent ?? "";
@@ -1293,4 +1294,57 @@ test("#117 a failed drawing leaves nothing of the new answer in the page's memor
   const { refresh: r, stale: s, ...after } = { ...web.state };
   for (const key of Object.keys(before)) assert.strictEqual(after[key], before[key], key);
   assert.strictEqual(s, true);
+});
+
+// Independent review before the third submission.
+const stored = (shipments, not_connected, mode = "live") => ({ mode, clients: ROSTER, not_connected, shipments, as_of: READ });
+test("#117 live and sample mode: a client listed as not connected that has shipments is unclear", async () => {
+  for (const mode of ["live", "demo"]) {
+    const web = await site(stored([parcel("a"), parcel("c")], ["c"], mode));
+    assert.strictEqual(web.counts()[0], "2+");
+    assert.match(web.line(), /Unclear: Client C/);
+    assert.match(web.csv().find(r => r[0] === "Client C").at(-1), /INCOMPLETE: server answer unclear/);
+    web.choose("c"); assert.strictEqual(web.counts()[0], "1+");
+    web.choose("a"); assert.strictEqual(web.counts()[0], "1");
+  }
+});
+
+test("#117 live and sample mode: no usable not-connected list, or no connected client at all, is never 0", async () => {
+  for (const mode of ["live", "demo"]) for (const not_connected of [undefined, null, "c", [1], ["a", "b", "c"]]) {
+    const web = await site(stored([], not_connected, mode));
+    for (const client of ["all", "c"]) {
+      web.choose(client);
+      assert.deepStrictEqual(web.counts(), all("—"), `${mode} ${JSON.stringify(not_connected)} ${client}`);
+      assert.doesNotMatch(web.table(), /No shipments match/);
+    }
+  }
+});
+
+test("#117 CSV: live and sample mode name a client whose answer is unclear", async () => {
+  for (const [mode, words] of [["live", "NOT PROVEN: live feeds have no completeness record"], ["demo", "SAMPLE DATA"]]) {
+    const web = await site(stored([parcel("a"), parcel("a", "watch", { days: 99 })], [], mode), "a");
+    assert.strictEqual(web.csv()[1].at(-1), words + "; INCOMPLETE: server answer unclear");
+  }
+});
+
+test("#117 a refresh that never answers ends as a failure before the next one starts", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  web.run("load()");
+  const limit = web.requests.at(-1).options.signal.ms;
+  assert.ok(limit >= 30000 && limit < 60000, String(limit));
+  web.requests.at(-1).fail(Object.assign(new Error("signal timed out"), { name: "TimeoutError" })); await flush(); await flush();
+  assert.match(web.text("load-error"), /took too long/);
+  assert.match(web.text("as-of"), /Update failed/);
+  assert.strictEqual(web.csv(), null);
+  assert.strictEqual(web.counts()[0], "1");
+});
+
+test("#117 CSV: a formula hidden behind a line break, space or full-width sign is made plain text", async () => {
+  for (const start of ["\n", "\r\n", " ", "\t", "", "\u3000"]) for (const sign of ["=", "+", "-", "@", "\uff1d"]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { order_number: start + sign + "1" })]), "a");
+    web.csv();
+    assert.ok(web.files.at(-1).text.includes(`,"'${start}${sign}1",`), JSON.stringify(start + sign));
+  }
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { order_number: "#1=2" })]), "a");
+  assert.strictEqual(web.csv()[1][1], "#1=2");
 });

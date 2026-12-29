@@ -61,7 +61,7 @@ function sortRows(data){
 }
 function classifyClient(data,id,count,unusable){
   const listed=Array.isArray(data.not_connected)&&data.not_connected.every(words)?data.not_connected.includes(id):null;
-  if(data.mode!=="ssk")return unusable?{state:"unclear",reason:UNCLEAR}:listed?{state:"unread",reason:"no shipment source yet",nokey:true}:{state:"full"};
+  if(data.mode!=="ssk")return unusable||listed===null||listed&&count?{state:"unclear",reason:UNCLEAR}:listed?{state:"unread",reason:"no shipment source yet",nokey:true}:{state:"full"};
   const unclear={state:"unclear",reason:UNCLEAR};
   const entries=(Array.isArray(data.sources)?data.sources:[]).filter(s=>s?.client_id===id);
   if(listed===null || unusable || entries.length>1)return unclear;
@@ -87,7 +87,7 @@ function coverage(client=state.client){
     const n=good.get(c.id);return {id:c.id,name:c.name,rows:n,...classifyClient(data,c.id,n,bad.get(c.id))};});
   const seen=c=>c.state==="full"||c.state==="partial"||c.state==="unclear"&&c.rows>0;
   // Sample and live mode have no read record per client, so a client without a source does not change the total there.
-  const whole=clients.every(c=>c.state==="full"||all&&data.mode!=="ssk"&&c.state==="unread") && !(all&&strays);
+  const whole=clients.some(c=>c.state==="full") && clients.every(c=>c.state==="full"||all&&data.mode!=="ssk"&&c.state==="unread") && !(all&&strays);
   const kind=!clients.length?"unread":clients.some(c=>c.state==="loading")?"loading":whole?"full":clients.some(seen)?"partial":"unread";
   return {kind,clients,strays:all?strays:0,rows:all?rows:rows.filter(r=>r.client_id===client)};
 }
@@ -698,7 +698,8 @@ function accept(answer){
 async function load(){
   const ticket=++state.refresh;  // a late answer or failure from an older refresh changes nothing
   try{
-    const answer=await api("/api/workspace");
+    // Every refresh ends before the next one starts (one a minute), so a stalled one is reported, never hidden.
+    const answer=await api("/api/workspace",{signal:AbortSignal.timeout(45000)});
     if(ticket!==state.refresh)return;
     const first=!state.data;accept(answer);$("load-error").hidden=true;
     if(first){
@@ -708,7 +709,7 @@ async function load(){
     }
   }catch(e){
     if(ticket!==state.refresh)return;
-    state.stale=true;$("load-error").textContent=e.message;$("load-error").hidden=false;
+    state.stale=true;$("load-error").textContent=e.name==="TimeoutError"?"The server took too long to answer.":e.message;$("load-error").hidden=false;
     if(!state.data)showNothing();
     showReadTime();updateExport(state.data&&coverage());
   }
@@ -717,18 +718,20 @@ async function load(){
 // and says COVERAGE ONLY, because a real shipment can also have no tracking number.
 function clientData(c,view,alone){
   const mode=state.data.mode, none="; NO MATCHING ROWS IN WHAT WAS READ", empty="; NO ROWS MATCH THIS VIEW", unread="NOT LOADED: "+c.reason;
-  const says=mode==="demo"?(alone&&c.state==="unread"?"SAMPLE DATA; "+unread:"SAMPLE DATA"+(alone?empty:""))
-    :mode==="live"?(alone&&c.state==="unread"?unread:"NOT PROVEN: live feeds have no completeness record"+(alone?none:""))
+  const unclear="INCOMPLETE: server answer unclear"+(alone?none:""), label=mode==="demo"?"SAMPLE DATA":"NOT PROVEN: live feeds have no completeness record";
+  const says=c.state==="unclear"?(mode==="ssk"?"":label+"; ")+unclear
+    :mode!=="ssk"&&!(alone&&c.state==="unread")?label+(alone?mode==="demo"?empty:none:"")
+    :mode==="demo"?label+"; "+unread
     :c.state==="full"?`SERVER-REPORTED FULL READ of open shipments at ${c.read}`+(alone?empty:"")
     :c.state==="partial"?`INCOMPLETE: ${c.reason}, read at ${c.read}`+(alone?none:"")
-    :c.state==="unclear"?"INCOMPLETE: server answer unclear"+(alone?none:""):unread;
+    :unread;
   return (alone?"COVERAGE ONLY; ":"")+says+(view.strays?`; ALL-CLIENTS LIST INCOMPLETE: ${view.strays} without a known client left out`:"");
 }
 function exportQueue(){
   const view=state.data&&coverage();
   if(exportBlocked(view))return;
   const columns=["client","order_number","tracking_number","carrier","carrier_status","fulfillment_status","shipped_at","last_movement_at","days_without_movement","priority","case_status","client_data"];
-  const cell=v=>'"'+String(v??"").replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"';
+  const cell=v=>'"'+String(v??"").replace(/^(\s*[=+@\-＝＋＠－]|[\t\r\n])/,"'$&").replace(/"/g,'""')+'"';
   const rows=filtered(view), has=new Set(rows.map(r=>r.client_id)), byId=Object.fromEntries(view.clients.map(c=>[c.id,c]));
   const data=[columns,...rows.map(r=>[clientName(r.client_id),r.order_number,r.tracking_number,r.carrier,r.carrier_status,r.fulfillment_status,r.shipped_at,r.last_movement_at,r.days,r.tier,r.case_status,clientData(byId[r.client_id],view)]),
     ...view.clients.filter(c=>!has.has(c.id)).map(c=>[c.name,...Array(10).fill(""),clientData(c,view,true)])];
