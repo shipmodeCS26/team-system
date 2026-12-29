@@ -31,30 +31,44 @@ function checkAnswer(data){
 // Every field the table, search, export or details window reads. An optional field may be missing or empty; anything
 // else of the wrong kind makes the row unusable, so it is left out and its client becomes unclear.
 const optional = check => v => v==null || check(v);
-// The page's copy of the server's day limits (tracking.py), only to refuse a row whose tier and days disagree.
-const tierDays = {monitoring:[0,4],watch:[5,6],urgent:[7,9],critical:[10,Infinity]};
+// The page's copy of the server's rule (tracking.classify), only to refuse a row whose tier is not the one its own
+// status, dates and days give. The row is never given another tier. A test runs both against each other.
+const tierDays = {monitoring:4,watch:6,urgent:9,critical:Infinity};  // the most days each tier holds
+function expectedTier(r){
+  if(["delivered","cancelled"].includes(r.carrier_status))return r.carrier_status;
+  if(!(r.last_movement_at||r.carrier_status==="pre_transit"&&(r.shipped_at||r.label_created_at)))return "data_gap";
+  return Object.keys(tierDays).find(t=>r.days<=tierDays[t]);
+}
+// Days are counted from the last scan, else the shipped date, else the label. They may be more than the answer's own
+// time gives (it can be an older read), never fewer; five minutes allow for a day ending while the answer was made.
+function daysFit(r,at){
+  const from=r.last_movement_at||r.shipped_at||r.label_created_at;
+  if(!from)return r.days==null;
+  const start=Date.parse(from.length>10&&!/(Z|[+-]\d\d:?\d\d)$/i.test(from)?from+"Z":from);  // no zone means UTC, as on the server
+  return wholeNumber(r.days) && !(r.days<Math.floor((at-start-300000)/864e5));
+}
 // A label for a known value, else the value itself.
 const nameOf = (names,key) => Object.hasOwn(names,key)?names[key]:key;
 const textOk = optional(v=>typeof v==="string" && !/\p{Surrogate}/u.test(v));
 const timeOk = optional(v=>typeof v==="string" && (v==="" || /^\d{4}-\d\d-\d\d/.test(v) && !isNaN(Date.parse(v))));
 const listOk = check => optional(v=>Array.isArray(v) && v.every(x=>x!==null && typeof x==="object" && check(x)));
 const goodEvents = listOk(e=>textOk(e.description) && timeOk(e.at) && (e.movement==null || typeof e.movement==="boolean")), goodItems = listOk(i=>textOk(i.name) && textOk(i.sku) && (i.qty==null || Number.isFinite(i.qty)));
-function usableRow(r){
-  return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier) && typeof r.tier==="string" && Object.hasOwn(tierNames,r.tier)
-    && (Object.hasOwn(tierDays,r.tier)?wholeNumber(r.days)&&r.days>=tierDays[r.tier][0]&&r.days<=tierDays[r.tier][1]:r.days==null||wholeNumber(r.days))
-    && r.never_scanned===!r.last_movement_at && ["delivered","cancelled"].every(s=>(r.tier===s)===(r.carrier_status===s))
+function usableRow(r,at){
+  return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier)
+    && r.never_scanned===!r.last_movement_at
     && [r.order_number,r.tracking_number,r.carrier_status,r.fulfillment_status,r.case_status,r.notes,r.reason,r.anchor_source,r.tracking_url,r.ssk_id].every(textOk)
-    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items);
+    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
+    && daysFit(r,at) && r.tier===expectedTier(r);
 }
 // Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
 function sortRows(data){
   if(sortRows.data===data)return sortRows.result;
-  const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map();let strays=0;
+  const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
   for(const r of data.shipments)ids.set(r?.id,(ids.get(r?.id)||0)+1);
   for(const r of data.shipments){
     const id=r?.client_id;
     if(!good.has(id))strays++;
-    else if(usableRow(r)&&ids.get(r.id)===1){good.set(id,good.get(id)+1);rows.push(r)}
+    else if(usableRow(r,at)&&ids.get(r.id)===1){good.set(id,good.get(id)+1);rows.push(r)}
     else bad.set(id,bad.get(id)+1);
   }
   sortRows.data=data;return sortRows.result={good,bad,rows,strays};
@@ -657,7 +671,7 @@ function showSources(){
     +(nokey.length?` Main ShipSidekick key not set up, so no shipments shown: ${names(nokey)}.`:"")
     +(waiting.length?` Still loading from ShipSidekick: ${names(waiting)} (this page updates by itself).`:"");
   // Stores are read in the background; check back shortly until every store has loaded.
-  if(waiting.length)load.soon=setTimeout(load,5000);
+  if(waiting.length)load.soon=setTimeout(autoLoad,5000);
   showNotice(title,text,read.length?`Connected · ${read.map(c=>c.name+(c.state==="partial"?" (partly read)":"")).join(", ")}`:waiting.length?"Loading from ShipSidekick…":"Not connected");
 }
 // The notice, sidebar and setup button are set in every mode, so nothing from an earlier mode or failure can stay.
@@ -696,9 +710,9 @@ function accept(answer){
   }
 }
 async function load(){
-  const ticket=++state.refresh;  // a late answer or failure from an older refresh changes nothing
+  const ticket=load.waiting=++state.refresh;  // a late answer or failure from an older refresh changes nothing
   try{
-    // Every refresh ends before the next one starts (one a minute), so a stalled one is reported, never hidden.
+    // Every refresh ends, so a stalled one is reported.
     const answer=await api("/api/workspace",{signal:AbortSignal.timeout(45000)});
     if(ticket!==state.refresh)return;
     const first=!state.data;accept(answer);$("load-error").hidden=true;
@@ -712,8 +726,11 @@ async function load(){
     state.stale=true;$("load-error").textContent=e.name==="TimeoutError"?"The server took too long to answer.":e.message;$("load-error").hidden=false;
     if(!state.data)showNothing();
     showReadTime();updateExport(state.data&&coverage());
-  }
+  }finally{if(load.waiting===ticket)load.waiting=0}
 }
+// Both timers (each minute, and the short check while a store is loading) come through here: neither may replace a
+// refresh that is still waiting, or its failure would never be shown. Only something the user does may replace it.
+function autoLoad(){if(!load.waiting)load()}
 // What a CSV record says about its client. alone: the record stands for a client with no shipment row in the file,
 // and says COVERAGE ONLY, because a real shipment can also have no tracking number.
 function clientData(c,view,alone){
@@ -777,4 +794,4 @@ $("confirm-import").addEventListener("click",async()=>{
   try{const result=await api("/api/import",{method:"POST",body:JSON.stringify({client_id:$("import-client").value,csv:await file.text()})});$("import-result").textContent=`${result.inserted} added, ${result.updated} updated.`;await load()}catch(e){$("import-result").textContent=e.message}finally{$("confirm-import").disabled=false}
 });
 $("evidence-load").addEventListener("click",loadEvidence);
-load();setInterval(()=>{if(!document.hidden && !$("detail-dialog").open && !$("import-dialog").open && !$("update-dialog").open && !$("eod-dialog").open){load();if(state.section==="inventory")loadInventory()}},60000);
+load();setInterval(()=>{if(!document.hidden && !$("detail-dialog").open && !$("import-dialog").open && !$("update-dialog").open && !$("eod-dialog").open){autoLoad();if(state.section==="inventory")loadInventory()}},60000);

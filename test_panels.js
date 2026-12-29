@@ -599,8 +599,15 @@ const ROSTER = [{ id: "a", name: "Client A" }, { id: "b", name: "Client B" }, { 
 const READ = "2026-12-29T10:00:00+00:00", LATER = "2026-12-29T11:30:00+00:00";
 let nextId = 1;
 const AGE = { monitoring: 1, watch: 6, urgent: 8, critical: 12 };
-const parcel = (client, tier = "watch", extra = {}) => ({ id: nextId++, client_id: client, order_number: "#" + nextId, tracking_number: "TRK-" + client + nextId,
-  carrier: "usps", carrier_status: ["delivered", "cancelled"].includes(tier) ? tier : "in_transit", fulfillment_status: "fulfilled", shipped_at: READ, last_movement_at: READ, days: AGE[tier] ?? null, tier, case_status: "open", never_scanned: false, ...extra });
+// A row as tracking.classify would send it: its dates, days, scan flag and tier agree unless a test changes one.
+const daysBefore = n => new Date(Date.parse(READ) - n * 864e5).toISOString();
+const parcel = (client, tier = "watch", extra = {}) => {
+  const days = extra.days ?? AGE[tier] ?? 0, at = Number.isInteger(days) && days >= 0 ? daysBefore(days) : READ, scanned = tier !== "data_gap";
+  return { id: nextId++, client_id: client, order_number: "#" + nextId, tracking_number: "TRK-" + client + nextId, carrier: "usps",
+    carrier_status: ["delivered", "cancelled"].includes(tier) ? tier : "in_transit", fulfillment_status: "fulfilled", shipped_at: at,
+    last_movement_at: scanned ? at : null, days, tier, case_status: "open", never_scanned: !scanned, ...extra };
+};
+const NONE = { last_movement_at: null, never_scanned: true };
 const full = (client, n, extra = {}) => ({ client_id: client, shipments: n, truncated: false, skipped_statuses: [], left_out: 0, order_date_unknown: 0, environment: "production", fetched_at: READ, ...extra });
 const cut = (client, n, extra = {}) => full(client, n, { truncated: true, ...extra });
 const noKey = client => ({ client_id: client, error_code: "not_configured", error: "The main ShipSidekick key is not set." });
@@ -616,12 +623,12 @@ function element() {
     add(option) { this.options.push(option); }, addEventListener(type, fn) { listeners[type] = fn; }, querySelector(q) { return inner[q] = inner[q] || element(); } };
 }
 async function site(first, client = "all") {
-  const cells = {}, special = {}, requests = [], files = [], timers = [];
+  const cells = {}, special = {}, requests = [], files = [], timers = [], intervals = [];
   const saved = { "shipmode-client": client };
   const document = { hidden: false, getElementById: id => cells[id] = cells[id] || element(), addEventListener() {}, querySelectorAll: () => [],
     querySelector: q => special[q] = special[q] || Object.assign(element(), { content: "token" }),
     createElement: () => ({ click() { files.push({ name: this.download, text: files.pending }); } }) };
-  const context = vm.createContext({ document, performance, Intl, console, addEventListener() {}, setInterval() {}, clearInterval() {}, clearTimeout() {},
+  const context = vm.createContext({ document, performance, Intl, console, addEventListener() {}, setInterval: (fn, ms) => intervals.push({ fn, ms }), clearInterval() {}, clearTimeout() {},
     setTimeout: (fn, ms) => timers.push({ fn, ms }), localStorage: { getItem: k => saved[k], setItem() {} }, Option: function (text, value) { this.text = text; this.value = value; },
     Blob: function (parts) { this.text = parts.join(""); }, URL: { createObjectURL: blob => { files.pending = blob.text; return "blob:x"; }, revokeObjectURL() {} },
     AbortSignal: { timeout: ms => ({ ms }) },
@@ -629,7 +636,7 @@ async function site(first, client = "all") {
   for (const file of ["panels.js", "workspace.js"]) vm.runInContext(fs.readFileSync(require("node:path").join(__dirname, "static", file), "utf8"), context);
   const run = code => vm.runInContext(code, context);
   const text = id => cells[id]?.textContent ?? "";
-  const web = { cells, requests, files, timers, run, text, state: run("state"),
+  const web = { cells, requests, files, timers, intervals, run, text, state: run("state"),
     notice: () => cells["mode-notice"].querySelector(":scope > div > span").textContent,
     missing: () => document.querySelector('[data-filter="data_gap"]').textContent,
     table: () => cells["shipment-rows"].innerHTML,
@@ -1096,7 +1103,7 @@ test("#117 a refresh with any malformed row field never replaces good rows with 
 
 test("#117 a row that has no age may only have an empty one", async () => {
   for (const tier of ["data_gap", "delivered", "cancelled"]) for (const [days, expected] of [[null, "1"], [undefined, "1"], ["6", "—"], [{ toString: null }, "—"], [-1, "—"]]) {
-    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, { days })]), "a");
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, { ...NONE, shipped_at: null, days })]), "a");
     web.show("all");
     assert.strictEqual(web.text("queue-total"), expected, tier + JSON.stringify(days));
   }
@@ -1112,10 +1119,11 @@ test("#117 a malformed first answer is a minimum too, and later failures keep it
 
 test("#117 a row with its optional fields missing or empty is still a normal shipment", async () => {
   for (const empty of [undefined, null, ""]) {
-    const row = parcel("a", "watch", { ...Object.fromEntries([...TEXT, ...DATES].map(k => [k, empty])), never_scanned: true });
+    const row = parcel("a", "data_gap", { days: null, ...Object.fromEntries([...TEXT, ...DATES].map(k => [k, empty])), never_scanned: true });
     if (empty !== "") Object.assign(row, { events: empty, items: empty });
     const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
-    assert.strictEqual(web.counts()[0], "1");
+    web.show("all");
+    assert.deepStrictEqual([web.text("queue-total"), web.line()], ["1", ""]);
     web.run(`details(${row.id})`);
     assert.strictEqual(web.state.selected, row.id);
   }
@@ -1236,7 +1244,7 @@ test("#117 details call a scan physical only when the server says exactly that",
 });
 
 test("#117 details and the table never print code or 'undefined' for an unusual value", async () => {
-  const row = parcel("a", "data_gap", { days: undefined, carrier: "constructor", carrier_status: "constructor", case_status: "constructor" });
+  const row = parcel("a", "data_gap", { days: undefined, shipped_at: null, carrier: "constructor", carrier_status: "constructor", case_status: "constructor" });
   const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, "a");
   web.show("all"); web.run(`details(${row.id})`);
   assert.doesNotMatch(web.table() + detail(web), /native code|undefined days|function/);
@@ -1347,4 +1355,102 @@ test("#117 CSV: a formula hidden behind a line break, space or full-width sign i
   }
   const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { order_number: "#1=2" })]), "a");
   assert.strictEqual(web.csv()[1][1], "#1=2");
+});
+
+// Third PR #118 review: a tier its own dates disagree with, and the two automatic timers overlapping.
+test("#117 a tier that the row's own scan, dates or status contradict is never a false all-clear", async () => {
+  const wrong = [
+    ["data_gap", { days: 12, last_movement_at: "2026-12-17T10:00:00+00:00", never_scanned: false }],  // the reviewer's row
+    ["data_gap", { days: 12, last_movement_at: null, never_scanned: true, carrier_status: "pre_transit" }],
+    ["data_gap", { days: 12, ...NONE, shipped_at: null, label_created_at: daysBefore(12), carrier_status: "pre_transit" }],
+    ["data_gap", { days: null }], ["data_gap", { days: 3, ...NONE, shipped_at: null }],
+    ["critical", NONE], ["monitoring", NONE], ["monitoring", { ...NONE, carrier_status: "unknown" }], ["monitoring", { ...NONE, carrier_status: null }],
+    ["monitoring", { ...NONE, shipped_at: null, carrier_status: "pre_transit" }],
+    ["monitoring", { last_movement_at: daysBefore(12) }], ["watch", { last_movement_at: daysBefore(7.5) }],
+    ["monitoring", { ...NONE, carrier_status: "pre_transit", shipped_at: daysBefore(12) }],
+    ["monitoring", { last_movement_at: daysBefore(12).slice(0, 19) }], ["monitoring", { last_movement_at: daysBefore(12).slice(0, 10) }],
+    ["watch", { last_movement_at: daysBefore(7 + 1 / 24).slice(0, 19) }],  // no zone means UTC, near the end of a day
+    ["delivered", { days: null }]];
+  for (const [tier, extra] of wrong) for (const others of [[], [parcel("a")]]) {
+    const odd = parcel("a", tier, { ...extra, tracking_number: "ODD" }), at = JSON.stringify([tier, extra]);
+    const web = await site(workspace([full("a", 1 + others.length), full("b", 0), full("c", 0)], [odd, ...others]));
+    for (const client of ["all", "a"]) for (const filter of ["exceptions", "all", "data_gap"]) {
+      web.choose(client); web.show(filter);
+      assert.strictEqual(web.counts()[0], others.length ? "1+" : "—", at);
+      assert.ok(!web.counts().includes("0") && !web.table().includes("ODD") && !/No shipments match/.test(web.table()), at);
+      assert.match(web.line(), /Unclear: Client A/);
+      const mine = web.csv().filter(r => r[0] === "Client A");
+      assert.ok(mine.length && mine.every(r => /INCOMPLETE: server answer unclear/.test(r.at(-1))), at);
+    }
+  }
+});
+
+test("#117 genuine Missing data and a label that was never scanned are still shown", async () => {
+  const fine = [["data_gap", {}], ["data_gap", { days: 40 }], ["data_gap", { days: null, ...NONE, shipped_at: null }], ["data_gap", { days: null, ...NONE, shipped_at: null, carrier_status: "pre_transit" }],
+    ...["monitoring", "watch", "urgent", "critical"].flatMap(tier => [[tier, { ...NONE, carrier_status: "pre_transit" }],
+      [tier, { ...NONE, carrier_status: "pre_transit", shipped_at: null, label_created_at: daysBefore(AGE[tier]) }]]),
+    ["watch", { last_movement_at: daysBefore(6).slice(0, 19) }], ["watch", { last_movement_at: daysBefore(7 - 1 / 24).slice(0, 19) }], ["watch", { last_movement_at: daysBefore(6).slice(0, 10) }],
+    ["delivered", NONE], ["cancelled", { days: null, ...NONE, shipped_at: null }]];
+  for (const [tier, extra] of fine) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, extra)]), "a");
+    web.show("all");
+    assert.deepStrictEqual([web.text("queue-total"), web.line()], ["1", ""], JSON.stringify([tier, extra]));
+    if (tier === "data_gap") assert.match(web.missing(), /\(1\)/);
+  }
+  // Sample and live mode note their time just after the days are worked out; a day may end in between.
+  const late = parcel("a", "monitoring", { days: 4, last_movement_at: new Date(Date.parse(READ) - 5 * 864e5 + 1000).toISOString() });
+  const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [late], as_of: new Date(Date.parse(READ) + 2000).toISOString() });
+  web.show("all"); assert.strictEqual(web.text("queue-total"), "1");
+});
+
+const reads = web => web.requests.filter(r => r.url === "/api/workspace");
+const timedOut = async (web, n) => { reads(web)[n].fail(Object.assign(new Error("signal timed out"), { name: "TimeoutError" })); await flush(); await flush(); };
+const partLoaded = () => workspace([full("a", 1), { client_id: "b", loading: true }, full("c", 0)], [parcel("a")]);
+test("#117 the minute timer never hides a short check that is still waiting", async () => {
+  const web = await site(partLoaded(), "a"), read = web.text("as-of");
+  const short = web.timers.find(t => t.ms === 5000).fn, minute = web.intervals.find(t => t.ms === 60000).fn;
+  assert.notStrictEqual(web.csv(), null);
+  short(); assert.strictEqual(reads(web).length, 2);
+  minute(); assert.strictEqual(reads(web).length, 2, "the waiting check is left alone");
+  await timedOut(web, 1);
+  assert.match(web.text("load-error"), /took too long/);
+  assert.strictEqual(web.text("as-of"), "Update failed — data may be stale · " + read);
+  assert.deepStrictEqual([web.csv(), web.cells["export-button"].disabled, web.counts()[0]], [null, true, "1"]);
+  minute(); assert.strictEqual(reads(web).length, 3, "the next minute tries again");
+  reads(web)[2].answer(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")])); await flush(); await flush();
+  assert.deepStrictEqual([web.cells["load-error"].hidden, web.cells["export-button"].disabled], [true, false]);
+  assert.doesNotMatch(web.text("as-of"), /Update failed/);
+  assert.notStrictEqual(web.csv(), null);
+  minute(); assert.strictEqual(reads(web).length, 4, "later minutes carry on");
+});
+
+test("#117 the short check never hides a minute refresh that is still waiting", async () => {
+  const web = await site(partLoaded(), "a");
+  const short = web.timers.find(t => t.ms === 5000).fn, minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); short(); minute();
+  assert.strictEqual(reads(web).length, 2);
+  await timedOut(web, 1);
+  assert.match(web.text("as-of"), /Update failed/);
+  assert.strictEqual(web.csv(), null);
+});
+
+test("#117 a refresh the user starts still replaces a waiting one, and timers then wait for the new one", async () => {
+  const web = await site(partLoaded(), "a"), minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); web.run("load()");
+  assert.strictEqual(reads(web).length, 3);
+  await timedOut(web, 1);
+  assert.doesNotMatch(web.text("as-of"), /Update failed/);
+  minute(); assert.strictEqual(reads(web).length, 3, "the older one ending does not free the timers");
+  await timedOut(web, 2);
+  assert.match(web.text("as-of"), /Update failed/);
+  minute(); assert.strictEqual(reads(web).length, 4);
+});
+
+test("#117 a first load that never answers is not replaced by the minute timer", async () => {
+  const web = await site(undefined), minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); assert.strictEqual(reads(web).length, 1);
+  await timedOut(web, 0);
+  assert.match(web.text("load-error"), /took too long/);
+  assert.deepStrictEqual(web.counts(), all("—"));
+  minute(); assert.strictEqual(reads(web).length, 2);
 });
