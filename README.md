@@ -262,14 +262,16 @@ items keep only SKU, product name and quantity (for the Shopify order check). Fo
 
 What No Movement shows when shipments were not read (#117): each client on the client list is fully read, partly read,
 loading, not read, or unclear (the server's answer is missing, duplicated or contradictory). One rule decides it for the
-notice, the sidebar, every count, the table and the CSV. A number, including a real 0, appears only for a full read; otherwise a
-count is "…" (loading), "12+" (at least 12) or "—" (unknown), and a line above the table names what is missing. A shipment
-without a known client is never shown, counted or exported, and makes the all-clients view incomplete. "Fully read" means the
-server reports it read its whole queue; it does not prove ShipSidekick's own list was complete (#107).
-The CSV's last column, `client_data`, says this on every record. A selected client with no matching shipment still gets one
-record with only its name and `client_data`: it has no tracking number, so do not count it as a shipment. Export is off while
-a selected client is loading, and after a failed refresh until one succeeds. A failed refresh keeps the last good data
-with its original read time.
+notice, the sidebar, every count, the table and the CSV. A number, including a real 0, appears only for a full read;
+otherwise a count is "…" (loading), "12+" (at least 12) or "—" (unknown), and a line above the table names what is
+missing. A shipment without a known client is never shown, counted or exported, and makes the all-clients view
+incomplete. Rows that share an ID, or hold a value of the wrong kind, are left out too, and their clients become
+unclear. If a new answer cannot be drawn, the last good one is put back. "Fully read" means the server reports it read
+its whole queue; it does not prove ShipSidekick's own list was complete (#107). The CSV's last column, `client_data`,
+says this on every record. A selected client with no matching shipment still gets one record with its name, and its
+`client_data` starts with `COVERAGE ONLY`. To count shipments, leave out exactly those records. Do not go by the
+tracking number: a real shipment can be missing one. Export is off while a selected client is loading, and after a
+failed refresh until one succeeds. A failed refresh keeps the last good data with its original read time.
 
 Shopify order behind a shipment (#13): with `SHOPIFY_ENABLED=true` and the
 ShipSidekick queue on, opening a shipment in No Movement offers "Show Shopify
