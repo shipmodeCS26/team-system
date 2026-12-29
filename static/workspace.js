@@ -64,16 +64,16 @@ function usableRow(r,at){
 }
 // Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
 function sortRows(data){
-  if(sortRows.data===data)return sortRows.result;
+  if(sortRows.data===data&&sortRows.cases===newestCase.changes)return sortRows.result;
   const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
   for(const r of data.shipments)ids.set(r?.id,(ids.get(r?.id)||0)+1);
   for(const r of data.shipments){
-    const id=r?.client_id;
+    const id=r?.client_id, row=good.has(id)&&usableRow(r,at)&&ids.get(r.id)===1?data.mode==="live"?newestCase(r):r:null;
     if(!good.has(id))strays++;
-    else if(usableRow(r,at)&&ids.get(r.id)===1){good.set(id,good.get(id)+1);rows.push(r)}
+    else if(row){good.set(id,good.get(id)+1);rows.push(row)}
     else bad.set(id,bad.get(id)+1);
   }
-  sortRows.data=data;return sortRows.result={good,bad,rows,strays};
+  sortRows.data=data;sortRows.cases=newestCase.changes;return sortRows.result={good,bad,rows,strays};
 }
 function classifyClient(data,id,count,unusable){
   const listed=Array.isArray(data.not_connected)&&data.not_connected.every(words)?data.not_connected.includes(id):null;
@@ -608,7 +608,10 @@ function details(id){
   openCase=draft;
   if(draft){
     fillCase(draft);
-    const typed=()=>{draft.status=$("case-status").value;draft.notes=lines($("case-notes").value);draft.message="";showCase(draft)};
+    const typed=()=>{
+      const now={status:$("case-status").value,notes:lines($("case-notes").value)};if(sameCase(now,draft))return;
+      Object.assign(draft,now,{touched:true,edits:draft.edits+1,message:""});showCase(draft);
+    };
     $("case-notes").addEventListener("input",typed);$("case-status").addEventListener("change",typed);
     $("save-case").addEventListener("click",saveCase);$("case-discard").addEventListener("click",()=>useSaved(draft));
   }
@@ -639,7 +642,7 @@ async function api(url,options={}){
 // ---- Follow-up notes, live database mode only (#119). What a person types lives in a draft for that exact shipment,
 // in this page's memory only: notes can hold customer details, so they never go to browser storage. The server
 // numbers each change (case_revision) and refuses a save that was not based on the newest one.
-const drafts=new Map(), savedCases=new Map();  // savedCases: the newest version the server has confirmed
+const drafts=new Map(), savedCases=new Map();  // savedCases: the newest saved version read from the server, per shipment
 let openCase=null;  // the draft in the open window
 const caseKey=r=>JSON.stringify([r.client_id,r.carrier,r.tracking_number,r.id]);
 const sameCase=(a,b)=>a.status===b.status&&a.notes===b.notes;
@@ -647,34 +650,42 @@ const caseOf=r=>({status:r.case_status||"open",notes:lines(r.notes),revision:r.c
 // The server's own words about this very shipment, or null. Anything else is not an answer to this save.
 function readCase(c,d){
   return c && c.id===d.id && c.client_id===d.client && typeof c.case_status==="string" && Object.hasOwn(caseNames,c.case_status)
-    && typeof c.notes==="string" && goodRevision(c.case_revision) && timeOk(c.reviewed_at)?caseOf(c):null;
+    && typeof c.notes==="string" && goodRevision(c.case_revision) && (realTime(c.reviewed_at)||c.case_revision===0&&c.reviewed_at==null)?caseOf(c):null;  // each change is dated
 }
+// Untouched: nothing was typed or saved here since this version was shown, so a newer one may take its place.
+// Text typed back to where it started is still the person's own choice.
 function openDraft(r){
   const key=caseKey(r), old=drafts.get(key);
-  if(old&&(old.saving||old.conflict||!sameCase(old,old.base)))return old;
-  const base=caseOf(r), d={key,id:r.id,client:r.client_id,order:r.order_number||"Unlinked order",status:base.status,notes:base.notes,base,conflict:null,saving:false,unsure:false,message:""};
+  if(old?.touched)return old;
+  const base=caseOf(r), d={key,id:r.id,client:r.client_id,order:r.order_number||"Unlinked order",status:base.status,notes:base.notes,base,conflict:null,saving:false,touched:false,edits:0,unsure:false,message:""};
   drafts.set(key,d);return d;
 }
 function fillCase(d){$("case-status").value=d.status;$("case-notes").value=d.notes}
-// An answer read before a save finished must not bring the older note back.
-function keepNewest(data){
-  if(data.mode==="live")for(const r of data.shipments){
-    const c=r&&savedCases.get(caseKey(r)), has=r?.case_revision===undefined?0:r?.case_revision;
-    if(c&&goodRevision(has)&&has<c.revision)Object.assign(r,{case_status:c.status,notes:c.notes,case_revision:c.revision,reviewed_at:c.at});
-  }
+// Remembers a saved version if it is newer. False: it contradicts what was already read under the same number.
+function learnCase(key,c){
+  const known=savedCases.get(key);
+  if(known&&known.revision===c.revision)return sameCase(known,c);
+  if(!known||known.revision<c.revision){savedCases.set(key,c);newestCase.changes++}
+  return true;
 }
-function confirmCase(d,c){
-  if(!(savedCases.get(d.key)?.revision>=c.revision))savedCases.set(d.key,c);
-  if(state.data){keepNewest(state.data);render()}
+// A row that passed every check, with the newest follow-up read so far; null when it contradicts that one,
+// or when its own status is not one that can be saved.
+function newestCase(r){
+  const now=caseOf(r), known=savedCases.get(caseKey(r));
+  if(!Object.hasOwn(caseNames,now.status))return null;
+  if(!known||known.revision<now.revision)return r;
+  if(known.revision===now.revision)return sameCase(known,now)?r:null;
+  return {...r,case_status:known.status,notes:known.notes,case_revision:known.revision,reviewed_at:known.at};
 }
+newestCase.changes=0;
 const caseRow=d=>state.data?.mode==="live"?coverage("all").rows.find(r=>caseKey(r)===d.key):undefined;
 // Compares a draft with the newest saved version known. Typed text is never replaced; it becomes a conflict instead.
 function syncCase(d){
   if(d.saving)return;
-  const row=caseRow(d), now=row?caseOf(row):savedCases.get(d.key);
+  const now=savedCases.get(d.key);
   if(!now||now.revision<=d.base.revision)return;
   if(sameCase(d,now)){Object.assign(d,{base:now,conflict:null,unsure:false,message:"The saved follow-up matches your text."})}
-  else if(sameCase(d,d.base)&&!d.conflict){
+  else if(!d.touched){
     Object.assign(d,{status:now.status,notes:now.notes,base:now,message:"This follow-up was changed after you opened it. The newest version is shown."});
     if(openCase===d)fillCase(d);
   }else d.conflict=now;
@@ -682,13 +693,13 @@ function syncCase(d){
 function useSaved(d){
   if(d.saving)return;
   const now=d.conflict||d.base;
-  Object.assign(d,{status:now.status,notes:now.notes,base:now,conflict:null,unsure:false,message:""});
+  Object.assign(d,{status:now.status,notes:now.notes,base:now,conflict:null,touched:false,unsure:false,message:""});
   if(openCase===d)fillCase(d);
   syncCase(d);showCase(d);
 }
 function showCase(d){
   if(openCase!==d||!$("detail-dialog").open)return;
-  const c=d.conflict, unsaved=!sameCase(d,d.base), say=text=>`<p class="muted">${esc(text)}</p>`;
+  const c=d.conflict, unsaved=d.unsure||!sameCase(d,d.base), say=text=>`<p class="muted">${esc(text)}</p>`;
   $("case-notice").innerHTML=d.saving?say("Saving… You can keep typing."):(d.message?say(d.message):"")
     +(c?`<div class="setup-note" role="alert"><strong>${d.unsure?"The saved follow-up is not the one you opened. Someone else changed it, or an earlier save of yours did go through.":"Someone else changed this follow-up after you opened it."} Yours is not saved.</strong><p>Saved now: ${esc(nameOf(caseNames,c.status))}${c.at?" · "+esc(date(c.at,true)):""}</p><p class="case-saved">${esc(c.notes)||"(no note)"}</p></div>`:"")
     +(unsaved?say((d.unsure?"":"Not saved yet. ")+"This text is kept only while this page stays open."):"");
@@ -699,23 +710,26 @@ function showCase(d){
 async function saveCase(){
   const d=openCase;if(!d||d.saving)return;
   if(!caseRow(d)){d.message="Not saved: this shipment is not on the current live list. Your text is still here.";showCase(d);return}
-  const sent={status:d.status,notes:d.notes,revision:(d.conflict||d.base).revision};let saved=null;
-  d.saving=true;d.message="";$("toast").hidden=true;showCase(d);
+  const over=d.conflict||d.base, sent={status:d.status,notes:d.notes,revision:over.revision}, edits=d.edits, retry=d.unsure;let saved=null;
+  d.saving=d.touched=true;d.message="";$("toast").hidden=true;showCase(d);
   try{
     const reply=await api(`/api/shipments/${d.id}`,{method:"PATCH",signal:AbortSignal.timeout(45000),body:JSON.stringify({case_status:sent.status,notes:sent.notes,case_revision:sent.revision})});
     const c=reply?.saved===true?readCase(reply,d):null;
-    if(!c||!sameCase(c,sent)||c.revision<sent.revision)throw new Error("Not a confirmation of this save.");
+    // A change always gets a new number; the same number is right only when nothing was changed.
+    if(!c||!sameCase(c,sent)||c.revision<sent.revision||c.revision===sent.revision&&!sameCase(sent,over)||!learnCase(d.key,c))throw new Error("Not a confirmation of this save.");
     saved=c;
   }catch(e){
     const newer=e.status===409?readCase(e.body?.conflict,d):null;
-    if(newer&&newer.revision>sent.revision)confirmCase(d,newer);
+    if(newer&&newer.revision>sent.revision&&learnCase(d.key,newer));
     else if(e.status>=400&&e.status<500)d.message="Not saved: "+e.message;
     else{d.unsure=true;d.message="Not confirmed. Your text is still here. Press Save again."}
   }
   d.saving=false;
-  if(saved){d.base=saved;d.conflict=null;d.unsure=false;confirmCase(d,saved)}
+  if(saved)Object.assign(d,{base:saved,conflict:null,unsure:false,touched:d.edits!==edits});
+  if(state.data)render();
   syncCase(d);showCase(d);
-  if(saved)toast("Follow-up saved.");
+  if(saved)toast(saved.revision===sent.revision?"Nothing to change: the saved follow-up already matches."
+    :retry||sameCase(sent,over)||saved.revision>sent.revision+1?"The saved follow-up matches your text.":"Follow-up saved.");
   else if(openCase!==d)toast(`The follow-up for ${d.order} was not confirmed as saved. Open it to see why.`);
   if(saved&&await load()==="failed"&&!d.saving&&d.base===saved&&sameCase(d,saved)){d.message="Saved, but the page could not update.";showCase(d)}
 }
@@ -785,7 +799,7 @@ function showNothing(){
 }
 // Shows a new answer completely or not at all: if any part of drawing it fails, the last good answer is put back.
 function accept(answer){
-  checkAnswer(answer);keepNewest(answer);
+  checkAnswer(answer);
   const before={...state};  // all of it: also the table page
   try{
     state.data=answer;state.stale=false;
@@ -796,6 +810,7 @@ function accept(answer){
     if(before.data)showAll();
     throw e;
   }
+  if(answer.mode==="live")for(const r of coverage("all").rows)learnCase(caseKey(r),caseOf(r));  // only once it is shown
 }
 async function load(){
   const ticket=load.waiting=++state.refresh;  // a late answer or failure from an older refresh changes nothing
@@ -857,7 +872,7 @@ for(const id of ["setup-button","connection-details"])$(id).addEventListener("cl
 document.querySelectorAll(".close-dialog").forEach(el=>el.addEventListener("click",()=>el.closest("dialog").close()));
 $("detail-dialog").addEventListener("close",()=>{
   if(!$("detail-dialog").open){
-    if(openCase&&!openCase.saving&&!openCase.conflict&&sameCase(openCase,openCase.base))drafts.delete(openCase.key);
+    if(openCase&&!openCase.saving&&!openCase.conflict&&!openCase.unsure&&sameCase(openCase,openCase.base))drafts.delete(openCase.key);
     openCase=null;
   }
   state.orderRequest++;const panel=$("order-panel");if(panel)panel.innerHTML=""});  // customer address leaves the page
