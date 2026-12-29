@@ -2021,3 +2021,189 @@ test("#119 a receipt must name every field, and a conflict note must be real tex
   const web = await desk(clone(row)); web.open(row); web.type("mine");
   await web.reply(web.save(), { error: "c", conflict: words(row, "broken \ud800", 1) }, 409); assert.match(web.says(), /Not saved: /);
 });
+
+// ---- #119: earlier versions of a follow-up. Asked for by hand, shown as text, and only ever copied into the note box.
+const DAY = 864e5, stamp = ms => new Date(Date.parse(READ) + ms).toISOString().replace("Z", "000+00:00");
+const oldOne = (case_revision, notes, extra = {}) => ({ case_revision, case_status: "open", notes, written_at: stamp(-5 * DAY), replaced_at: stamp(-DAY), expires_at: stamp(29 * DAY), ...extra });
+const pastOf = (row, versions, extra = {}) => ({ id: row.id, client_id: row.client_id, case_revision: row.case_revision ?? 0, as_of: READ, versions, kept: versions.length,
+  unavailable: (row.case_revision ?? 0) - versions.length, next: null, ...extra });
+async function shelf(row, ...others) {
+  const web = await desk(clone(row), ...others.map(clone)), cell = () => web.cells["case-history"];
+  Object.assign(web, { past: () => cell()?.innerHTML ?? "", asks: () => web.requests.filter(r => r.url.includes("follow-up-history")),
+    press(name, value = "") { cell().listeners.click({ target: { closest: q => q === `[data-${name}]` ? { dataset: { [name]: String(value) }, disabled: false } : null } }); return web.asks().at(-1); },
+    canUse: n => new RegExp(`data-use="${n}"(?! disabled)`).test(web.past()) });
+  web.open(row); return web;
+}
+async function listed(row, versions, extra) { const web = await shelf(row); await web.reply(web.press("past"), pastOf(row, versions, extra)); return web; }
+
+test("#119 earlier versions are read only when asked, and shown as text", async () => {
+  const row = noted("a", "now", 2), web = await shelf(row);
+  assert.strictEqual(web.asks().length, 0); assert.match(web.past(), /Earlier versions/);
+  const ask = web.press("past");
+  assert.deepStrictEqual([ask.url, ask.options?.method, ask.options.signal.ms], [`/api/shipments/${row.id}/follow-up-history`, undefined, 45000]);
+  web.press("past"); assert.strictEqual(web.asks().length, 1, "one question at a time");
+  await web.reply(ask, pastOf(row, [oldOne(1, "<img src=x> & two"), oldOne(0, "", { case_status: null, notes: null, written_at: null })]));
+  assert.match(web.past(), /&lt;img src=x&gt; &amp; two/); assert.doesNotMatch(web.past(), /<img/);
+  assert.match(web.past(), /not recorded/); assert.doesNotMatch(web.past(), /No earlier versions|not available/);
+  assert.ok(web.canUse(1)); assert.ok(!web.past().includes('data-use="0"'), "nothing recorded, nothing to use");
+  assert.strictEqual(web.sent().length, 0); assert.strictEqual(web.note(), "now");
+  web.press("past"); assert.doesNotMatch(web.past(), /two/); assert.strictEqual(web.asks().length, 1, "pressing again hides them");
+  for (const mode of ["demo", "ssk"]) assert.doesNotMatch(web.run(`state.data.mode="${mode}";details(${row.id});$("detail-content").innerHTML`), /case-history/);
+});
+
+test("#119 an empty list, a gap and an error are three different answers", async () => {
+  const first = noted("a", "now", undefined), row = noted("a", "now", 3);
+  assert.match((await listed(first, [])).past(), /No earlier versions/);
+  const none = (await listed(row, [])).past(); assert.match(none, /3 earlier versions are not available/); assert.doesNotMatch(none, /No earlier versions/);
+  assert.match((await listed(row, [oldOne(2, "x"), oldOne(0, "y")])).past(), /1 earlier version is not available/);
+  for (const [answer, status] of [[new Error("offline")], [{ error: "x" }, 503], [{ error: "x" }, 404], ["text"], [null]]) {
+    const web = await shelf(row); await web.reply(web.press("past"), answer, status);
+    assert.match(web.past(), /could not be shown/); assert.doesNotMatch(web.past(), /No earlier versions|not available/);
+    await web.reply(web.press("past"), pastOf(row, [oldOne(2, "found")], { unavailable: 2 })); assert.match(web.past(), /found/);
+  }
+});
+
+test("#119 an answer that is damaged, contradictory or about something else shows nothing", async () => {
+  const row = noted("a", "now", 3), good = () => pastOf(row, [oldOne(2, "SECRET"), oldOne(1, "b"), oldOne(0, "c")]);
+  assert.match((await listed(row, good().versions)).past(), /SECRET/);
+  const first = extra => ({ versions: [{ ...oldOne(2, "SECRET"), ...extra }, ...good().versions.slice(1)] });
+  for (const extra of [{ id: row.id + 1 }, { client_id: "b" }, { case_revision: 4 }, { case_revision: "3" }, { as_of: null }, { as_of: "2026-12-29" }, { versions: null }, { versions: {} }, { kept: 2 }, { kept: 4 }, { kept: "3" }, { kept: 4, unavailable: -1 },
+    { unavailable: 1 }, { unavailable: -1 }, { next: 0 }, { next: "0" }, { next: undefined }, { versions: [oldOne(1, "SECRET"), oldOne(2, "b"), oldOne(0, "c")] }, { versions: [oldOne(2, "SECRET"), oldOne(2, "b"), oldOne(0, "c")] },
+    { versions: [oldOne(3, "SECRET"), oldOne(1, "b"), oldOne(0, "c")] }, { versions: [null, oldOne(1, "SECRET"), oldOne(0, "c")] },
+    ...["case_status", "notes", "written_at"].map(gone => ({ versions: [oldOne(2, "SECRET"), oldOne(1, "b"), oldOne(0, "c", { [gone]: undefined })] })),
+    ...[{ case_revision: -1 }, { case_revision: 2.5 }, { case_status: null }, { case_status: "odd" }, { notes: null }, { notes: 5 }, { written_at: null }, { written_at: "x" }, { replaced_at: null }, { replaced_at: "2026-12-29T24:00:00Z" }, { expires_at: null }, { expires_at: READ }, { expires_at: stamp(-1) },
+      { written_at: stamp(-DAY + 1) }, { replaced_at: stamp(1) }, { written_at: stamp(1), replaced_at: stamp(2) }].map(first)]) {
+    const web = await shelf(row); await web.reply(web.press("past"), { ...good(), ...extra });
+    assert.doesNotMatch(web.past(), /SECRET|data-use/, JSON.stringify(extra)); assert.match(web.past(), /could not be shown|has changed/, JSON.stringify(extra));
+    assert.strictEqual(web.body((web.type("mine"), web.save())).case_revision, 3, "the history never moves what a save is based on");
+  }
+});
+
+test("#119 older pages carry on where the last one ended", async () => {
+  const row = noted("a", "now", 120), list = (from, n) => Array.from({ length: n }, (_, i) => oldOne(from - i, "n" + (from - i) + ";"));
+  const page = (from, n, next) => pastOf(row, list(from, n), { kept: 118, unavailable: 2, next }), start = async () => { const web = await shelf(row); await web.reply(web.press("past"), page(119, 50, 70)); return web; };
+  const web = await start(); assert.match(web.past(), /data-more/); assert.match(web.past(), /2 earlier versions are not available/);
+  let ask = web.press("more"); assert.match(ask.url, /\?before=70$/); web.press("more"); assert.strictEqual(web.asks().length, 2);
+  await web.reply(ask, page(69, 50, 20)); assert.match(web.past(), /n119;/); assert.match(web.past(), /n20;/);
+  ask = web.press("more"); await web.reply(ask, page(19, 18, null)); assert.match(web.past(), /n2;/); assert.doesNotMatch(web.past(), /data-more/);
+  for (const wrong of [page(70, 50, 21), page(69, 49, 21), page(69, 50, null), { ...page(69, 50, 20), kept: 117, unavailable: 3 }, { ...page(69, 50, 20), case_revision: 121, unavailable: 3 }]) {
+    const other = await start(); await other.reply(other.press("more"), wrong); assert.doesNotMatch(other.past(), /n119;|data-use/); assert.match(other.past(), /could not be shown|has changed/);
+  }
+  for (const wrong of [page(119, 50, 71), { ...page(119, 50, 70), kept: 50, unavailable: 70 }, pastOf(row, list(119, 51), { kept: 51, unavailable: 69 })]) {
+    const other = await shelf(row); await other.reply(other.press("past"), wrong); assert.match(other.past(), /could not be shown/); assert.doesNotMatch(other.past(), /n119;/);
+  }
+  web.press("more"); assert.strictEqual(web.asks().length, 3, "there is nothing older");
+  const failed = await start(); await failed.reply(failed.press("more"), new Error("offline")); assert.match(failed.past(), /could not be shown/);
+});
+
+test("#119 a late answer never reaches another window, the same shipment reopened, or a list hidden meanwhile", async () => {
+  const row = noted("a", "now", 1), other = noted("b", "theirs", 1), answer = pastOf(row, [oldOne(0, "SECRET")]);
+  for (const move of [web => web.close(), web => web.open(row), web => { web.close(); web.open(row); }, web => web.open(other), web => { web.close(); web.open(other); }]) {
+    const web = await shelf(row, other), ask = web.press("past"); move(web); await web.reply(ask, answer); assert.doesNotMatch(web.past(), /SECRET/);
+  }
+  let web = await shelf(row, other); const early = web.press("past"); web.close(); web.open(row); const late = web.press("past");
+  await web.reply(late, pastOf(row, [oldOne(0, "new answer")])); await web.reply(early, answer); assert.match(web.past(), /new answer/); assert.doesNotMatch(web.past(), /SECRET/);
+  const slow = await shelf(row), first = slow.press("past"); slow.close(); slow.open(row); await slow.reply(slow.press("past"), answer); await slow.reply(first, new Error("late")); assert.match(slow.past(), /SECRET/, "an old failure does not hide a newer list");
+  web.close(); assert.doesNotMatch(web.past(), /new answer/); assert.strictEqual(web.run("past"), null, "nothing old stays in memory");
+  for (const gone of [[clone(other)], [clone(other), { ...clone(row), case_revision: null }]]) {  // no longer listed, or damaged
+    web = await shelf(row, other); await web.reply(web.press("past"), answer); assert.match(web.past(), /SECRET/);
+    await web.refresh(liveWith(gone)); assert.doesNotMatch(web.past(), /SECRET/);
+  }
+  web = await shelf(row, other); await web.reply(web.press("past"), answer); await web.refresh({ ...liveWith([]), mode: "demo" }); assert.doesNotMatch(web.past(), /SECRET/);
+});
+
+const using = async (row, versions, before = () => {}) => { const web = await listed(row, versions); await before(web); return { web, check: web.press("use", versions[0].case_revision) }; };
+test("#119 use this text copies only the words, after asking the server again, and saves nothing", async () => {
+  const row = noted("a", "now", 2, { case_status: "investigating" }), versions = [oldOne(1, "one\r\ntwo", { case_status: "carrier_contacted" }), oldOne(0, "zero")];
+  const { web, check } = await using(row, versions);
+  assert.match(check.url, /\?before=2$/); assert.strictEqual(web.note(), "now", "not before the server confirms it");
+  await web.reply(check, pastOf(row, versions));
+  assert.deepStrictEqual([web.note(), web.status(), web.sent().length], ["one\ntwo", "investigating", 0]);
+  assert.doesNotMatch(web.says(), /Someone else|Saved now/);
+  await web.refresh(liveWith([clone(row)])); assert.strictEqual(web.note(), "one\ntwo");
+  assert.match(web.says(), /Not saved yet/); assert.ok(!web.canUse(1) && !web.canUse(0), "off while there is unsaved text");
+  const sent = web.save(); assert.deepStrictEqual(web.body(sent), { case_status: "investigating", notes: "one\ntwo", case_revision: 2 });
+  await web.reply(sent, { error: "c", conflict: words(row, "someone else", 3) }, 409);
+  assert.match(web.says(), /someone else/); assert.strictEqual(web.note(), "one\ntwo");
+  const same = await using(row, versions); await same.web.reply(same.check, pastOf(row, versions));
+  await same.web.refresh(liveWith([{ ...clone(row), ...words(row, "theirs", 3) }])); assert.strictEqual(same.web.note(), "one\ntwo", "a copied text counts as the person's own"); assert.match(same.web.says(), /theirs/);
+});
+
+test("#119 use this text is off while anything is unsaved, saving, unsure or in conflict", async () => {
+  const row = noted("a", "now", 2), versions = [oldOne(1, "old"), oldOne(0, "zero")];
+  for (const make of [web => web.type("typed"), web => web.type("now", "investigating"), web => { web.type("typed"); web.save(); }, async web => { web.type("typed"); await web.reply(web.save(), new Error("lost")); },
+    web => { web.type("typed"); web.type("now"); web.save(); }, async web => { web.type("typed"); await web.reply(web.save(), new Error("lost")); web.type("now"); },
+    async web => { web.type("typed"); await web.reply(web.save(), { error: "c", conflict: words(row, "theirs", 3) }, 409); web.type("now"); },
+    async web => { web.type("typed"); await web.reply(web.save(), { error: "c", conflict: words(row, "theirs", 3) }, 409); }]) {
+    const web = await listed(row, versions); await make(web); const n = web.asks().length, text = web.note();
+    assert.ok(!web.canUse(1)); web.press("use", 1); assert.deepStrictEqual([web.asks().length, web.note()], [n, text]);
+  }
+  const web = await listed(row, versions); web.type("typed"); web.type("now"); assert.ok(web.canUse(1), "typed back to the saved text: nothing is unsaved");
+  web.press("use", 1); web.press("use", 1); web.press("past"); assert.strictEqual(web.asks().length, 2, "one check at a time");
+  const bare = await listed(row, [oldOne(1, "old"), oldOne(0, "", { case_status: null, notes: null, written_at: null })]); bare.press("use", 0); assert.strictEqual(bare.asks().length, 1);
+});
+
+test("#119 what was typed, saved, closed, deleted or expired during the check wins", async () => {
+  const row = noted("a", "now", 2), versions = [oldOne(1, "old"), oldOne(0, "zero")];
+  for (const typed of ["typed", "now"]) {
+    const { web, check } = await using(row, versions); web.type("typed"); web.type(typed); await web.reply(check, pastOf(row, versions));
+    assert.strictEqual(web.note(), typed); assert.match(web.past(), /Nothing was copied/);
+  }
+  for (const [answer, status] of [[pastOf(row, [oldOne(0, "zero")])], [pastOf(row, [])], [pastOf(row, [oldOne(1, "other"), oldOne(0, "zero")])], [pastOf(row, [oldOne(1, "old", { case_status: "investigating" }), oldOne(0, "zero")])],
+    [pastOf(row, [oldOne(1, "old", { written_at: stamp(-DAY + 1) }), oldOne(0, "zero")])], [pastOf(row, [oldOne(1, "old", { replaced_at: stamp(1) }), oldOne(0, "zero")])],
+    [pastOf({ ...row, case_revision: 3 }, versions)], [new Error("offline")], [{ error: "x" }, 503], [{}]]) {
+    const { web, check } = await using(row, versions); await web.reply(check, answer, status);
+    assert.strictEqual(web.note(), "now", JSON.stringify(answer)); assert.ok(!web.canUse(1)); assert.match(web.past(), /could not be shown|has changed|no longer available/);
+    assert.strictEqual(web.body((web.type("mine"), web.save())).case_revision, 2);
+  }
+  const { web, check } = await using(row, versions); web.close(); web.open(row); await web.reply(check, pastOf(row, versions)); assert.strictEqual(web.note(), "now");
+  const saving = await using(row, versions); saving.web.save(); await saving.web.reply(saving.check, pastOf(row, versions)); assert.strictEqual(saving.web.note(), "now"); assert.match(saving.web.past(), /Nothing was copied/);
+  const slow = await using(row, [oldOne(1, "old", { expires_at: stamp(60000) }), oldOne(0, "zero")]); slow.web.run("past.at.wall-=61000");
+  await slow.web.reply(slow.check, pastOf(row, versions)); assert.strictEqual(slow.web.note(), "now"); assert.match(slow.web.past(), /no longer available/);
+});
+
+test("#119 the newest expiry the server gave counts at the moment of copying", async () => {
+  const row = noted("a", "now", 2), versions = [oldOne(1, "old"), oldOne(0, "zero")];
+  const shorter = pastOf(row, [oldOne(1, "old", { expires_at: stamp(5000) }), oldOne(0, "zero", { expires_at: stamp(5000) })]);
+  for (const answer of [shorter, pastOf(row, versions, { as_of: stamp(29 * DAY - 5000) })]) for (const clock of ["wall", "steady"]) {
+    const late = await using(row, versions); late.web.run(`past.at.${clock}-=6000`); await late.web.reply(late.check, answer);
+    assert.strictEqual(late.web.note(), "now", "it expired on the way"); assert.doesNotMatch(late.web.past(), /old|zero|data-use/); assert.match(late.web.past(), /no longer available/);
+    const { web, check } = await using(row, versions); await web.reply(check, answer);
+    assert.strictEqual(web.note(), "old", "still in time"); web.type("now");
+    web.run(`past.at.${clock}-=6000;expirePast()`); assert.doesNotMatch(web.past(), /data-use/, "every version keeps its newest, shorter time"); assert.match(web.past(), /2 earlier versions are not available/);
+  }
+  const longer = pastOf(row, versions), early = await listed(row, shorter.versions), check = early.press("use", 1);
+  early.run("past.at.wall-=6000"); await early.reply(check, longer); assert.strictEqual(early.note(), "now", "a later answer never extends an earlier limit");
+});
+
+test("#119 a list is dropped when the follow-up it belongs to moves on", async () => {
+  const row = noted("a", "now", 1), web = await listed(row, [oldOne(0, "SECRET")]);
+  await web.refresh(liveWith([{ ...clone(row), ...words(row, "theirs", 2) }])); assert.strictEqual(web.note(), "theirs"); assert.doesNotMatch(web.past(), /SECRET/);
+  const mine = await listed(row, [oldOne(0, "SECRET")]); mine.type("new"); await mine.reply(mine.save(), { saved: true, changed: true, ...words(row, "new", 2) }); assert.doesNotMatch(mine.past(), /SECRET/);
+  const late = await shelf(row), ask = late.press("past"); await late.refresh(liveWith([{ ...clone(row), ...words(row, "theirs", 2) }])); await late.reply(ask, pastOf(row, [oldOne(0, "SECRET")])); assert.doesNotMatch(late.past(), /SECRET/);
+});
+
+test("#119 an expired version leaves an open window, by the server's times, also after a sleep", async () => {
+  const row = noted("a", "now", 2), versions = [oldOne(1, "later"), oldOne(0, "SOON", { expires_at: stamp(60000) })];
+  for (const clock of ["wall", "steady"]) {
+    const web = await listed(row, versions), timer = web.timers.filter(t => t.fn.name === "expirePast").at(-1);
+    assert.ok(timer.ms > 0 && timer.ms <= 60000, String(timer.ms));
+    timer.fn(); assert.match(web.past(), /SOON/, "not early");
+    web.run(`past.at.${clock}-=61000;expirePast()`); assert.doesNotMatch(web.past(), /SOON/); assert.match(web.past(), /later/); assert.match(web.past(), /1 earlier version is not available/);
+    web.press("use", 0); assert.strictEqual(web.asks().length, 1);
+  }
+  const far = await listed(row, [oldOne(1, "x", { expires_at: stamp(3000 * DAY) }), oldOne(0, "y", { expires_at: stamp(3000 * DAY) })]);
+  assert.ok(far.timers.filter(t => t.fn.name === "expirePast").at(-1).ms <= 2 ** 31 - 1, "a longer wait would fire at once");
+  const source = fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8");
+  for (const event of ["visibilitychange", "pageshow"]) assert.match(source, new RegExp(`addEventListener\\("${event}",expirePast\\)`));
+});
+
+test("#119 a refusal that surely saved nothing is not called unconfirmed", async () => {
+  const row = noted("a", "old", 1);
+  for (const [body, says] of [[{ error: "Saving is off.", saved: false }, /Not saved: Saving is off\./], [{ error: "x" }, /Not confirmed/], [{ error: "x", saved: "false" }, /Not confirmed/]]) {
+    const web = await desk(clone(row)); web.open(row); web.type("mine"); await web.reply(web.save(), body, 503); assert.match(web.says(), says); assert.strictEqual(web.note(), "mine");
+  }
+  const web = await desk(clone(row)); web.open(row); web.type("mine"); await web.reply(web.save(), new Error("lost"));
+  await web.reply(web.save(), { error: "Saving is off.", saved: false }, 503);
+  assert.match(web.says(), /This attempt was not saved: Saving is off\. An earlier one may have been\./, "it says nothing about the save whose answer was lost");
+});

@@ -604,8 +604,8 @@ function trackingUrl(row){
 function details(id){
   const r=coverage().rows.find(r=>r.id===id);if(!r)return;state.selected=id;
   const link=trackingUrl(r), demo=state.data.mode!=="live", draft=demo?null:openDraft(r), ssk=state.data.mode==="ssk";
-  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div id="case-notice" role="status"></div><div class="dialog-actions"><button id="case-discard" class="button secondary" hidden>Use the saved version</button><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>`;
-  openCase=draft;
+  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div id="case-notice" role="status"></div><div class="dialog-actions"><button id="case-discard" class="button secondary" hidden>Use the saved version</button><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>${demo?"":'<div id="case-history"></div>'}`;
+  openCase=draft;closePast();
   if(draft){
     fillCase(draft);
     const typed=()=>{
@@ -614,6 +614,10 @@ function details(id){
     };
     $("case-notes").addEventListener("input",typed);$("case-status").addEventListener("change",typed);
     $("save-case").addEventListener("click",saveCase);$("case-discard").addEventListener("click",()=>useSaved(draft));
+    $("case-history").addEventListener("click",e=>{
+      const hit=name=>e.target.closest(`[data-${name}]`);
+      if(hit("past"))loadPast(false);else if(hit("more"))loadPast(true);else if(hit("use"))usePast(Number(hit("use").dataset.use));
+    });
   }
   if(ssk&&Array.isArray(state.data.shopify_orders)&&state.data.shopify_orders.includes(r.client_id)&&r.ssk_id){
     $("detail-content").insertAdjacentHTML("beforeend",`<h3 class="detail-section-title">Shopify order</h3><div id="order-panel"><p class="muted">Read-only. The shipping address is shown here only and is never saved.</p><button class="button secondary" id="order-load">Show Shopify order and address</button></div>`);
@@ -716,6 +720,7 @@ function showCase(d){
     +(unsaved?say((d.unsure?"":"Not saved yet. ")+"This text is kept only while this page stays open."):"");
   $("save-case").textContent=c?"Replace with my version":"Save follow-up";$("save-case").disabled=d.saving;
   $("case-discard").hidden=d.saving||!unsaved&&!c;
+  showPast();
 }
 // Everything after the wait uses this draft, never whichever shipment is open by then.
 async function saveCase(){
@@ -735,7 +740,7 @@ async function saveCase(){
   }catch(e){
     const newer=e.status===409?readCase(e.body?.conflict,d):null;
     if(newer&&newer.revision>sent.revision&&learnCase(d.key,newer));
-    else if(e.status>=400&&e.status<500)d.message="Not saved: "+e.message;
+    else if(e.status>=400&&e.status<500||e.body?.saved===false)d.message=d.unsure?`This attempt was not saved: ${e.message} An earlier one may have been.`:"Not saved: "+e.message;
     else{d.unsure=true;d.message="Not confirmed. Your text is still here. Press Save again."}
   }
   d.saving=false;
@@ -745,6 +750,98 @@ async function saveCase(){
   if(saved)toast(changed?"Follow-up saved.":saved.revision===sent.revision?"Nothing to change: the saved follow-up already matches.":"The saved follow-up matches your text.");
   else if(openCase!==d)toast(`The follow-up for ${d.order} was not confirmed as saved. Open it to see why.`);
   if(saved&&await load()==="failed"&&!d.saving&&d.base===saved&&sameCase(d,saved)){d.message=(changed?"Saved":"The saved follow-up matches your text")+", but the page could not update.";showCase(d)}
+}
+// ---- Earlier versions of the open follow-up (#119): read only when asked, held only while that window shows them,
+// and never used to decide what a save is based on. "Use this text" copies the words into the box; saving stays a
+// person's own act. Each list is its own object, so an answer to an older question finds that its list is gone.
+let past=null;
+const UNSHOWN="The earlier versions could not be shown. Try again.";
+const pastTime=p=>Math.max(Date.now()-p.at.wall,performance.now()-p.at.steady);  // either clock may stop or be set back
+const untouched=d=>!!caseRow(d)&&!d.saving&&!d.unsure&&!d.conflict&&sameCase(d,d.base);
+// The server's list for this very shipment, or null. Every part must agree with the others, or none of it is shown.
+function readPast(a,d,before){
+  const list=a?.versions;
+  if(!Array.isArray(list)||list.length>50||a.id!==d.id||a.client_id!==d.client||![a.case_revision,a.kept,a.unavailable].every(goodRevision)
+    ||a.kept+a.unavailable!==a.case_revision||a.kept<list.length||!reviewTime(a.as_of))return null;
+  let below=Math.min(a.case_revision,before??Infinity);const versions=[], given=v=>v===null?undefined:v;  // null: never recorded
+  for(const v of list){
+    if(!v||[v.case_status,v.notes,v.written_at].includes(undefined)||!goodRevision(v.case_revision)||v.case_revision>=below
+      ||!goodCase({case_revision:v.case_revision,case_status:given(v.case_status),notes:given(v.notes),reviewed_at:v.written_at})
+      ||!reviewTime(v.replaced_at)||!reviewTime(v.expires_at))return null;
+    const [replaced,asOf,expires]=[v.replaced_at,a.as_of,v.expires_at].map(t=>Date.parse(t)), left=expires-asOf;
+    if(v.written_at!==null&&Date.parse(v.written_at)>replaced||replaced>asOf||left<=0)return null;  // saved, replaced, read, expired: in that order
+    below=v.case_revision;
+    versions.push({revision:below,status:v.case_status,notes:v.notes===null?null:lines(v.notes),written:v.written_at,replaced:v.replaced_at,left});
+  }
+  if(a.next!==null&&(a.next!==below||list.length!==50))return null;
+  return {revision:a.case_revision,kept:a.kept,unavailable:a.unavailable,next:a.next,versions};
+}
+// Null for any failure. How long each version may stay is counted from before the question was sent.
+async function askPast(p,before){
+  const from=pastTime(p);
+  try{
+    const a=readPast(await api(`/api/shipments/${p.d.id}/follow-up-history${before===undefined?"":"?before="+before}`,{signal:AbortSignal.timeout(45000)}),p.d,before);
+    a?.versions.forEach(v=>{v.until=from+v.left});return a;
+  }catch{return null}
+}
+function closePast(){past=null;clearTimeout(expirePast.timer);showPast()}
+function failPast(note){Object.assign(past,{loaded:false,list:[],next:null,note});showPast()}
+async function loadPast(more){
+  const d=openCase;if(!d||!caseRow(d)||past?.busy||more&&past?.next==null)return;
+  if(!more){if(past?.loaded){closePast();return}past={d,at:{wall:Date.now(),steady:performance.now()},list:[],count:0,loaded:false,next:null}}
+  const p=past;Object.assign(p,{busy:true,note:"Reading earlier versions…"});showPast();
+  const a=await askPast(p,more?p.next:undefined);
+  if(past!==p)return;
+  p.busy=false;
+  if(!a)return failPast(UNSHOWN);
+  if(a.revision!==d.base.revision)return failPast("The saved follow-up has changed since this page read it. Refresh the page, then open the earlier versions again.");
+  if(more&&a.kept!==p.kept)return failPast("The list of earlier versions has changed. Open it again.");
+  const count=p.count+a.versions.length;
+  if(a.next===null?count!==a.kept:count>=a.kept)return failPast(UNSHOWN);
+  Object.assign(p,{loaded:true,note:"",revision:a.revision,kept:a.kept,unavailable:a.unavailable,next:a.next,count,list:[...p.list,...a.versions]});
+  expirePast();showPast();
+}
+async function usePast(revision){
+  const p=past, d=openCase, v=p?.list.find(v=>v.revision===revision);
+  if(!v||v.notes===null||p.busy||p.d!==d||!untouched(d))return;
+  const edits=d.edits;Object.assign(p,{busy:true,note:"Checking that this version is still kept…"});showPast();
+  const a=await askPast(p,revision+1);
+  if(past!==p)return;
+  p.busy=false;
+  // This answer's own expiry counts from now on too, never to a later time, and is applied right before the copy.
+  a?.versions.forEach(n=>{const old=p.list.find(o=>o.revision===n.revision);if(old)old.until=Math.min(old.until,n.until)});
+  expirePast();
+  const now=a?.versions[0];
+  if(!a)return failPast(UNSHOWN);
+  if(a.revision!==p.revision)return failPast("The saved follow-up has changed since this page read it. Refresh the page, then open the earlier versions again.");
+  if(!p.list.includes(v)||now?.revision!==revision||now.status!==v.status||now.notes!==v.notes)return failPast("That version is no longer available. Open the earlier versions again.");
+  if(!untouched(d)||d.edits!==edits){p.note="You changed the follow-up meanwhile. Nothing was copied.";showPast();return}
+  p.note="";
+  Object.assign(d,{notes:v.notes,touched:true,edits:d.edits+1,message:"The text of an earlier version was copied into the note. The case status was not changed."});
+  fillCase(d);syncCase(d);showCase(d);
+}
+// Takes away what has expired, also when the page wakes up, and sets the timer for the next one.
+function expirePast(){
+  clearTimeout(expirePast.timer);
+  const p=past;if(!p?.loaded||!p.list.length)return;
+  const time=pastTime(p), list=p.list.filter(v=>v.until>time), gone=p.list.length-list.length;
+  if(gone){Object.assign(p,{list,count:p.count-gone,kept:p.kept-gone,unavailable:p.unavailable+gone});showPast()}
+  if(list.length)expirePast.timer=setTimeout(expirePast,Math.min(Math.max(1,Math.ceil(Math.min(...list.map(v=>v.until))-time)),2**31-1));
+}
+function showPast(){
+  const cell=$("case-history"), d=openCase;if(!cell)return;
+  if(past&&(past.d!==d||!caseRow(d)||past.loaded&&past.revision!==d.base.revision))past=null;
+  const p=past, off=d&&untouched(d)&&!p?.busy?"":" disabled", say=text=>`<p class="muted">${esc(text)}</p>`;
+  const html=!d?"":`<button type="button" class="button secondary" data-past="1"${caseRow(d)&&!p?.busy?"":" disabled"}>${p?.loaded?"Hide earlier versions":"Earlier versions"}</button>`
+    +(p?.note?`<div role="status">${say(p.note)}</div>`:"")
+    +(!p?.loaded?"":(p.list.length?`<ul class="timeline case-past">${p.list.map(v=>`<li><strong>${v.status===null?"Status not recorded":esc(nameOf(caseNames,v.status))}</strong><small>${v.written?`Saved ${esc(date(v.written,true))} · `:""}Replaced ${esc(date(v.replaced,true))}</small><p class="case-saved">${v.notes===null?"(note not recorded)":esc(v.notes)||"(no note)"}</p>${v.notes===null?"":`<button type="button" class="button secondary" data-use="${v.revision}"${off}>Use this text</button>`}</li>`).join("")}</ul>`:"")
+      +(p.next!==null?`<button type="button" class="button secondary" data-more="1"${p.busy?" disabled":""}>Show older versions</button>`:"")
+      +(p.unavailable?say(`${p.unavailable.toLocaleString()} earlier version${p.unavailable===1?" is":"s are"} not available: no longer kept, or never recorded.`):p.kept?"":say("No earlier versions."))
+      +(p.list.length&&!untouched(d)?say("To use an earlier text, first save your own or go back to the saved version."):""));
+  if(cell.shown===html)return;  // typing must not rebuild the list
+  const held=cell.contains?.(document.activeElement);
+  cell.shown=html;cell.innerHTML=html;
+  if(held)cell.querySelector("button:not(:disabled)")?.focus();
 }
 // Why the export is off, or "" when it is on. The export itself checks this too, not only the button.
 function exportBlocked(view){
@@ -886,7 +983,7 @@ document.querySelectorAll(".close-dialog").forEach(el=>el.addEventListener("clic
 $("detail-dialog").addEventListener("close",()=>{
   if(!$("detail-dialog").open){
     if(openCase&&!openCase.saving&&!openCase.conflict&&!openCase.unsure&&sameCase(openCase,openCase.base))drafts.delete(openCase.key);
-    openCase=null;
+    openCase=null;closePast();
   }
   state.orderRequest++;const panel=$("order-panel");if(panel)panel.innerHTML=""});  // customer address leaves the page
 $("export-button").addEventListener("click",exportQueue);
@@ -898,6 +995,7 @@ $("daily-date").value=yesterday;$("daily-date").max=today;$("compare-date").max=
 $("daily-check").addEventListener("click",()=>{if($("daily-date").value)checkDaily($("daily-date").value)});
 $("daily-export").addEventListener("click",exportDaily);
 document.addEventListener("visibilitychange",checkResults);addEventListener("focus",checkResults);addEventListener("pageshow",checkResults);
+document.addEventListener("visibilitychange",expirePast);addEventListener("pageshow",expirePast);
 $("stock-start").addEventListener("click",()=>runStock());
 $("compare-start").addEventListener("click",()=>{if($("compare-date").value)runCompare($("compare-date").value)});
 $("daily-update-button").addEventListener("click",openDailyUpdate);

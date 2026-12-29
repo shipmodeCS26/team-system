@@ -122,9 +122,12 @@ Tests: `python -B -m unittest -v test_tracking test_inventory test_ledger test_m
 5. Test with synthetic data end-to-end before loading client records. PostgreSQL
    transaction paths require integration testing against the chosen database.
 
-6. Before any real follow-up note is saved: a recoverable history of replaced notes
-   with an approved retention and access policy (#119), and a passing "Follow-up save
-   test" on the exact version in use. Neither is a reason to skip the steps above.
+6. Before any real follow-up note is saved (#119): Gly's decisions on how long replaced
+   follow-ups are kept, who may see them, whether "what and when, but not who" is
+   enough, who may order a deletion, and how long current notes and backups are kept;
+   then `init-db`, `FOLLOW_UP_HISTORY_DAYS`, a daily `prune-follow-up-history`, and a
+   passing "Follow-up save test" on the exact version in use. Building this decided
+   none of them. It is no reason to skip the steps above.
 
 ### Follow-up notes when two people work at once (#119)
 
@@ -141,12 +144,38 @@ as damaged, and both sides are tested on it. A review time counts only in the
 form the server writes: a real UTC date and time with seconds, six decimals or
 none, ending in `+00:00` or `Z`.
 
+### Earlier versions of a follow-up (#119)
+
+A save that changes a follow-up first copies the replaced version to the table
+`follow_up_history`, in the same transaction: both are stored, or neither is. Such a
+save is refused while `FOLLOW_UP_HISTORY_DAYS` (a whole number from 1 to 3650, with no
+default) is not set, or while the table is missing. It is also refused when the
+stored record names another client, carrier or tracking number than its own row, or is
+dated later than now. "Earlier versions" in the
+follow-up window reads them on request. "Use this text" copies the words into the
+note box; the person still has to press Save. Versions that expired, were deleted or
+were never recorded are counted as not available. The app cannot say who made a
+change, and anyone with direct access to the database can alter the history.
+
+- `flask --app app prune-follow-up-history` counts the versions replaced that many
+  days ago or earlier; with `--confirm` it deletes them. Nothing runs it by itself.
+- `flask --app app delete-follow-up-history <shipment ID>` does the same for one
+  shipment's whole history. It does not touch the current note or any backup, so it
+  is not a full erasure of someone's details: clearing the current note first makes
+  another history row, and a save made afterwards adds one again. Real removals need
+  their own approved steps.
+
+To undo this change, turn live writes off first. Keep the table; older code ignores
+it, but would replace follow-ups without keeping them.
+
+### Unsaved follow-up text
+
 Unsaved text is kept for each shipment in the open page only, never in browser
 storage, and is lost when the page is reloaded or closed. The page cannot say
 who made a change, because everyone shares one sign-in. To undo this change,
 first turn live writes off: the older code would replace notes silently again.
 
-`test_follow_up_db.py` proves the row lock on a real PostgreSQL. It runs in the
+`test_follow_up_db.py` proves the row lock and the history on a real PostgreSQL. It runs in the
 "Follow-up save test" workflow, on a throwaway database with invented rows, and
 is skipped elsewhere.
 
