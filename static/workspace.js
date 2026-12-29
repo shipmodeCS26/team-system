@@ -59,7 +59,7 @@ function usableRow(r,at){
   return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier)
     && r.never_scanned===!r.last_movement_at
     && [r.order_number,r.tracking_number,r.carrier_status,r.fulfillment_status,r.case_status,r.notes,r.reason,r.anchor_source,r.tracking_url,r.ssk_id].every(textOk)
-    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at,r.reviewed_at].every(timeOk) && (r.case_revision===undefined||goodRevision(r.case_revision)) && goodEvents(r.events) && goodItems(r.items)
+    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at,r.reviewed_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
     && daysFit(r,at) && r.tier===expectedTier(r);
 }
 // Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
@@ -646,12 +646,18 @@ const drafts=new Map(), savedCases=new Map();  // savedCases: the newest saved v
 let openCase=null;  // the draft in the open window
 const caseKey=r=>JSON.stringify([r.client_id,r.carrier,r.tracking_number,r.id]);
 const sameCase=(a,b)=>a.status===b.status&&a.notes===b.notes;
-const caseOf=r=>({status:r.case_status||"open",notes:lines(r.notes),revision:r.case_revision??0,at:r.reviewed_at});
-// The server's own words about this very shipment, or null. Anything else is not an answer to this save.
-function readCase(c,d){
-  return c && c.id===d.id && c.client_id===d.client && typeof c.case_status==="string" && Object.hasOwn(caseNames,c.case_status)
-    && typeof c.notes==="string" && goodRevision(c.case_revision) && (realTime(c.reviewed_at)||c.case_revision===0&&c.reviewed_at==null)?caseOf(c):null;  // each change is dated
+const caseOf=r=>({status:r.case_status??"open",notes:lines(r.notes),revision:r.case_revision??0,at:r.reviewed_at});
+// The server's rule for a stored follow-up (app.saved_follow_up); a test runs both on the same list. Only one that was
+// never changed under a revision may lack a status, a note or a review time.
+function goodCase(r){
+  const revision=r.case_revision===undefined?0:r.case_revision, given=v=>v!==undefined||revision===0;
+  return goodRevision(revision) && given(r.case_status) && given(r.notes)
+    && (r.case_status===undefined||typeof r.case_status==="string"&&Object.hasOwn(caseNames,r.case_status))
+    && (r.notes===undefined||typeof r.notes==="string"&&textOk(r.notes)&&!r.notes.includes("\0"))
+    && (realTime(r.reviewed_at)||revision===0&&r.reviewed_at==null);
 }
+// The server's own words about this very shipment, or null. Anything else is not an answer to this save.
+const readCase=(c,d)=>c&&c.id===d.id&&c.client_id===d.client&&[c.case_status,c.notes,c.case_revision].every(v=>v!==undefined)&&goodCase(c)?caseOf(c):null;
 // Untouched: nothing was typed or saved here since this version was shown, so a newer one may take its place.
 // Text typed back to where it started is still the person's own choice.
 function openDraft(r){
@@ -669,10 +675,10 @@ function learnCase(key,c){
   return true;
 }
 // A row that passed every check, with the newest follow-up read so far; null when it contradicts that one,
-// or when its own status is not one that can be saved.
+// or when its own follow-up is damaged.
 function newestCase(r){
+  if(!goodCase(r))return null;
   const now=caseOf(r), known=savedCases.get(caseKey(r));
-  if(!Object.hasOwn(caseNames,now.status))return null;
   if(!known||known.revision<now.revision)return r;
   if(known.revision===now.revision)return sameCase(known,now)?r:null;
   return {...r,case_status:known.status,notes:known.notes,case_revision:known.revision,reviewed_at:known.at};
@@ -710,14 +716,17 @@ function showCase(d){
 async function saveCase(){
   const d=openCase;if(!d||d.saving)return;
   if(!caseRow(d)){d.message="Not saved: this shipment is not on the current live list. Your text is still here.";showCase(d);return}
-  const over=d.conflict||d.base, sent={status:d.status,notes:d.notes,revision:over.revision}, edits=d.edits, retry=d.unsure;let saved=null;
+  const over=d.conflict||d.base, sent={status:d.status,notes:d.notes,revision:over.revision}, edits=d.edits;let saved=null,changed=false;
   d.saving=d.touched=true;d.message="";$("toast").hidden=true;showCase(d);
   try{
     const reply=await api(`/api/shipments/${d.id}`,{method:"PATCH",signal:AbortSignal.timeout(45000),body:JSON.stringify({case_status:sent.status,notes:sent.notes,case_revision:sent.revision})});
     const c=reply?.saved===true?readCase(reply,d):null;
-    // A change always gets a new number; the same number is right only when nothing was changed.
-    if(!c||!sameCase(c,sent)||c.revision<sent.revision||c.revision===sent.revision&&!sameCase(sent,over)||!learnCase(d.key,c))throw new Error("Not a confirmation of this save.");
-    saved=c;
+    // The server says whether this request wrote it. A write gives a change the very next number; without one, the
+    // number is the one that was sent only if nothing was changed, or a later one.
+    const fits=c&&sameCase(c,sent)&&(reply.changed===true?c.revision===sent.revision+1&&!sameCase(sent,over)
+      :reply.changed===false&&(c.revision>sent.revision||c.revision===sent.revision&&sameCase(sent,over)));
+    if(!fits||!learnCase(d.key,c))throw new Error("Not a confirmation of this save.");
+    saved=c;changed=reply.changed;
   }catch(e){
     const newer=e.status===409?readCase(e.body?.conflict,d):null;
     if(newer&&newer.revision>sent.revision&&learnCase(d.key,newer));
@@ -728,10 +737,9 @@ async function saveCase(){
   if(saved)Object.assign(d,{base:saved,conflict:null,unsure:false,touched:d.edits!==edits});
   if(state.data)render();
   syncCase(d);showCase(d);
-  if(saved)toast(saved.revision===sent.revision?"Nothing to change: the saved follow-up already matches."
-    :retry||sameCase(sent,over)||saved.revision>sent.revision+1?"The saved follow-up matches your text.":"Follow-up saved.");
+  if(saved)toast(changed?"Follow-up saved.":saved.revision===sent.revision?"Nothing to change: the saved follow-up already matches.":"The saved follow-up matches your text.");
   else if(openCase!==d)toast(`The follow-up for ${d.order} was not confirmed as saved. Open it to see why.`);
-  if(saved&&await load()==="failed"&&!d.saving&&d.base===saved&&sameCase(d,saved)){d.message="Saved, but the page could not update.";showCase(d)}
+  if(saved&&await load()==="failed"&&!d.saving&&d.base===saved&&sameCase(d,saved)){d.message=(changed?"Saved":"The saved follow-up matches your text")+", but the page could not update.";showCase(d)}
 }
 // Why the export is off, or "" when it is on. The export itself checks this too, not only the button.
 function exportBlocked(view){

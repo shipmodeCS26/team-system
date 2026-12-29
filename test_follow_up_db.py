@@ -37,7 +37,7 @@ class SimultaneousSaveTests(unittest.TestCase):
         with workspace.db() as conn:
             conn.execute("DELETE FROM shipments")
             return conn.execute("INSERT INTO shipments(client_id,carrier,tracking_number,record) VALUES('claritymd','usps','T-1',%s) RETURNING id",
-                                (Jsonb({**ROW, **extra}),)).fetchone()[0]
+                                (Jsonb({**ROW, **({"reviewed_at": "2026-08-01T12:00:00+00:00"} if extra.get("case_revision") else {}), **extra}),)).fetchone()[0]
 
     def stored(self):
         with workspace.db() as conn:
@@ -98,7 +98,7 @@ class SimultaneousSaveTests(unittest.TestCase):
             won = next(r for r in replies if r.status_code == 200).json
             lost = next(r for r in replies if r.status_code == 409).json
             self.assertEqual((won["notes"], won["case_revision"]), ("from A" if replies[0].status_code == 200 else "from B", 1))
-            self.assertEqual(lost["conflict"], {k: v for k, v in won.items() if k != "saved"})
+            self.assertEqual(lost["conflict"], {k: v for k, v in won.items() if k not in ("saved", "changed")})
             self.assertEqual({k: self.stored()[k] for k in ("notes", "case_revision", "case_status", "reviewed_at")},
                              {k: won[k] for k in ("notes", "case_revision", "case_status", "reviewed_at")})
 
@@ -106,6 +106,7 @@ class SimultaneousSaveTests(unittest.TestCase):
         identity = self.add(case_revision=4)
         replies = self.together(identity, *[lambda: self.save(identity, "same", 4)] * 2)
         self.assertEqual([(r.status_code, r.json["case_revision"]) for r in replies], [(200, 5), (200, 5)])
+        self.assertEqual(sorted(r.json["changed"] for r in replies), [False, True], "only the one that wrote says so")
         self.assertEqual(replies[0].json["reviewed_at"], replies[1].json["reviewed_at"])
         self.assertEqual(self.stored()["case_revision"], 5)
 

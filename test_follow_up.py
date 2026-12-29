@@ -1,6 +1,7 @@
 """Saving a follow-up never silently replaces another person's (#119). Invented rows and a stand-in database;
 test_follow_up_db.py proves the row locking on a real PostgreSQL."""
 import copy
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,8 @@ ENV = {"APP_MODE": "live", "DATABASE_URL": "unused", "WORKSPACE_USER": "owner", 
        "SECRET_KEY": "test-key", "SSK_WEBHOOK_SECRET_CLARITYMD": "test-webhook"}
 ROW = {"client_id": "claritymd", "carrier": "usps", "tracking_number": "T-1", "carrier_status": "in_transit",
        "case_status": "open", "notes": "first", "last_movement_at": "2026-08-01T12:00:00+00:00", "events": []}
+
+READ = "2026-12-29T10:00:00+00:00"
 
 
 class Store:
@@ -54,7 +57,8 @@ class FollowUpTests(unittest.TestCase):
             return self.client.patch("/api/shipments/7", json=body, auth=auth, headers={"X-CSRF-Token": "token"} if headers is None else headers)
 
     def store(self, **extra):
-        return Store({**copy.deepcopy(ROW), **extra})
+        """A changed follow-up always has a review time."""
+        return Store({**copy.deepcopy(ROW), **({"reviewed_at": READ} if extra.get("case_revision") else {}), **extra})
 
     BODY = {"case_status": "investigating", "notes": "second", "case_revision": 0}
 
@@ -128,6 +132,36 @@ class FollowUpTests(unittest.TestCase):
         full = self.store(case_revision=2 ** 53 - 1)
         self.assertEqual((self.save(full, {**self.BODY, "case_revision": 2 ** 53 - 1}).status_code, full.writes), (503, 0))
 
+    def test_every_stored_shape_is_usable_or_refused_exactly_as_on_the_page(self):
+        """The page tests read the same list, so the two rules cannot drift apart."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_follow_up_shapes.json"), encoding="utf-8") as file:
+            shapes = json.load(file)
+        base = {k: v for k, v in ROW.items() if k not in ("case_status", "notes")}
+        for fields in shapes["damaged"]:
+            revision = fields.get("case_revision", 0)
+            asked = revision if type(revision) is int and 0 <= revision < 2 ** 53 else 1
+            same = {"case_status": fields.get("case_status", "open"), "notes": fields.get("notes", ""), "case_revision": asked}
+            for body in ({"case_status": "investigating", "notes": "second", "case_revision": asked}, {"case_status": "open", "notes": "x", "case_revision": asked}, same):
+                store = Store({**base, **copy.deepcopy(fields)})
+                reply = self.save(store, body)
+                self.assertIn(reply.status_code, (400, 503) if body is same else (503,), repr(fields))
+                self.assertEqual((store.writes, store.record), (0, {**base, **fields}), repr(fields))
+        for fields in shapes["usable"]:
+            revision = fields.get("case_revision", 0)
+            store = Store({**base, **copy.deepcopy(fields)})
+            reply = self.save(store, {"case_status": fields.get("case_status", "open"), "notes": fields.get("notes", ""), "case_revision": revision})
+            self.assertEqual((reply.status_code, reply.json["changed"], store.writes), (200, False, 0), repr(fields))
+            if revision < 2 ** 53 - 1:
+                reply = self.save(store, {"case_status": "open", "notes": "second", "case_revision": revision})
+                self.assertEqual((reply.status_code, reply.json["changed"], reply.json["case_revision"], store.writes), (200, True, revision + 1, 1), repr(fields))
+
+    def test_the_receipt_says_whether_this_request_wrote_it(self):
+        store = self.store(case_revision=1)
+        body = {**self.BODY, "case_revision": 1}
+        first, second = self.save(store, body).json, self.save(store, body).json
+        self.assertEqual((first.pop("changed"), second.pop("changed"), store.writes), (True, False, 1))
+        self.assertEqual(first, second)
+
     def test_missing_shipment(self):
         self.assertEqual(self.save(Store(None), self.BODY).status_code, 404)
 
@@ -141,7 +175,7 @@ class FollowUpTests(unittest.TestCase):
         self.assertEqual((store.reads, store.writes), ([], 0))
 
     def test_a_carrier_update_or_import_is_not_a_conflict(self):
-        import hashlib, hmac, json
+        import hashlib, hmac
         store = self.store(case_revision=2)
         event = {"id": "e1", "description": "tracker.updated", "mode": "production", "created_at": "2026-08-10T12:00:00Z", "result": {
             "tracking_code": "T-1", "carrier": "USPS", "status": "in_transit", "tracking_details": [

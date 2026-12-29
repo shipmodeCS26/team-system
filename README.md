@@ -134,7 +134,10 @@ record without one counts as 0. A save must name the number it was based on. If
 the follow-up has changed since, the server refuses (409) and the page shows
 the saved version next to the unsaved text. Only "Replace with my version"
 replaces it, and only the version that was shown. Sending the same follow-up
-again is safe: it is confirmed without a second write.
+again is safe: it is confirmed without a second write. The reply says which it
+was (`changed`). A damaged stored follow-up is left out of the page and refused
+by the server, never repaired; `test_follow_up_shapes.json` lists what counts
+as damaged, and both sides are tested on it.
 
 Unsaved text is kept for each shipment in the open page only, never in browser
 storage, and is lost when the page is reloaded or closed. The page cannot say
