@@ -268,19 +268,61 @@ function renderDaily(){
   $("daily-extra").innerHTML=(r.exceptions.length?"":'<div class="eod-card"><strong>No order exceptions</strong><small>Every order matched, apart from any timing below.</small></div>')+r.exceptions.map(list).join("")+r.timing_orders.map(list).join("")+(info.length?`<div class="eod-card"><strong>Notes</strong>${info.map(n=>`<small>${esc(n)}</small>`).join("")}</div>`:"");
   $("daily-export").disabled=false;
 }
+// #16: a finished ShipSidekick result leaves the page at its deadline. The server says how many seconds are left, and
+// they are counted from before the request was sent, so a result can only leave early. One timer waits for the exact
+// deadline; the five-second check catches a computer clock that changes. Timers never hold the result itself.
+function requestStart(){
+  return {wall:Date.now(),steady:performance.now()};
+}
+function resultLimit(seconds,began){
+  return Number.isInteger(seconds)&&seconds>=1&&seconds<=1800?{...began,ms:seconds*1000}:null;
+}
+function timeLeft(limit){
+  if(!limit)return 0;
+  const wall=Date.now()-limit.wall,steady=performance.now()-limit.steady;
+  return wall<0?0:Math.max(0,limit.ms-Math.max(wall,steady));
+}
+function stopExpiry(card){
+  const timers=stopExpiry.timers||(stopExpiry.timers={});
+  if(timers[card]){clearTimeout(timers[card].exact);clearInterval(timers[card].fallback);delete timers[card]}
+  return timers;
+}
+function dropExpired(card){
+  if(state[card]?.state!=="done"||timeLeft(state[card].limit)>0)return;
+  state[card]={state:"expired"};stopExpiry(card);
+}
+function watchExpiry(card,draw){
+  const timers=stopExpiry(card),ticket=state.panelRequests[card];
+  if(state[card]?.state!=="done")return;
+  const due=()=>{if(state.panelRequests[card]===ticket)checkExpiry(card,draw)};
+  timers[card]={exact:setTimeout(due,Math.ceil(timeLeft(state[card].limit))),fallback:setInterval(due,5000)};
+}
+function checkExpiry(card,draw){
+  if(state[card]?.state!=="done")return;
+  if(timeLeft(state[card].limit)>0)watchExpiry(card,draw);else draw();  // drawing drops an expired result first
+}
+function checkResults(){
+  checkExpiry("compare",renderCompare);checkExpiry("stock",renderStock);
+}
+function clearChecks(){
+  // After a client change: also when the Inventory section is not the one shown.
+  stopExpiry("compare");stopExpiry("stock");renderCompare();renderStock();
+}
 // #100: one-day ShipSidekick vs. Daily Sales check. Numbers show only for the two statuses that prove them.
 function renderCompare(){
+  dropExpired("compare");
   const c=state.compare,r=c&&c.state==="done"?c.result:null,one=state.client!=="all",running=c?.state==="running";
   const fmt=n=>n==null?"—":Number(n).toLocaleString();
   const names={EQUAL_ON_THIS_DAY:"Equal on this day",DIFFERENT:"Different",REVIEW:"Needs review",NO_OVERLAP:"Nothing to compare",INCOMPLETE:"Incomplete",UNKNOWN:"Unknown"};
   const proven=!!r&&["EQUAL_ON_THIS_DAY","DIFFERENT"].includes(r.status);
   const empty=(title,text)=>`<tr><td colspan="4" class="empty-cell"><strong>${esc(title)}</strong>${esc(text)}</td></tr>`;
   $("compare-start").disabled=!one||running;
-  $("compare-status").textContent=r?names[r.status]||"Unknown":running?"Comparing…":"Not checked";
+  $("compare-status").textContent=r?names[r.status]||"Unknown":running?"Comparing…":c?.state==="expired"?"Expired":"Not checked";
   $("compare-error").hidden=c?.state!=="failed";$("compare-error").textContent=c?.state==="failed"?c.error:"";
   $("compare-rows").innerHTML=proven?r.units.map(u=>`<tr><td><strong>${esc(u.sku)}</strong></td><td>${fmt(u.sheet)}</td><td>${fmt(u.shipsidekick)}</td><td>${fmt(u.difference)}</td></tr>`).join("")
     :r?empty("No numbers shown",r.reasons.map(x=>`${x.text}${x.count>1?` (${x.count})`:""}`).join(" "))
     :running?empty("Comparing…","ShipSidekick is read slowly on purpose. This can take a few minutes.")
+    :c?.state==="expired"?empty("Expired","This result has expired. Press Compare day to read again.")
     :one?empty("Not checked","Choose a finished day, then Compare day."):empty("Choose one client","The check runs for one client and one day.");
   const read=t=>t?`${date(t.from,true)} to ${date(t.to,true)}`:"not completed",check=name=>esc(r.checks?.[name]||"UNKNOWN");
   $("compare-extra").innerHTML=r?`<div class="eod-card"><strong>${esc(clientName(r.client_id))} · ${esc(r.date)} · Provisional</strong>${proven?`<span>${fmt(r.rows.sheet)} Daily Sales rows · ${fmt(r.rows.shipsidekick)} ShipSidekick shipments</span><small>Only in Daily Sales: ${fmt(r.rows.only_in_sheet)} · only in ShipSidekick: ${fmt(r.rows.only_in_shipsidekick)} · same shipment, other items: ${fmt(r.rows.different_items)}</small>`:""}<small>This compares two records of what was shipped. It is not a stock check and approves no rule.</small><small>Checks: dates ${check("dates")} · complete list ${check("paging")} · record IDs ${check("identity")} · right store ${check("store")}</small><small>Daily Sales read ${esc(read(r.sheet_read))} · ShipSidekick read ${esc(read(r.shipsidekick_read))} · ${fmt(r.requests)} of 60 requests</small><small>SKU rules: ${esc(ruleStatusText(r.rules_status))} · version ${esc(r.rules_version)}</small></div>`:"";
@@ -288,20 +330,21 @@ function renderCompare(){
 async function runCompare(day,wait=ms=>new Promise(r=>setTimeout(r,ms))){
   const client=state.client,path="/api/inventory/sales-parity",ticket=state.panelRequests.compare=(state.panelRequests.compare||0)+1;
   const current=()=>state.panelRequests.compare===ticket&&state.client===client;
-  const show=value=>{if(current()){state.compare=value;renderCompare()}};
+  const show=value=>{if(current()){state.compare=value;renderCompare();watchExpiry("compare",renderCompare)}};
   show({state:"running"});
   try{
-    let answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client,date:day})});
+    let began=requestStart(),answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client,date:day})});
     for(let i=0;i<450&&answer.state==="running";i++){  // longer than the slowest run the server allows
       await wait(3000);
       if(!current())return;
-      answer=await api(`${path}?client_id=${encodeURIComponent(client)}&date=${encodeURIComponent(day)}`);
+      began=requestStart();answer=await api(`${path}?client_id=${encodeURIComponent(client)}&date=${encodeURIComponent(day)}`);
     }
-    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client&&x.date===day);
-    show(mine?answer:{state:"failed",error:"No result is available for this client and day. Wait ten minutes, then try again."});
+    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client&&x.date===day),limit=resultLimit(answer.expires_in,began);
+    show(mine&&limit?{state:"done",result:answer.result,limit}:{state:"failed",error:"No result is available for this client and day. Wait ten minutes, then try again."});
   }catch(error){show({state:"failed",error:error.message})}
 }
 function renderStock(){
+  dropExpired("stock");
   // #16: ShipSidekick's own quantities. Each is separate; an unknown one is a dash, never 0.
   const s=state.stock,r=s&&s.state==="done"?s.result:null,one=state.client!=="all",running=s?.state==="running";
   const fields=[["on_hand","on hand"],["available","available"],["committed","committed"],["reserved","reserved"],["damaged","damaged"],["safety_stock","safety stock"],["quality_control","quality control"],["incoming","incoming"]];
@@ -310,11 +353,12 @@ function renderStock(){
   const empty=(title,text)=>`<tr><td colspan="10" class="empty-cell"><strong>${esc(title)}</strong>${esc(text)}</td></tr>`;
   const why=r?r.reasons.map(x=>`${x.text}${x.count>1?` (${x.count})`:""}`):[],text=code=>r.reasons.find(x=>x.code===code)?.text||code;
   $("stock-start").disabled=!one||running;
-  $("stock-status").textContent=r?names[r.status]||"Unknown":running?"Reading…":"Not checked";
+  $("stock-status").textContent=r?names[r.status]||"Unknown":running?"Reading…":s?.state==="expired"?"Expired":"Not checked";
   $("stock-error").hidden=s?.state!=="failed";$("stock-error").textContent=s?.state==="failed"?s.error:"";
   $("stock-rows").innerHTML=proven?r.skus.map(x=>`<tr><td><strong>${esc(x.sku)}</strong><small>${esc(x.label)}</small></td>${fields.map(([k])=>`<td>${fmt(x.quantities?.[k])}</td>`).join("")}<td>${x.notes.map(n=>`<small class="finding">${esc(text(n))}</small>`).join("")}</td></tr>`).join("")
     :r?empty("No numbers shown",why.join(" "))
     :running?empty("Reading…","ShipSidekick is read slowly on purpose. This can take a few minutes.")
+    :s?.state==="expired"?empty("Expired","This result has expired. Press Check stock to read again.")
     :one?empty("Not checked","Press Check stock."):empty("Choose one client","The check runs for one client.");
   const check=name=>esc(r.checks?.[name]||"UNKNOWN");
   $("stock-extra").innerHTML=r?`<div class="eod-card"><strong>${esc(clientName(r.client_id))} · Provisional</strong>${proven?why.map(t=>`<span>${esc(t)}</span>`).join(""):""}<small>This is ShipSidekick's record, not a physical count.</small><small>Checks: right store ${check("store")} · complete lists ${check("complete")} · record IDs ${check("identity")} · product links ${check("links")} · kit labels ${check("kit_labels")}</small><small>Quantities given for every row: ${fields.map(([k,label])=>`${label} ${esc(r.fields?.[k]||"UNKNOWN")}`).join(" · ")}</small><small>${r.read?`${r.checks?.complete==="PASS"?"Read":"Stopped before everything was read: tried"} ${esc(date(r.read.from,true))} to ${esc(date(r.read.to,true))}`:"Nothing was read"} · ${fmt(r.requests)} of 20 requests</small><small>SKU rules: ${esc(ruleStatusText(r.rules_status))} · version ${esc(r.rules_version)}</small></div>`:"";
@@ -322,17 +366,17 @@ function renderStock(){
 async function runStock(wait=ms=>new Promise(r=>setTimeout(r,ms))){
   const client=state.client,path="/api/inventory/ssk-stock",ticket=state.panelRequests.stock=(state.panelRequests.stock||0)+1;
   const current=()=>state.panelRequests.stock===ticket&&state.client===client;
-  const show=value=>{if(current()){state.stock=value;renderStock()}};
+  const show=value=>{if(current()){state.stock=value;renderStock();watchExpiry("stock",renderStock)}};
   show({state:"running"});
   try{
-    let answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client})});
+    let began=requestStart(),answer=await api(path,{method:"POST",body:JSON.stringify({client_id:client})});
     for(let i=0;i<160&&answer.state==="running";i++){  // longer than the slowest run the server allows
       await wait(3000);
       if(!current())return;
-      answer=await api(`${path}?client_id=${encodeURIComponent(client)}`);
+      began=requestStart();answer=await api(`${path}?client_id=${encodeURIComponent(client)}`);
     }
-    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client);
-    show(mine?answer:{state:"failed",error:"No result is available for this client. Wait ten minutes, then try again."});
+    const mine=answer.state==="done"&&[answer,answer.result].every(x=>x&&x.client_id===client),limit=resultLimit(answer.expires_in,began);
+    show(mine&&limit?{state:"done",result:answer.result,limit}:{state:"failed",error:"No result is available for this client. Wait ten minutes, then try again."});
   }catch(error){show({state:"failed",error:error.message})}
 }
 const checkDaily=makeDailyLoader(state,(...a)=>api(...a),()=>renderDaily());
@@ -514,7 +558,7 @@ function exportQueue(){
 }
 document.querySelectorAll("[data-section]").forEach(el=>el.addEventListener("click",()=>section(el.dataset.section)));
 document.querySelectorAll("[data-tier],[data-filter]").forEach(el=>el.addEventListener("click",()=>{state.filter=el.dataset.tier||el.dataset.filter;state.page=1;render()}));
-$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily","compare","stock"]);state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
+$("client-select").addEventListener("change",e=>{$("evidence-load").disabled=e.target.value==="all";$("evidence-rows").innerHTML='<tr><td colspan="8" class="empty-cell">Select one client, then load.</td></tr>';$("evidence-notes").hidden=true;if($("eod-dialog").open)$("eod-dialog").close();state.client=e.target.value;state.page=1;resetPanels(state,["calculated","shopify","ssk","daily","compare","stock"]);clearChecks();state.shopifyShown=200;renderCalculated();renderShopify();renderSsk();try{localStorage.setItem("shipmode-client",state.client)}catch{}render();if(state.section==="inventory"){loadInventory();loadInbound()}});
 $("search").addEventListener("input",e=>{state.search=e.target.value;state.page=1;render()});
 $("carrier-filter").addEventListener("change",e=>{state.carrier=e.target.value;state.page=1;render()});
 $("previous").addEventListener("click",()=>{state.page--;render()});$("next").addEventListener("click",()=>{state.page++;render()});
@@ -530,6 +574,7 @@ const today=eastern(new Date()),yesterday=new Date(Date.parse(today+"T12:00:00Z"
 $("daily-date").value=yesterday;$("daily-date").max=today;$("compare-date").max=yesterday}
 $("daily-check").addEventListener("click",()=>{if($("daily-date").value)checkDaily($("daily-date").value)});
 $("daily-export").addEventListener("click",exportDaily);
+document.addEventListener("visibilitychange",checkResults);addEventListener("focus",checkResults);addEventListener("pageshow",checkResults);
 $("stock-start").addEventListener("click",()=>runStock());
 $("compare-start").addEventListener("click",()=>{if($("compare-date").value)runCompare($("compare-date").value)});
 $("daily-update-button").addEventListener("click",openDailyUpdate);

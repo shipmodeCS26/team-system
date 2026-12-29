@@ -396,4 +396,4 @@ def view(job: Job) -> dict:
         return {"state": "none", "client_id": job.client_id}
     if state["result"] is None:
         return {"state": "running", "client_id": job.client_id}
-    return {"state": "done", "client_id": job.client_id, "result": state["result"]}
+    return {"state": "done", "client_id": job.client_id, "result": state["result"], "expires_in": state["expires_in"]}

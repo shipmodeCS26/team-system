@@ -139,11 +139,16 @@ class Runs:
             self._state = None
 
     def kept(self) -> dict | None:
-        """The running or finished run. A result past its time is forgotten."""
+        """The running or finished run, as a copy that a run ending later cannot change. `expires_in` is the whole
+        seconds a result may still be shown; with less than one left, the result is forgotten."""
         with _lock:
-            if self._state and self._state["result"] is not None and now() - self._state["at"] >= RESULT_SECONDS:
+            if self._state is None or self._state["result"] is None:
+                return self._state and {"job": self._state["job"], "result": None, "expires_in": None}
+            left = int(RESULT_SECONDS - (now() - self._state["at"]))
+            if left < 1:
                 self._state = None
-            return self._state
+                return None
+            return {"job": self._state["job"], "result": self._state["result"], "expires_in": left}
 
     def start(self, basis, work, failed):
         """Runs `work()` in the background and keeps its result, or raises NotStarted. The previous result is

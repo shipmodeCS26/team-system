@@ -415,4 +415,6 @@ def view(job: Job) -> dict:
     about = {"client_id": job.client_id, "date": job.day.isoformat()}
     if state is None or state["job"] != job.basis:
         return {"state": "none", **about}
-    return {"state": "running", **about} if state["result"] is None else {"state": "done", **about, "result": state["result"]}
+    if state["result"] is None:
+        return {"state": "running", **about}
+    return {"state": "done", **about, "result": state["result"], "expires_in": state["expires_in"]}

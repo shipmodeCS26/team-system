@@ -223,7 +223,8 @@ report or usage source, and stores nothing. Private Render settings, all needed,
 server process. Every shipment's order must name the client's own store, and the pages and totals must agree;
 otherwise no ShipSidekick number is shown. **Even with the settings on, results stay UNKNOWN** until ShipSidekick's
 live behaviour is reviewed and `API_BEHAVIOUR_REVIEWED` is changed in code. Equal means the two records agree for that
-day. It is not a stock count and does not approve a SKU rule. To turn it off, remove `SSK_COMPARE_ENABLED`.
+day. It is not a stock count and does not approve a SKU rule. A finished result leaves the server and an open page after
+30 minutes, or slightly sooner on the page. To turn it off, remove `SSK_COMPARE_ENABLED`.
 
 ShipSidekick stock check (#16): the Inventory tab can show ShipSidekick's own quantities for one client's SKUs. It is
 ShipSidekick's record, never a physical count; it changes no balance, report or usage source and stores nothing. Private
@@ -240,7 +241,7 @@ ShipSidekick does not give is unknown, never 0. A SKU that depends on
 kit parts, or whose item has a code with an open question in the client's rules, shows no number. SKUs whose rules are not
 approved are at most "Needs review". **Even with
 the settings on, results stay UNKNOWN** until ShipSidekick's live behaviour is reviewed and `STOCK_BEHAVIOUR_REVIEWED` is
-changed in code; until then a run only reports which checks and fields passed or failed. The shipment check above has its own settings, key, code gate and result; neither turns on the other.
+changed in code; until then a run only reports which checks and fields passed or failed. A finished result expires as above. The shipment check above has its own settings, key, code gate and result; neither turns on the other.
 They share one turn: they never run together, and any two starts are ten minutes apart. That holds for one server process
 only, so before any live run confirm in Render that there is one instance and one worker, and start none during a deploy.
 To turn it off, remove `SSK_STOCK_ENABLED`.
