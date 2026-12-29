@@ -1,4 +1,5 @@
 import base64
+from calendar import monthrange
 import csv
 import gzip
 from concurrent.futures import ThreadPoolExecutor
@@ -933,13 +934,15 @@ def _storable(text):
     return not any(c == "\0" or "\ud800" <= c <= "\udfff" for c in text)
 
 
+# The one form a review time is ever written in (update_case): a real UTC moment, to the second or the microsecond.
+# The page holds the very same pattern (workspace.js, reviewTime). It bounds every part itself, because Python's and
+# JavaScript's own date readers disagree about what else is a time.
+REVIEW_TIME = r"(2\d{3})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{6})?(Z|\+00:00)"
+
+
 def _review_time_ok(value):
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{1,6})?)?(Z|[+-]\d\d:\d\d)", value, re.ASCII):
-        return False
-    try:
-        return bool(datetime.fromisoformat(value.replace("Z", "+00:00")))
-    except ValueError:
-        return False
+    found = isinstance(value, str) and re.fullmatch(REVIEW_TIME, value, re.ASCII)
+    return bool(found) and int(found[3]) <= monthrange(int(found[1]), int(found[2]))[1]
 
 
 def saved_follow_up(record):
@@ -948,6 +951,8 @@ def saved_follow_up(record):
     Only a record that was never changed under a revision may lack a status, a note or a review time; every change
     writes all of them. The page applies the same rule (goodCase); both are tested on test_follow_up_shapes.json."""
     revision = record.get("case_revision", 0)
+    if type(revision) is float and revision.is_integer():
+        revision = int(revision)  # JSON has one kind of number: a stored 1.0 is 1, as the page reads it
     if not _revision_ok(revision) or revision and not {"case_status", "notes"} <= record.keys():
         return None
     status, notes, reviewed = record.get("case_status", "open"), record.get("notes", ""), record.get("reviewed_at")

@@ -137,7 +137,9 @@ replaces it, and only the version that was shown. Sending the same follow-up
 again is safe: it is confirmed without a second write. The reply says which it
 was (`changed`). A damaged stored follow-up is left out of the page and refused
 by the server, never repaired; `test_follow_up_shapes.json` lists what counts
-as damaged, and both sides are tested on it.
+as damaged, and both sides are tested on it. A review time counts only in the
+form the server writes: a real UTC date and time with seconds, six decimals or
+none, ending in `+00:00` or `Z`.
 
 Unsaved text is kept for each shipment in the open page only, never in browser
 storage, and is lost when the page is reloaded or closed. The page cannot say

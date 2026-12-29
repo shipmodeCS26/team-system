@@ -4,9 +4,10 @@ import copy
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
-from app import app
+from app import REVIEW_TIME, app, saved_follow_up
 
 ENV = {"APP_MODE": "live", "DATABASE_URL": "unused", "WORKSPACE_USER": "owner", "WORKSPACE_PASSWORD": "test-only",
        "SECRET_KEY": "test-key", "SSK_WEBHOOK_SECRET_CLARITYMD": "test-webhook"}
@@ -147,13 +148,24 @@ class FollowUpTests(unittest.TestCase):
                 self.assertIn(reply.status_code, (400, 503) if body is same else (503,), repr(fields))
                 self.assertEqual((store.writes, store.record), (0, {**base, **fields}), repr(fields))
         for fields in shapes["usable"]:
-            revision = fields.get("case_revision", 0)
+            revision = int(fields.get("case_revision", 0))  # a page reads 1.0 as 1 and sends 1
             store = Store({**base, **copy.deepcopy(fields)})
             reply = self.save(store, {"case_status": fields.get("case_status", "open"), "notes": fields.get("notes", ""), "case_revision": revision})
             self.assertEqual((reply.status_code, reply.json["changed"], store.writes), (200, False, 0), repr(fields))
             if revision < 2 ** 53 - 1:
                 reply = self.save(store, {"case_status": "open", "notes": "second", "case_revision": revision})
                 self.assertEqual((reply.status_code, reply.json["changed"], reply.json["case_revision"], store.writes), (200, True, revision + 1, 1), repr(fields))
+
+    def test_the_review_time_the_server_writes_is_one_the_shared_rule_accepts(self):
+        """A whole second has no fraction when written, so both forms must pass, here and on the page."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "workspace.js"), encoding="utf-8") as file:
+            self.assertEqual(file.read().count("/^" + REVIEW_TIME + "$/"), 1)  # the very same pattern
+        for micro in (0, 1, 999999):
+            store = self.store()
+            with patch("app.utcnow", return_value=datetime(2026, 12, 29, 10, 0, 0, micro, timezone.utc)):
+                self.assertEqual(self.save(store, self.BODY).status_code, 200)
+            self.assertIsNotNone(saved_follow_up(store.record), store.record["reviewed_at"])
+            self.assertEqual(self.save(store, {**self.BODY, "case_revision": 1}).json["changed"], False)
 
     def test_the_receipt_says_whether_this_request_wrote_it(self):
         store = self.store(case_revision=1)

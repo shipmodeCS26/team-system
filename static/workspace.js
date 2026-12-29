@@ -647,6 +647,11 @@ let openCase=null;  // the draft in the open window
 const caseKey=r=>JSON.stringify([r.client_id,r.carrier,r.tracking_number,r.id]);
 const sameCase=(a,b)=>a.status===b.status&&a.notes===b.notes;
 const caseOf=r=>({status:r.case_status??"open",notes:lines(r.notes),revision:r.case_revision??0,at:r.reviewed_at});
+// The one form a review time is ever written in: the server's own pattern (app.REVIEW_TIME), then a day that month has.
+function reviewTime(v){
+  const m=typeof v==="string" && /^(2\d{3})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{6})?(Z|\+00:00)$/.exec(v);
+  return !!m && +m[3]<=new Date(Date.UTC(m[1],m[2],0)).getUTCDate();
+}
 // The server's rule for a stored follow-up (app.saved_follow_up); a test runs both on the same list. Only one that was
 // never changed under a revision may lack a status, a note or a review time.
 function goodCase(r){
@@ -654,7 +659,7 @@ function goodCase(r){
   return goodRevision(revision) && given(r.case_status) && given(r.notes)
     && (r.case_status===undefined||typeof r.case_status==="string"&&Object.hasOwn(caseNames,r.case_status))
     && (r.notes===undefined||typeof r.notes==="string"&&textOk(r.notes)&&!r.notes.includes("\0"))
-    && (realTime(r.reviewed_at)||revision===0&&r.reviewed_at==null);
+    && (reviewTime(r.reviewed_at)||revision===0&&r.reviewed_at==null);
 }
 // The server's own words about this very shipment, or null. Anything else is not an answer to this save.
 const readCase=(c,d)=>c&&c.id===d.id&&c.client_id===d.client&&[c.case_status,c.notes,c.case_revision].every(v=>v!==undefined)&&goodCase(c)?caseOf(c):null;
