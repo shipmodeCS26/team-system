@@ -122,6 +122,29 @@ Tests: `python -B -m unittest -v test_tracking test_inventory test_ledger test_m
 5. Test with synthetic data end-to-end before loading client records. PostgreSQL
    transaction paths require integration testing against the chosen database.
 
+6. Before any real follow-up note is saved: a recoverable history of replaced notes
+   with an approved retention and access policy (#119), and a passing "Follow-up save
+   test" on the exact version in use. Neither is a reason to skip the steps above.
+
+### Follow-up notes when two people work at once (#119)
+
+Each saved follow-up has a number, `case_revision`, that goes up only when the
+status or note changes; a carrier update or an import never changes it, and a
+record without one counts as 0. A save must name the number it was based on. If
+the follow-up has changed since, the server refuses (409) and the page shows
+the saved version next to the unsaved text. Only "Replace with my version"
+replaces it, and only the version that was shown. Sending the same follow-up
+again is safe: it is confirmed without a second write.
+
+Unsaved text is kept for each shipment in the open page only, never in browser
+storage, and is lost when the page is reloaded or closed. The page cannot say
+who made a change, because everyone shares one sign-in. To undo this change,
+first turn live writes off: the older code would replace notes silently again.
+
+`test_follow_up_db.py` proves the row lock on a real PostgreSQL. It runs in the
+"Follow-up save test" workflow, on a throwaway database with invented rows, and
+is skipped elsewhere.
+
 ## Initial imports
 
 Select one client per file. The parser accepts the supplied ShipSidekick export

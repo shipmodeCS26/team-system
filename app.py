@@ -918,23 +918,53 @@ def import_csv():
     return {"inserted": inserted, "updated": updated}
 
 
+MAX_REVISION = 2 ** 53 - 1  # the largest whole number the page can hold exactly
+
+
+def _revision_ok(value):
+    return type(value) is int and 0 <= value <= MAX_REVISION
+
+
 @app.patch("/api/shipments/<int:identity>")
 @writable
 def update_case(identity):
-    body = request.get_json(silent=True) or {}
-    status = body.get("case_status")
-    notes = body.get("notes", "")
-    if status not in {"open", "investigating", "carrier_contacted"} or not isinstance(notes, str) or len(notes) > 4000:
+    """Save a follow-up only over the version the person was looking at (#119).
+
+    `case_revision` counts changes to the status and note alone, so a carrier update or an import is never a
+    conflict. Records saved before it existed have none, which means 0."""
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    status, notes, seen = body.get("case_status"), body.get("notes"), body.get("case_revision")
+    if not isinstance(status, str) or status not in {"open", "investigating", "carrier_contacted"} or not isinstance(notes, str) or len(notes) > 4000:
         return jsonify(error="Choose a valid case status and keep notes under 4,000 characters."), 400
+    if any(c == "\0" or "\ud800" <= c <= "\udfff" for c in notes):
+        return jsonify(error="The note contains a character that cannot be saved. Remove it and try again."), 400
+    if not _revision_ok(seen):
+        return jsonify(error="This page is out of date. Refresh it, then save again."), 400
+    lines = lambda text: text.replace("\r\n", "\n").replace("\r", "\n")
+    notes = lines(notes)
     from psycopg.types.json import Jsonb
     with db() as conn:
         found = conn.execute("SELECT record FROM shipments WHERE id=%s FOR UPDATE", (identity,)).fetchone()
         if not found:
             return jsonify(error="Shipment not found."), 404
         record = found[0]
-        record.update(case_status=status, notes=notes, reviewed_at=utcnow().isoformat())
+        revision, old_status, old_notes = record.get("case_revision", 0), record.get("case_status", "open"), record.get("notes", "")
+        if not _revision_ok(revision) or not isinstance(old_status, str) or not isinstance(old_notes, str):
+            return jsonify(error="The saved follow-up could not be checked, so nothing was changed."), 503
+        saved = lambda: {"id": identity, "client_id": record.get("client_id"), "case_status": record.get("case_status", "open"),
+                         "notes": record.get("notes", ""), "case_revision": record.get("case_revision", 0), "reviewed_at": record.get("reviewed_at")}
+        if seen > revision:
+            return jsonify(error="This page does not match the saved follow-up. Refresh it, then save again."), 400
+        if status == old_status and notes == lines(old_notes):
+            return {"saved": True, **saved()}  # already so: a repeated save after a lost reply writes nothing
+        if seen < revision:
+            return jsonify(error="This follow-up was changed after you opened it. Yours is not saved.", conflict=saved()), 409
+        if revision == MAX_REVISION:
+            return jsonify(error="The saved follow-up could not be checked, so nothing was changed."), 503
+        record.update(case_status=status, notes=notes, case_revision=revision + 1, reviewed_at=utcnow().isoformat())
         conn.execute("UPDATE shipments SET record=%s WHERE id=%s", (Jsonb(record), identity))
-    return {"saved": True}
+        return {"saved": True, **saved()}
 
 
 @app.post("/api/shipsidekick/<client_id>")
