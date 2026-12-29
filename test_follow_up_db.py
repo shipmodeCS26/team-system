@@ -176,8 +176,11 @@ class SimultaneousSaveTests(DatabaseTests):
             return self.save(identity, notes)
         holder_and_watcher = iter([real(), real()])
         with patch("app.db", side_effect=lambda: next(holder_and_watcher, None) or Unlocked()):
-            replies = self.together(identity, lambda: unlocked("from A"), lambda: unlocked("from B"))
-        self.assertEqual([r.status_code for r in replies], [200, 200], "without the lock both saves are accepted, and one is lost")
+            with self.assertLogs("app", "WARNING"):
+                replies = self.together(identity, lambda: unlocked("from A"), lambda: unlocked("from B"))
+        # Both believed they were first, so nobody was shown the conflict. Only the history's own key stopped the second.
+        self.assertEqual(sorted(r.status_code for r in replies), [200, 503], "with the lock this is 200 and 409")
+        self.assertEqual((self.stored()["case_revision"], self.kept()), (1, [(0, "open", "first")]))
 
 
 class HistoryTests(DatabaseTests):
