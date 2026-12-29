@@ -2,7 +2,7 @@
 // One wording for rule status across panels (Issue #70). APPROVAL_RECORD_MISSING is a REVIEW state.
 const ruleStatusText=s=>s==="NONE"?"no rules yet (REVIEW)":s==="APPROVED"?"approved":s==="APPROVAL_RECORD_MISSING"?"marked approved, but the approval record is missing (review)":s==="PROPOSED"?"proposed, not yet approved":String(s||"none").toLowerCase();
 const $ = (id) => document.getElementById(id);
-const state = {section:"movement", client:"all", filter:"exceptions", search:"", carrier:"all", page:1, data:null, selected:null, inventorySources:null, inventoryAsOf:null, inventoryRequest:0, calculated:null, calculatedError:null, shopify:null, shopifyError:null, ssk:null, sskError:null, panelRequests:{}, shopifyShown:200, incoming:null, incomingError:null, incomingRequest:0, incomingHistory:false, orderRequest:0};
+const state = {section:"movement", client:"all", filter:"exceptions", search:"", carrier:"all", page:1, data:null, selected:null, inventorySources:null, inventoryAsOf:null, inventoryRequest:0, calculated:null, calculatedError:null, shopify:null, shopifyError:null, ssk:null, sskError:null, panelRequests:{}, shopifyShown:200, incoming:null, incomingError:null, incomingRequest:0, incomingHistory:false, orderRequest:0, refresh:0, stale:false};
 const PAGE_SIZE = 10;
 const tierNames = {critical:"Critical",urgent:"Urgent",watch:"Watch",monitoring:"Monitoring",delivered:"Delivered",cancelled:"Cancelled",data_gap:"Missing data"};
 const statusNames = {pre_transit:"Label created",in_transit:"In transit",out_for_delivery:"Out for delivery",available_for_pickup:"Ready for pickup",delivered:"Delivered",unknown:"Unknown",failure:"Carrier exception",return_to_sender:"Returning",cancelled:"Cancelled"};
@@ -11,40 +11,154 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&
 const date = (v, full=false) => v ? new Date(v).toLocaleString(undefined, full ? {month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit"} : {month:"short",day:"numeric"}) : "Not available";
 const carrierName = c => c === "fedex" ? "FedEx" : c.toUpperCase();
 const clientName = id => state.data?.clients.find(c=>c.id===id)?.name || id;
-// #88: a client with no shipment source shows "Not connected", never a zero count.
-const notConnected = id => id!=="all" && (state.data?.not_connected||[]).includes(id);
-// Stores still being read from ShipSidekick (after a restart) must never show as 0 shipments.
-const stillLoading = id => (state.data?.sources||[]).some(s=>s.loading&&(id==="all"||s.client_id===id));
+// #117: what the server says it read, decided once per client ON THE CLIENT LIST. The notice, sidebar, counts,
+// table and CSV all use this, so none of them can show 0 for shipments that were not read. "full" means the
+// server reports it read its whole queue; anything missing, duplicated or contradictory is "unclear".
+const wholeNumber = n => Number.isInteger(n) && n>=0;
+const words = v => typeof v==="string" && v.trim()!=="";
+const UNCLEAR = "The server's answer for this client is unclear.";
+function realTime(v){
+  const m=typeof v==="string" && /^(\d{4})-(\d\d)-(\d\d)T\d\d:\d\d.*(Z|[+-]\d\d:\d\d)$/.exec(v);
+  return !!m && !isNaN(Date.parse(v)) && new Date(Date.UTC(+m[1],m[2]-1,+m[3])).getUTCDate()===+m[3];
+}
+// An answer that cannot be tied to a client list is a failed refresh; it never replaces good data.
+function checkAnswer(data){
+  const list=data?.clients, unique=key=>new Set(list.map(c=>c[key].trim())).size===list.length;
+  if(!["ssk","live","demo"].includes(data?.mode) || !Array.isArray(data.shipments) || !Array.isArray(list) || !list.length
+    || !list.every(c=>words(c?.id) && words(c.name) && c.id!=="all") || !unique("id") || !unique("name"))
+    throw new Error("The server's answer could not be used. Please try again.");
+}
+// Every field the table, search, export or details window reads. An optional field may be missing or empty; anything
+// else of the wrong kind makes the row unusable, so it is left out and its client becomes unclear.
+const optional = check => v => v==null || check(v);
+// The page's copy of the server's rule (tracking.classify), only to refuse a row whose tier is not the one its own
+// status, dates and days give. The row is never given another tier. A test runs both against each other.
+const tierDays = {monitoring:4,watch:6,urgent:9,critical:Infinity};  // the most days each tier holds
+function expectedTier(r){
+  if(["delivered","cancelled"].includes(r.carrier_status))return r.carrier_status;
+  if(!(r.last_movement_at||r.carrier_status==="pre_transit"&&(r.shipped_at||r.label_created_at)))return "data_gap";
+  return Object.keys(tierDays).find(t=>r.days<=tierDays[t]);
+}
+// Days are counted from the last scan, else the shipped date, else the label. They may be more than the answer's own
+// time gives (it can be an older read), never fewer; five minutes allow for a day ending while the answer was made.
+function daysFit(r,at){
+  const from=r.last_movement_at||r.shipped_at||r.label_created_at;
+  if(!from)return r.days==null;
+  const start=Date.parse(from.length>10&&!/(Z|[+-]\d\d:?\d\d)$/i.test(from)?from+"Z":from);  // no zone means UTC, as on the server
+  return wholeNumber(r.days) && !(r.days<Math.floor((at-start-300000)/864e5));
+}
+// A label for a known value, else the value itself.
+const nameOf = (names,key) => Object.hasOwn(names,key)?names[key]:key;
+const textOk = optional(v=>typeof v==="string" && !/\p{Surrogate}/u.test(v));
+const timeOk = optional(v=>typeof v==="string" && (v==="" || /^\d{4}-\d\d-\d\d/.test(v) && !isNaN(Date.parse(v))));
+const listOk = check => optional(v=>Array.isArray(v) && v.every(x=>x!==null && typeof x==="object" && check(x)));
+const goodEvents = listOk(e=>textOk(e.description) && timeOk(e.at) && (e.movement==null || typeof e.movement==="boolean")), goodItems = listOk(i=>textOk(i.name) && textOk(i.sku) && (i.qty==null || Number.isFinite(i.qty)));
+function usableRow(r,at){
+  return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier)
+    && r.never_scanned===!r.last_movement_at
+    && [r.order_number,r.tracking_number,r.carrier_status,r.fulfillment_status,r.case_status,r.notes,r.reason,r.anchor_source,r.tracking_url,r.ssk_id].every(textOk)
+    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
+    && daysFit(r,at) && r.tier===expectedTier(r);
+}
+// Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
+function sortRows(data){
+  if(sortRows.data===data)return sortRows.result;
+  const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
+  for(const r of data.shipments)ids.set(r?.id,(ids.get(r?.id)||0)+1);
+  for(const r of data.shipments){
+    const id=r?.client_id;
+    if(!good.has(id))strays++;
+    else if(usableRow(r,at)&&ids.get(r.id)===1){good.set(id,good.get(id)+1);rows.push(r)}
+    else bad.set(id,bad.get(id)+1);
+  }
+  sortRows.data=data;return sortRows.result={good,bad,rows,strays};
+}
+function classifyClient(data,id,count,unusable){
+  const listed=Array.isArray(data.not_connected)&&data.not_connected.every(words)?data.not_connected.includes(id):null;
+  if(data.mode!=="ssk")return unusable||listed===null||listed&&count?{state:"unclear",reason:UNCLEAR}:listed?{state:"unread",reason:"no shipment source yet",nokey:true}:{state:"full"};
+  const unclear={state:"unclear",reason:UNCLEAR};
+  const entries=(Array.isArray(data.sources)?data.sources:[]).filter(s=>s?.client_id===id);
+  if(listed===null || unusable || entries.length>1)return unclear;
+  if(!entries.length)return listed&&!count?{state:"unread",reason:"no key",nokey:true}:unclear;
+  const s=entries[0], claims=["shipments","truncated","skipped_statuses","fetched_at"].some(k=>s[k]!==undefined);
+  const failed=s.error_code!==undefined || s.error!==undefined;
+  if(s.loading!==undefined && s.loading!==false)return s.loading===true&&!failed&&!claims&&!listed&&!count?{state:"loading"}:unclear;
+  if(failed){
+    if(claims || count || !words(s.error_code))return unclear;
+    const nokey=s.error_code==="not_configured";
+    return {state:"unread",reason:nokey?"no key":words(s.error)?s.error:"could not be read",nokey};
+  }
+  if(listed || !wholeNumber(s.shipments) || s.shipments!==count || typeof s.truncated!=="boolean"
+    || !Array.isArray(s.skipped_statuses) || !s.skipped_statuses.every(words) || !realTime(s.fetched_at)
+    || !["production","test"].includes(s.environment))return unclear;
+  const missing=[s.truncated?"list cut off":"",s.skipped_statuses.length?s.skipped_statuses.join(", ")+" not read":""].filter(Boolean);
+  return {state:missing.length?"partial":"full",reason:missing.join("; "),read:s.fetched_at,source:s};
+}
+// The chosen view: its clients, its usable rows, and one state for every count in it.
+function coverage(client=state.client){
+  const data=state.data, {good,bad,rows,strays}=sortRows(data);
+  const all=client==="all", clients=data.clients.filter(c=>all||c.id===client).map(c=>{
+    const n=good.get(c.id);return {id:c.id,name:c.name,rows:n,...classifyClient(data,c.id,n,bad.get(c.id))};});
+  const seen=c=>c.state==="full"||c.state==="partial"||c.state==="unclear"&&c.rows>0;
+  // Sample and live mode have no read record per client, so a client without a source does not change the total there.
+  const whole=clients.some(c=>c.state==="full") && clients.every(c=>c.state==="full"||all&&data.mode!=="ssk"&&c.state==="unread") && !(all&&strays);
+  const kind=!clients.length?"unread":clients.some(c=>c.state==="loading")?"loading":whole?"full":clients.some(seen)?"partial":"unread";
+  return {kind,clients,strays:all?strays:0,rows:all?rows:rows.filter(r=>r.client_id===client)};
+}
+function amount(n,kind){return kind==="full"?String(n):kind==="loading"?"…":kind==="partial"&&n?n+"+":"—"}
+function coverageText(view){
+  if(!view.clients.length)return "This client is no longer on the client list, so nothing is shown.";
+  const group=(label,kind,why)=>{
+    const byReason=new Map();
+    for(const c of view.clients)if(c.state===kind)byReason.set(c.reason,[...(byReason.get(c.reason)||[]),c.name]);
+    const parts=[...byReason].map(([reason,names])=>names.join(", ")+(why?` (${reason.replace(/\.$/,"")})`:""));
+    return parts.length?` ${label}: ${parts.join(", ")}.`:"";
+  };
+  const total=view.clients.length;
+  return ((total>1?`${view.clients.filter(c=>c.state==="full").length} of ${total} clients fully read.`:"")
+    +group("Partly read","partial",true)+group("Loading","loading")+group("Not read","unread",true)+group("Unclear","unclear",true)
+    +(view.strays?` ${view.strays} shipment${view.strays===1?"":"s"} came back without a known client and ${view.strays===1?"is":"are"} not shown.`:"")).trim();
+}
 const exception = r => ["watch","urgent","critical"].includes(r.tier);
 function toast(message){$("toast").textContent=message;$("toast").hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$("toast").hidden=true,5000)}
-function clientRows(){return state.data.shipments.filter(r=>state.client==="all" || r.client_id===state.client)}
-function filtered(){
+function filtered(view=coverage()){
   const q=state.search.toLowerCase();
-  return clientRows().filter(r=>(state.carrier==="all" || r.carrier===state.carrier) && (!q || `${r.order_number} ${r.tracking_number} ${clientName(r.client_id)}`.toLowerCase().includes(q)))
+  return view.rows.filter(r=>(state.carrier==="all" || r.carrier===state.carrier) && (!q || `${r.order_number} ${r.tracking_number} ${clientName(r.client_id)}`.toLowerCase().includes(q)))
   .filter(r=>state.filter==="all" || state.filter==="exceptions" && exception(r) || state.filter==="never" && r.never_scanned && !["delivered","cancelled"].includes(r.tier) || state.filter===r.tier)
   .sort((a,b)=> (a.tier==="delivered" || a.tier==="cancelled")-(b.tier==="delivered" || b.tier==="cancelled") || (b.days??-1)-(a.days??-1) || a.id-b.id);
 }
 function render(){
   if(!state.data)return;
-  const rows=clientRows();
-  const off=notConnected(state.client), busy=stillLoading(state.client);
-  $("count-exceptions").textContent=off?"—":busy?"…":rows.filter(exception).length;
-  for(const tier of ["watch","urgent","critical"])$("count-"+tier).textContent=off?"—":busy?"…":rows.filter(r=>r.tier===tier).length;
-  $("nav-count").textContent=busy?"…":rows.filter(exception).length;
-  document.querySelector('[data-filter="data_gap"]').textContent="Missing data ("+rows.filter(r=>r.tier==="data_gap").length+")";
+  const view=coverage(), {rows,kind}=view, count=n=>amount(n,kind), ssk=state.data.mode==="ssk";
+  const nokey=view.clients.length>0&&view.clients.every(c=>c.nokey);
+  $("count-exceptions").textContent=count(rows.filter(exception).length);
+  for(const tier of ["watch","urgent","critical"])$("count-"+tier).textContent=count(rows.filter(r=>r.tier===tier).length);
+  $("nav-count").textContent=count(rows.filter(exception).length);
+  document.querySelector('[data-filter="data_gap"]').textContent="Missing data ("+count(rows.filter(r=>r.tier==="data_gap").length)+")";
+  $("coverage-line").hidden=kind==="full";$("coverage-line").textContent=kind==="full"?"":coverageText(view);
   document.querySelectorAll("[data-tier]").forEach(el=>{el.classList.toggle("selected",state.filter===el.dataset.tier);el.setAttribute("aria-pressed",state.filter===el.dataset.tier)});
   document.querySelectorAll("[data-filter]").forEach(el=>{el.classList.toggle("active",state.filter===el.dataset.filter);el.setAttribute("aria-pressed",state.filter===el.dataset.filter)});
-  const found=filtered(), pages=Math.max(1,Math.ceil(found.length/PAGE_SIZE));
+  const found=filtered(view), pages=Math.max(1,Math.ceil(found.length/PAGE_SIZE));
   state.page=Math.min(state.page,pages);
   const start=(state.page-1)*PAGE_SIZE, page=found.slice(start,start+PAGE_SIZE);
-  $("queue-total").textContent=found.length;
-  $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?`All ${state.data.clients.length} clients`:clientName(state.client)+(off?" · Not connected: no shipment source yet":"")}`;
-  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(statusNames[r.carrier_status]||r.carrier_status)}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(caseNames[r.case_status]||"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):off?`<tr><td colspan="7" class="empty-cell"><strong>Not connected</strong>${esc(clientName(state.client))} has no shipment source yet, so no count is shown.</td></tr>`:`<tr><td colspan="7" class="empty-cell"><strong>${busy?"Loading shipments from ShipSidekick":"No shipments match this view"}</strong>${busy?"The site restarted, so it is reading every store again. Counts appear here as each store finishes; this page checks every few seconds.":rows.length?"Try another filter, search, or client store.":"Import this client's shipments after live tracking is configured."}</td></tr>`;
-  $("showing").textContent=off?"Not connected":busy&&!found.length?"Loading…":found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${found.length} shipments`:"0 shipments";
+  $("queue-total").textContent=count(found.length);
+  $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?`All ${state.data.clients.length} clients`:clientName(state.client)+(kind==="unread"&&nokey?" · Not connected: no shipment source yet":"")}`;
+  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(nameOf(statusNames,r.carrier_status))}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(Object.hasOwn(caseNames,r.case_status)?caseNames[r.case_status]:"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):emptyQueue(view,nokey);
+  $("showing").textContent=found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${count(found.length)} shipments`:{full:"0 shipments",loading:"Loading…",partial:"None found in what was read",unread:nokey?"Not connected":"Not loaded"}[kind];
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
-  $("monitoring-count").textContent=`${rows.filter(r=>r.tier==="monitoring").length} under 5 days · ${rows.filter(r=>r.tier==="delivered").length} delivered`;
+  // ShipSidekick is never asked for delivered shipments, so no delivered count is shown for it.
+  $("monitoring-count").textContent=`${count(rows.filter(r=>r.tier==="monitoring").length)} under 5 days`+(ssk?"":` · ${count(rows.filter(r=>r.tier==="delivered").length)} delivered`);
+  updateExport(view);
   document.querySelectorAll(".selected-client-name").forEach(el=>el.textContent=state.client==="all"?"all clients":clientName(state.client));
   if(state.section==="inventory"){renderInventory();renderDaily();renderCompare();renderStock()}
+}
+function emptyQueue(view,nokey){
+  const [title,text]={
+    full:["No shipments match this view",view.rows.length?"Try another filter, search, or client store.":state.data.mode==="ssk"?"The server read this queue and found no open shipments.":"Import this client's shipments after live tracking is configured."],
+    loading:["Loading shipments from ShipSidekick","The site restarted, so it is reading every store again. Counts appear here as each store finishes; this page checks every few seconds."],
+    partial:["None found in what was read","Some shipments were not read, so this is not a zero. "+coverageText(view)],
+    unread:[nokey?"Not connected":"Not loaded","No count is shown. "+coverageText(view)]}[view.kind];
+  return `<tr><td colspan="7" class="empty-cell"><strong>${title}</strong>${esc(text)}</td></tr>`;
 }
 function renderInventory(){
   const sources=state.inventorySources||[], loaded=sources.filter(s=>!s.error), selected=state.client==="all"?null:loaded[0];
@@ -251,7 +365,7 @@ function exportSsk(){
 function renderDaily(){
   const d=state.daily, r=d&&d.status==="done"?d.result:null, one=state.client!=="all";
   const fmt=n=>n==null?"—":Number(n).toLocaleString(), diff=n=>n==null?"—":n===0?"0":`<strong>${n>0?"+":""}${Number(n).toLocaleString()}</strong>`;
-  const mapped=(state.data?.daily_orders||[]).includes(state.client);
+  const mapped=Array.isArray(state.data?.daily_orders)&&state.data.daily_orders.includes(state.client);
   $("daily-check").disabled=!one||!mapped||d?.status==="running";
   $("daily-error").hidden=!(d&&(d.status==="failed"||r?.error));
   $("daily-error").textContent=d?.status==="failed"?d.error:r?.error||"";
@@ -482,14 +596,15 @@ function trackingUrl(row){
   if(state.data.mode==="demo")return null;
   if(row.tracking_url&&/^https:\/\//.test(row.tracking_url))return row.tracking_url;
   const code=encodeURIComponent(row.tracking_number);
-  return {usps:`https://tools.usps.com/go/TrackConfirmAction?tLabels=${code}`,ups:`https://www.ups.com/track?tracknum=${code}`,fedex:`https://www.fedex.com/fedextrack/?trknbr=${code}`}[row.carrier]||null;
+  const links={usps:`https://tools.usps.com/go/TrackConfirmAction?tLabels=${code}`,ups:`https://www.ups.com/track?tracknum=${code}`,fedex:`https://www.fedex.com/fedextrack/?trknbr=${code}`};
+  return Object.hasOwn(links,row.carrier)?links[row.carrier]:null;
 }
 function details(id){
-  const r=state.data.shipments.find(r=>r.id===id);if(!r)return;state.selected=id;
+  const r=coverage().rows.find(r=>r.id===id);if(!r)return;state.selected=id;
   const link=trackingUrl(r), demo=state.data.mode!=="live", ssk=state.data.mode==="ssk";
-  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days===null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(statusNames[r.carrier_status]||r.carrier_status)}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement?" · Physical scan":" · Does not reset movement clock"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div class="dialog-actions"><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>`;
+  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div class="dialog-actions"><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>`;
   if(!demo)$("save-case").addEventListener("click",saveCase);
-  if(ssk&&(state.data.shopify_orders||[]).includes(r.client_id)&&r.ssk_id){
+  if(ssk&&Array.isArray(state.data.shopify_orders)&&state.data.shopify_orders.includes(r.client_id)&&r.ssk_id){
     $("detail-content").insertAdjacentHTML("beforeend",`<h3 class="detail-section-title">Shopify order</h3><div id="order-panel"><p class="muted">Read-only. The shipping address is shown here only and is never saved.</p><button class="button secondary" id="order-load">Show Shopify order and address</button></div>`);
     $("order-load").addEventListener("click",()=>loadOrder(r));
   }
@@ -516,43 +631,127 @@ async function saveCase(){
   $("save-case").disabled=true;
   try{await api(`/api/shipments/${state.selected}`,{method:"PATCH",body:JSON.stringify({case_status:$("case-status").value,notes:$("case-notes").value})});await load();details(state.selected);toast("Follow-up saved.")}catch(e){toast(e.message);$("save-case").disabled=false}
 }
-async function load(){
+// Why the export is off, or "" when it is on. The export itself checks this too, not only the button.
+function exportBlocked(view){
+  if(!state.data||state.stale)return "Export is off until the page updates again.";
+  if(!view.clients.length)return "Export is off: this client is no longer on the client list.";
+  return view.kind==="loading"?"Export is off while shipments are still loading.":"";
+}
+function updateExport(view){
+  const why=exportBlocked(view);
+  $("export-button").disabled=!!why;$("export-note").textContent=why;$("export-note").hidden=!why;
+}
+// How old the shipments are. A failed refresh adds its warning and keeps the original read time.
+function showReadTime(){
+  const data=state.data;let text="";
+  if(data?.mode==="ssk"){
+    const read=coverage("all").clients.map(c=>c.read).filter(Boolean).sort((a,b)=>Date.parse(a)-Date.parse(b))[0];
+    const age=Math.max(0,Math.round((Date.now()-Date.parse(read))/60000));
+    text=read?`ShipSidekick read · ${date(read,true)} (${age<1?"just now":age<60?age+" min ago":Math.floor(age/60)+" h "+(age%60)+" min ago"})`:"Nothing read yet";
+  }else if(data)text=(data.mode==="demo"?"Sample data · ":"Queue calculated · ")+(realTime(data.as_of)?date(data.as_of,true):"time not reported");
+  $("as-of").textContent=state.stale?"Update failed — data may be stale"+(text?" · "+text:""):text;
+}
+function showSources(){
+  const view=coverage("all"), of=kind=>view.clients.filter(c=>c.state===kind), names=list=>list.map(c=>c.name).join(", ");
+  const read=view.clients.filter(c=>c.state==="full"||c.state==="partial"), waiting=of("loading");
+  const shown=view.clients.filter(c=>read.includes(c)||c.state==="unclear"&&c.rows);
+  const failed=view.clients.filter(c=>c.state==="unread"&&!c.nokey||c.state==="unclear"&&!c.rows), nokey=view.clients.filter(c=>c.nokey);
+  const each=c=>c.state==="full"?`${c.name} ${c.rows.toLocaleString()}`:`${c.name} ${c.rows?c.rows.toLocaleString()+"+":"none found in the part read"} (${c.state==="unclear"?"server answer unclear":c.reason})`;
+  const sum=key=>read.reduce((n,c)=>n+(wholeNumber(c.source[key])?c.source[key]:0),0), odd=key=>read.filter(c=>!wholeNumber(c.source[key]));
+  const leftOut=sum("left_out"), unknown=sum("order_date_unknown"), start=state.data.queue_start, year=words(start)&&new Date(start+"T12:00:00Z").getUTCFullYear();
+  const notes=[leftOut?`${leftOut.toLocaleString()} left out: ordered or shipped before ${year||"the cut-off date"}, so carriers no longer show their tracking.`:"",
+    unknown?`${unknown.toLocaleString()} kept with an unconfirmed order date.`:""].filter(Boolean);
+  const title=read.some(c=>c.source.environment==="test")?"ShipSidekick TEST environment — not production shipments":"ShipSidekick shipments (read-only)";
+  const text=(shown.length?`Not delivered: ${shown.map(each).join(", ")}.`:"No store loaded.")
+    +(notes.length?" From the shipments actually read: "+notes.join(" "):"")
+    +(odd("left_out").length?` Left-out count not reported for ${names(odd("left_out"))}.`:"")
+    +(odd("order_date_unknown").length?` Unconfirmed order dates not reported for ${names(odd("order_date_unknown"))}.`:"")
+    +(view.strays?` ${view.strays.toLocaleString()} without a known client, not shown.`:"")
+    +(failed.length?" Not loaded: "+failed.map(c=>`${c.name} — ${c.reason.replace(/\.$/,"")}`).join("; ")+".":"")
+    +(nokey.length?` Main ShipSidekick key not set up, so no shipments shown: ${names(nokey)}.`:"")
+    +(waiting.length?` Still loading from ShipSidekick: ${names(waiting)} (this page updates by itself).`:"");
+  // Stores are read in the background; check back shortly until every store has loaded.
+  if(waiting.length)load.soon=setTimeout(autoLoad,5000);
+  showNotice(title,text,read.length?`Connected · ${read.map(c=>c.name+(c.state==="partial"?" (partly read)":"")).join(", ")}`:waiting.length?"Loading from ShipSidekick…":"Not connected");
+}
+// The notice, sidebar and setup button are set in every mode, so nothing from an earlier mode or failure can stay.
+function showNotice(title,text,side){
+  $("mode-notice").querySelector("strong").textContent=title;$("mode-notice").querySelector(":scope > div > span").textContent=text;
+  $("side-connection").textContent=side;$("setup-button").hidden=state.data?.mode==="ssk";
+}
+function showAll(){
+  clearTimeout(load.soon);
+  if(state.data.mode==="ssk")showSources();
+  else if(state.data.mode==="live")showNotice("Live workspace","Check each client’s tracking feed before relying on coverage.","Verify client feeds");
+  else showNotice("Sample workspace","Illustrative shipments only. Live carrier tracking is not connected.","Not connected");
+  showReadTime();
+  render();
+}
+// Nothing has ever been read, so no number may stay on the page.
+function showNothing(){
+  for(const id of ["count-exceptions","count-watch","count-urgent","count-critical","nav-count","queue-total","monitoring-count"])$(id).textContent="—";
+  document.querySelector('[data-filter="data_gap"]').textContent="Missing data";
+  $("showing").textContent="Not loaded";$("coverage-line").hidden=true;
+  showNotice("Shipments not loaded","The workspace could not be read, so no count is shown.","Not connected");
+  $("shipment-rows").innerHTML='<tr><td colspan="7" class="empty-cell">Unable to load shipments. Refresh to retry.</td></tr>';
+}
+// Shows a new answer completely or not at all: if any part of drawing it fails, the last good answer is put back.
+function accept(answer){
+  checkAnswer(answer);
+  const before={...state};  // all of it: also the table page
   try{
-    const first=!state.data;state.data=await api("/api/workspace");$("load-error").hidden=true;
+    state.data=answer;state.stale=false;
+    if(!before.data)try{const saved=localStorage.getItem("shipmode-client");if(saved==="all"||answer.clients.some(c=>c.id===saved))state.client=saved}catch{}
+    showAll();
+  }catch(e){
+    Object.assign(state,before);
+    if(before.data)showAll();
+    throw e;
+  }
+}
+async function load(){
+  const ticket=load.waiting=++state.refresh;  // a late answer or failure from an older refresh changes nothing
+  try{
+    // Every refresh ends, so a stalled one is reported.
+    const answer=await api("/api/workspace",{signal:AbortSignal.timeout(45000)});
+    if(ticket!==state.refresh)return;
+    const first=!state.data;accept(answer);$("load-error").hidden=true;
     if(first){
       for(const c of state.data.clients){$("client-select").add(new Option(c.name,c.id));$("import-client").add(new Option(c.name,c.id))}
-      const known=new Set(state.data.clients.map(c=>c.id));
-      try{const saved=localStorage.getItem("shipmode-client");if(known.has(saved)||saved==="all")state.client=saved}catch{}
       $("client-select").value=state.client;$("evidence-load").disabled=state.client==="all";
+      if(state.section==="inventory")loadInventory();
     }
-    if(state.data.mode==="ssk"){
-      const sources=state.data.sources||[], ok=sources.filter(s=>!s.error_code&&!s.loading), waiting=sources.filter(s=>s.loading);
-      const bad=sources.filter(s=>s.error_code&&s.error_code!=="not_configured"), nokey=sources.filter(s=>s.error_code==="not_configured");
-      const partial=s=>s.truncated?" (INCOMPLETE: some shipments not listed)":s.skipped_statuses&&s.skipped_statuses.length?` (INCOMPLETE: ${s.skipped_statuses.join(", ")} not read)`:"";
-      const leftOut=ok.reduce((n,s)=>n+(s.left_out||0),0), unknown=ok.reduce((n,s)=>n+(s.order_date_unknown||0),0);
-      const test=ok.some(s=>s.environment==="test");
-      $("mode-notice").querySelector("strong").textContent=test?"ShipSidekick TEST environment — not production shipments":"ShipSidekick shipments (read-only)";
-      $("mode-notice").querySelector(":scope > div > span").textContent=(ok.length?`Not delivered: ${ok.map(s=>`${clientName(s.client_id)} ${s.shipments.toLocaleString()}${partial(s)}`).join(", ")}.`+(leftOut?` ${leftOut.toLocaleString()} left out: ordered or shipped before ${new Date(state.data.queue_start+"T12:00:00Z").getUTCFullYear()}, so carriers no longer show their tracking.`:"")+(unknown?` ${unknown.toLocaleString()} kept with an unconfirmed order date.`:""):"No store loaded.")+(bad.length?" Not loaded: "+bad.map(s=>`${clientName(s.client_id)} — ${s.error}`).join("; ")+".":"")+(nokey.length?" Main ShipSidekick key not set up, so no shipments shown: "+nokey.map(s=>clientName(s.client_id)).join(", ")+".":"")+(waiting.length?" Still loading from ShipSidekick: "+waiting.map(s=>clientName(s.client_id)).join(", ")+" (this page updates by itself).":"");
-      // Stores are read in the background; check back shortly until every store has loaded.
-      clearTimeout(load.soon);if(waiting.length)load.soon=setTimeout(load,5000);
-      $("side-connection").textContent=ok.length?`Connected · ${ok.map(s=>clientName(s.client_id)).join(", ")}`:waiting.length?"Loading from ShipSidekick…":"Not connected";
-      $("setup-button").hidden=true;
-    }else if(state.data.mode==="live"){
-      $("mode-notice").querySelector("strong").textContent="Live workspace";
-      $("mode-notice").querySelector(":scope > div > span").textContent="Check each client’s tracking feed before relying on coverage.";
-      $("side-connection").textContent="Verify client feeds";
-    }
-    const age=Math.max(0,Math.round((Date.now()-Date.parse(state.data.as_of))/60000));
-    $("as-of").textContent=(state.data.mode==="demo"?"Sample data · ":state.data.mode==="ssk"?"ShipSidekick read · ":"Queue calculated · ")+date(state.data.as_of,true)+(state.data.mode==="ssk"&&!isNaN(age)?` (${age<1?"just now":age<60?age+" min ago":Math.floor(age/60)+" h "+(age%60)+" min ago"})`:"");
-    render();
-    if(first&&state.section==="inventory")loadInventory();
-  }catch(e){$("load-error").textContent=e.message;$("load-error").hidden=false;$("as-of").textContent="Update failed — data may be stale";if(!state.data)$("shipment-rows").innerHTML='<tr><td colspan="7" class="empty-cell">Unable to load shipments. Refresh to retry.</td></tr>'}
+  }catch(e){
+    if(ticket!==state.refresh)return;
+    state.stale=true;$("load-error").textContent=e.name==="TimeoutError"?"The server took too long to answer.":e.message;$("load-error").hidden=false;
+    if(!state.data)showNothing();
+    showReadTime();updateExport(state.data&&coverage());
+  }finally{if(load.waiting===ticket)load.waiting=0}
+}
+// Both timers (each minute, and the short check while a store is loading) come through here: neither may replace a
+// refresh that is still waiting, or its failure would never be shown. Only something the user does may replace it.
+function autoLoad(){if(!load.waiting)load()}
+// What a CSV record says about its client. alone: the record stands for a client with no shipment row in the file,
+// and says COVERAGE ONLY, because a real shipment can also have no tracking number.
+function clientData(c,view,alone){
+  const mode=state.data.mode, none="; NO MATCHING ROWS IN WHAT WAS READ", empty="; NO ROWS MATCH THIS VIEW", unread="NOT LOADED: "+c.reason;
+  const unclear="INCOMPLETE: server answer unclear"+(alone?none:""), label=mode==="demo"?"SAMPLE DATA":"NOT PROVEN: live feeds have no completeness record";
+  const says=c.state==="unclear"?(mode==="ssk"?"":label+"; ")+unclear
+    :mode!=="ssk"&&!(alone&&c.state==="unread")?label+(alone?mode==="demo"?empty:none:"")
+    :mode==="demo"?label+"; "+unread
+    :c.state==="full"?`SERVER-REPORTED FULL READ of open shipments at ${c.read}`+(alone?empty:"")
+    :c.state==="partial"?`INCOMPLETE: ${c.reason}, read at ${c.read}`+(alone?none:"")
+    :unread;
+  return (alone?"COVERAGE ONLY; ":"")+says+(view.strays?`; ALL-CLIENTS LIST INCOMPLETE: ${view.strays} without a known client left out`:"");
 }
 function exportQueue(){
-  if(!state.data)return;
-  const columns=["client","order_number","tracking_number","carrier","carrier_status","fulfillment_status","shipped_at","last_movement_at","days_without_movement","priority","case_status"];
-  const cell=v=>'"'+String(v??"").replace(/^[=+@\-\t\r]/,"'$&").replace(/"/g,'""')+'"';
-  const data=[columns,...filtered().map(r=>[clientName(r.client_id),r.order_number,r.tracking_number,r.carrier,r.carrier_status,r.fulfillment_status,r.shipped_at,r.last_movement_at,r.days,r.tier,r.case_status])];
+  const view=state.data&&coverage();
+  if(exportBlocked(view))return;
+  const columns=["client","order_number","tracking_number","carrier","carrier_status","fulfillment_status","shipped_at","last_movement_at","days_without_movement","priority","case_status","client_data"];
+  const cell=v=>'"'+String(v??"").replace(/^(\s*[=+@\-＝＋＠－]|[\t\r\n])/,"'$&").replace(/"/g,'""')+'"';
+  const rows=filtered(view), has=new Set(rows.map(r=>r.client_id)), byId=Object.fromEntries(view.clients.map(c=>[c.id,c]));
+  const data=[columns,...rows.map(r=>[clientName(r.client_id),r.order_number,r.tracking_number,r.carrier,r.carrier_status,r.fulfillment_status,r.shipped_at,r.last_movement_at,r.days,r.tier,r.case_status,clientData(byId[r.client_id],view)]),
+    ...view.clients.filter(c=>!has.has(c.id)).map(c=>[c.name,...Array(10).fill(""),clientData(c,view,true)])];
   const url=URL.createObjectURL(new Blob([data.map(row=>row.map(cell).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
   const a=document.createElement("a");a.href=url;a.download=(state.data.mode==="demo"?"SAMPLE-":"")+"shipmode-no-movement.csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
@@ -595,4 +794,4 @@ $("confirm-import").addEventListener("click",async()=>{
   try{const result=await api("/api/import",{method:"POST",body:JSON.stringify({client_id:$("import-client").value,csv:await file.text()})});$("import-result").textContent=`${result.inserted} added, ${result.updated} updated.`;await load()}catch(e){$("import-result").textContent=e.message}finally{$("confirm-import").disabled=false}
 });
 $("evidence-load").addEventListener("click",loadEvidence);
-load();setInterval(()=>{if(!document.hidden && !$("detail-dialog").open && !$("import-dialog").open && !$("update-dialog").open && !$("eod-dialog").open){load();if(state.section==="inventory")loadInventory()}},60000);
+load();setInterval(()=>{if(!document.hidden && !$("detail-dialog").open && !$("import-dialog").open && !$("update-dialog").open && !$("eod-dialog").open){autoLoad();if(state.section==="inventory")loadInventory()}},60000);

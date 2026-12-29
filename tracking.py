@@ -187,5 +187,5 @@ def sample_shipments():
                            "last_movement_at": ago(days) if moved else None,
                            "last_received_at": ago(0), "source": "Sample data",
                            "case_status": "investigating" if i == 1 else "open", "notes": "", "events": events})
-    result.append({"id": 41, "client_id": "claritymd", "order_number": "#10499", "tracking_number": "DEMO-CM-0099", "carrier": "usps", "fulfillment_status": "fulfilled", "carrier_status": "unknown", "shipped_at": None, "label_created_at": None, "last_movement_at": None, "last_received_at": None, "source": "Sample data", "case_status": "open", "notes": "", "events": []})
+    result.append({"id": len(result)+1, "client_id": "claritymd", "order_number": "#10499", "tracking_number": "DEMO-CM-0099", "carrier": "usps", "fulfillment_status": "fulfilled", "carrier_status": "unknown", "shipped_at": None, "label_created_at": None, "last_movement_at": None, "last_received_at": None, "source": "Sample data", "case_status": "open", "notes": "", "events": []})
     return result

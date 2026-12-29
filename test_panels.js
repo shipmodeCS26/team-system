@@ -592,3 +592,865 @@ test("expiry: changing the client clears both cards, whichever section is open",
   const source = fs.readFileSync(require("node:path").join(__dirname, "static/workspace.js"), "utf8");
   assert.match(source, /resetPanels\(state,\[[^\]]*"compare","stock"\]\);clearChecks\(\);/);
 });
+
+// ---- #117: No Movement never shows 0 for shipments that were not read. The whole page script runs here,
+// with invented clients, a stand-in for the page's elements and one waiting answer per request.
+const ROSTER = [{ id: "a", name: "Client A" }, { id: "b", name: "Client B" }, { id: "c", name: "Client C" }];
+const READ = "2026-12-29T10:00:00+00:00", LATER = "2026-12-29T11:30:00+00:00";
+let nextId = 1;
+const AGE = { monitoring: 1, watch: 6, urgent: 8, critical: 12 };
+// A row as tracking.classify would send it: its dates, days, scan flag and tier agree unless a test changes one.
+const daysBefore = n => new Date(Date.parse(READ) - n * 864e5).toISOString();
+const parcel = (client, tier = "watch", extra = {}) => {
+  const days = extra.days ?? AGE[tier] ?? 0, at = Number.isInteger(days) && days >= 0 ? daysBefore(days) : READ, scanned = tier !== "data_gap";
+  return { id: nextId++, client_id: client, order_number: "#" + nextId, tracking_number: "TRK-" + client + nextId, carrier: "usps",
+    carrier_status: ["delivered", "cancelled"].includes(tier) ? tier : "in_transit", fulfillment_status: "fulfilled", shipped_at: at,
+    last_movement_at: scanned ? at : null, days, tier, case_status: "open", never_scanned: !scanned, ...extra };
+};
+const NONE = { last_movement_at: null, never_scanned: true };
+const full = (client, n, extra = {}) => ({ client_id: client, shipments: n, truncated: false, skipped_statuses: [], left_out: 0, order_date_unknown: 0, environment: "production", fetched_at: READ, ...extra });
+const cut = (client, n, extra = {}) => full(client, n, { truncated: true, ...extra });
+const noKey = client => ({ client_id: client, error_code: "not_configured", error: "The main ShipSidekick key is not set." });
+const down = client => ({ client_id: client, error_code: "unavailable", error: "ShipSidekick did not respond. Try again shortly." });
+const reading = client => ({ client_id: client, loading: true });
+const workspace = (sources, shipments = [], extra = {}) => ({ mode: "ssk", clients: ROSTER, sources, shipments, queue_start: "2026-01-01",
+  not_connected: sources.filter(s => s?.error_code === "not_configured").map(s => s.client_id), loading: sources.some(s => s?.loading), as_of: READ, ...extra });
+
+function element() {
+  const inner = {}, listeners = {};
+  return { textContent: "", innerHTML: "", value: "", hidden: false, disabled: false, options: [], listeners, open: false,
+    classList: { toggle() {}, add() {}, remove() {} }, dataset: {}, setAttribute() {}, removeAttribute() {}, showModal() {}, close() {},
+    add(option) { this.options.push(option); }, addEventListener(type, fn) { listeners[type] = fn; }, querySelector(q) { return inner[q] = inner[q] || element(); } };
+}
+async function site(first, client = "all") {
+  const cells = {}, special = {}, requests = [], files = [], timers = [], intervals = [];
+  const saved = { "shipmode-client": client };
+  const document = { hidden: false, getElementById: id => cells[id] = cells[id] || element(), addEventListener() {}, querySelectorAll: () => [],
+    querySelector: q => special[q] = special[q] || Object.assign(element(), { content: "token" }),
+    createElement: () => ({ click() { files.push({ name: this.download, text: files.pending }); } }) };
+  const context = vm.createContext({ document, performance, Intl, console, addEventListener() {}, setInterval: (fn, ms) => intervals.push({ fn, ms }), clearInterval() {}, clearTimeout() {},
+    setTimeout: (fn, ms) => timers.push({ fn, ms }), localStorage: { getItem: k => saved[k], setItem() {} }, Option: function (text, value) { this.text = text; this.value = value; },
+    Blob: function (parts) { this.text = parts.join(""); }, URL: { createObjectURL: blob => { files.pending = blob.text; return "blob:x"; }, revokeObjectURL() {} },
+    AbortSignal: { timeout: ms => ({ ms }) },
+    fetch: (url, options) => new Promise((resolve, reject) => requests.push({ url, options, answer: body => resolve({ ok: true, json: async () => JSON.parse(JSON.stringify(body)) }), fail: reject })) });
+  for (const file of ["panels.js", "workspace.js"]) vm.runInContext(fs.readFileSync(require("node:path").join(__dirname, "static", file), "utf8"), context);
+  const run = code => vm.runInContext(code, context);
+  const text = id => cells[id]?.textContent ?? "";
+  const web = { cells, requests, files, timers, intervals, run, text, state: run("state"),
+    notice: () => cells["mode-notice"].querySelector(":scope > div > span").textContent,
+    missing: () => document.querySelector('[data-filter="data_gap"]').textContent,
+    table: () => cells["shipment-rows"].innerHTML,
+    counts: () => [...["count-exceptions", "count-watch", "count-urgent", "count-critical", "nav-count", "queue-total"].map(text)],
+    line: () => cells["coverage-line"]?.hidden === false ? text("coverage-line") : "",
+    choose(id) { web.state.client = id; run("render()"); },
+    show(filter) { web.state.filter = filter; run("render()"); },
+    async refresh(answer) { run("load()"); const last = requests.at(-1); answer instanceof Error ? last.fail(answer) : last.answer(answer); await flush(); await flush(); },
+    csv() { const before = files.length; run("exportQueue()"); if (files.length === before) return null;
+      return files.at(-1).text.split("\r\n").map(row => row.slice(1, -1).split('","')); } };
+  if (first !== undefined) { first instanceof Error ? requests[0].fail(first) : requests[0].answer(first); await flush(); await flush(); }
+  return web;
+}
+const all = value => Array(6).fill(value);
+const everyClient = fn => ROSTER.map(c => fn(c.id));
+// Every place a count can appear, in one string.
+const everything = web => [...web.counts(), web.missing(), web.text("showing"), web.text("monitoring-count"), web.notice()].join(" | ");
+const zeroShown = web => /(^|[^\d:.,-])0(?![\d:.,-])/.test(everything(web));
+
+for (const [name, make, single, word] of [
+  ["read failed", down, "—", "Not loaded"], ["no key", noKey, "—", "Not connected"], ["loading", reading, "…", "Loading shipments"]]) {
+  test(`#117 ${name}: no count is 0, for one client or all`, async () => {
+    const web = await site(workspace(everyClient(make)));
+    for (const client of ["all", "a"]) {
+      web.choose(client);
+      assert.deepStrictEqual(web.counts(), all(single), client);
+      assert.ok(!zeroShown(web), everything(web));
+      assert.match(web.table(), new RegExp(word));
+      assert.doesNotMatch(web.table(), /No shipments match|Import this/);
+      assert.ok(web.line().includes("Client A"), web.line());
+    }
+  });
+}
+
+test("#117 a full read shows its numbers, and a real zero stays 0 everywhere", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.deepStrictEqual(web.counts(), ["1", "1", "0", "0", "1", "1"]);
+  assert.strictEqual(web.line(), "");
+  web.choose("b");
+  assert.deepStrictEqual(web.counts(), all("0"));
+  assert.match(web.table(), /No shipments match this view/);
+  assert.doesNotMatch(web.table(), /Import/);
+  assert.match(web.missing(), /\(0\)/);
+  assert.strictEqual(web.text("showing"), "0 shipments");
+  assert.match(web.text("monitoring-count"), /^0 under 5 days/);
+  assert.match(web.notice(), /Client A 1, Client B 0, Client C 0\./);
+});
+
+test("#117 a cut-off list shows 1+, never 1 or 0, and says so with rows on screen", async () => {
+  const web = await site(workspace([cut("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  for (const client of ["all", "a"]) {
+    web.choose(client);
+    assert.deepStrictEqual(web.counts(), ["1+", "1+", "—", "—", "1+", "1+"], client);
+    assert.match(web.missing(), /\(—\)/);
+    assert.match(web.text("showing"), /of 1\+ shipments/);
+    assert.match(web.text("monitoring-count"), /^— under 5 days/);
+    assert.match(web.line(), /Partly read: Client A \(list cut off\)/);
+    assert.match(web.table(), /TRK-a/);
+  }
+  assert.match(web.notice(), /Client A 1\+ \(list cut off\), Client B 0/);
+});
+
+test("#117 a cut-off list with no rows is never 0", async () => {
+  const web = await site(workspace([cut("a", 0), full("b", 0), full("c", 0)]));
+  for (const client of ["all", "a"]) {
+    web.choose(client);
+    assert.deepStrictEqual(web.counts(), all("—"));
+    assert.match(web.table(), /None found in what was read/);
+    assert.match(web.text("showing"), /None found in what was read/);
+  }
+  assert.match(web.notice(), /Client A none found in the part read \(list cut off\)/);
+  assert.doesNotMatch(web.notice(), /Client A 0/);
+});
+
+test("#117 a status that was not read is named and makes the store partly read", async () => {
+  const web = await site(workspace([full("a", 1, { skipped_statuses: ["unknown", "failure"] }), full("b", 0), full("c", 0)], [parcel("a")]), "a");
+  assert.strictEqual(web.counts()[0], "1+");
+  assert.match(web.line(), /unknown, failure not read/);
+});
+
+test("#117 all clients: each group is named apart and empty groups are left out", async () => {
+  const web = await site(workspace([cut("a", 1), noKey("b"), down("c")], [parcel("a")]));
+  assert.deepStrictEqual(web.counts().slice(0, 2), ["1+", "1+"]);
+  assert.match(web.line(), /^0 of 3 clients fully read\. Partly read: Client A \(list cut off\)\. Not read: Client B \(no key\), Client C \(ShipSidekick did not respond/);
+  assert.doesNotMatch(web.line(), /Loading/);
+  assert.strictEqual(web.text("side-connection"), "Connected · Client A (partly read)");
+});
+
+test("#117 clients that share a reason are named together, once", async () => {
+  const web = await site(workspace([down("a"), noKey("b"), down("c")]));
+  assert.strictEqual(web.line(), "0 of 3 clients fully read. Not read: Client A, Client C (ShipSidekick did not respond. Try again shortly), Client B (no key).");
+});
+
+test("#117 one failed store makes the all-clients count a minimum; the others keep their own numbers", async () => {
+  const web = await site(workspace([full("a", 1), down("b"), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(web.counts()[0], "1+");
+  assert.match(web.line(), /^2 of 3 clients fully read\. Not read: Client B/);
+  web.choose("a"); assert.strictEqual(web.counts()[0], "1"); assert.strictEqual(web.line(), "");
+  web.choose("b"); assert.deepStrictEqual(web.counts(), all("—"));
+  web.choose("c"); assert.deepStrictEqual(web.counts(), all("0"));
+});
+
+test("#117 loading together with a failure stays loading for all clients", async () => {
+  const web = await site(workspace([full("a", 1), down("b"), reading("c")], [parcel("a")]));
+  assert.deepStrictEqual(web.counts(), all("…"));
+  assert.match(web.text("showing"), /of … shipments/);
+  assert.match(web.line(), /Loading: Client C\. Not read: Client B/);
+  assert.ok(web.timers.some(t => t.ms === 5000), "checks again soon");
+});
+
+// Each of these is one client's entry that must never count as a complete read.
+const without = key => { const s = full("a", 1); delete s[key]; return s; };
+const UNCLEAR = { ...Object.fromEntries([undefined, null, "", "staging", ["test"]].map(v => ["environment = " + JSON.stringify(v), [full("a", 1, { environment: v })]])), "missing entry": [], "null entry": [null], "text entry": ["a"], "two entries": [full("a", 1), full("a", 1)], "good and failed entries": [full("a", 1), down("a")],
+  "success with an error": [full("a", 1, { error_code: "unavailable", error: "x" })], "success with only an error text": [full("a", 1, { error: "x" })],
+  "success still loading": [full("a", 1, { loading: true })], "loading as text": [full("a", 1, { loading: "false" })], "only loading, as text": [{ client_id: "a", loading: "true" }], "an error although rows came": [down("a")], "loading with a count": [{ ...reading("a"), shipments: 1 }],
+  "loading with an error": [{ ...down("a"), loading: true }], "an error with a count": [{ ...down("a"), shipments: 1 }], "error code of the wrong kind": [{ client_id: "a", error_code: 7 }], "empty entry": [{ client_id: "a" }] };
+for (const [key, values] of Object.entries({ shipments: [null, "1", -1, 1.5, 0, 2, true, [1]], truncated: [null, "false", 0, 1, {}], skipped_statuses: [null, "", "unknown", {}, [null], [""], [3]],
+  fetched_at: [null, "", "soon", 5, "2026-12-29", "2026-02-30T10:00:00+00:00", "2026-12-29T10:00:00"] })) {
+  UNCLEAR[key + " missing"] = [without(key)];
+  for (const value of values) UNCLEAR[`${key} = ${JSON.stringify(value)}`] = [full("a", 1, { [key]: value })];
+}
+for (const [name, entries] of Object.entries(UNCLEAR)) {
+  test(`#117 unclear answer, ${name}: a minimum with rows, — without`, async () => {
+    const sources = [...entries, full("b", 0), full("c", 0)];
+    const web = await site(workspace(sources, [parcel("a")], { not_connected: [] }));
+    for (const client of ["all", "a"]) {
+      web.choose(client);
+      assert.deepStrictEqual(web.counts(), ["1+", "1+", "—", "—", "1+", "1+"], client);
+      assert.match(web.line(), /Unclear: Client A/);
+    }
+    assert.match(web.csv()[1].at(-1), /^INCOMPLETE: server answer unclear/);
+    assert.doesNotMatch(web.text("side-connection"), /Client A/);
+    assert.match(web.notice(), /Client A 1\+ \(server answer unclear\)/);
+    if (name === "an error although rows came") return;  // without rows this is a plain failed read
+    const none = await site(workspace(sources.map(s => s?.shipments === 0 && s.client_id === "a" ? { ...s, shipments: 1 } : s), [], { not_connected: [] }), "a");
+    assert.deepStrictEqual(none.counts(), all("—"));
+    assert.match(none.table(), /answer for this client is unclear/);
+  });
+}
+
+test("#117 a not-connected list that contradicts or cannot be read is unclear", async () => {
+  for (const not_connected of [["a"], null, "a", {}, [["a"]], [null]]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { not_connected }), "a");
+    assert.strictEqual(web.counts()[0], "1+", JSON.stringify(not_connected));
+  }
+  const listed = await site(workspace([full("b", 0), full("c", 0)], [], { not_connected: ["a"] }), "a");
+  assert.match(listed.table(), /Not connected/);
+});
+
+test("#117 an answer without any source list is never complete", async () => {
+  for (const sources of [undefined, null, {}, "x"]) {
+    const web = await site({ ...workspace([]), sources });
+    assert.deepStrictEqual(web.counts(), all("—"));
+    assert.match(web.table(), /Not loaded/);
+  }
+});
+
+test("#117 a shipment for an unknown client is excluded everywhere and makes all clients incomplete", async () => {
+  for (const client_id of ["zz", null, undefined, 7, "A", "constructor"]) {
+    const stray = parcel("a", "critical", { client_id, tracking_number: "FOREIGN-9", order_number: "#FOREIGN" });
+    const web = await site(workspace(everyClient(id => full(id, id === "a" ? 1 : 0)), [parcel("a"), stray]));
+    web.show("all");
+    assert.deepStrictEqual(web.counts(), ["1+", "1+", "—", "—", "1+", "1+"], String(client_id));
+    assert.match(web.line(), /1 shipment came back without a known client and is not shown/);
+    for (const client of ["all", "a", "b"]) {
+      web.choose(client);
+      assert.ok(!web.table().includes("FOREIGN"));
+      assert.ok(!JSON.stringify(web.csv()).includes("FOREIGN"));
+    }
+    web.choose("all");
+    assert.ok(web.csv().slice(1).every(row => /ALL-CLIENTS LIST INCOMPLETE/.test(row.at(-1))));
+    web.choose("a");
+    assert.strictEqual(web.counts()[0], "1");
+    assert.ok(web.csv().slice(1).every(row => !/ALL-CLIENTS/.test(row.at(-1))));
+  }
+});
+
+test("#117 a row the page cannot use is left out and its client is unclear", async () => {
+  for (const bad of [{ tier: "constructor" }, { tier: null }, { id: null }, { carrier: null }, { days: null }, { days: "6" }]) {
+    const web = await site(workspace([full("a", 2), full("b", 0), full("c", 0)], [parcel("a"), parcel("a", "watch", { ...bad, tracking_number: "BROKEN" })]), "a");
+    assert.strictEqual(web.counts()[0], "1+", JSON.stringify(bad));
+    assert.ok(!web.table().includes("BROKEN"));
+  }
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a"), null, "x"]));
+  assert.strictEqual(web.counts()[0], "1+");
+});
+
+test("#117 an unusable row counts against its client even when the server's count matches the good rows", async () => {
+  const rows = () => [parcel("a"), parcel("a", "watch", { tier: "odd" })];
+  const ssk = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], rows()));
+  const live = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: rows(), as_of: READ });
+  for (const web of [ssk, live]) for (const client of ["all", "a"]) { web.choose(client); assert.strictEqual(web.counts()[0], "1+"); }
+});
+
+test("#117 shipment details never open a row without a known client", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("zz", "watch", { id: 900001 }), parcel("a")]));
+  web.run("details(900001)");
+  assert.strictEqual(web.state.selected, null);
+});
+
+test("#117 an unusable client or shipment list is a failed refresh and keeps the last good data", async () => {
+  const good = () => workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]);
+  for (const bad of [null, [], {}, { ...good(), clients: undefined }, { ...good(), clients: [] }, { ...good(), clients: [null] }, { ...good(), clients: [{ id: "a" }] },
+    { ...good(), clients: [...ROSTER, ROSTER[0]] }, { ...good(), clients: [...ROSTER, { id: "a", name: "Client D" }] }, { ...good(), clients: [...ROSTER, { id: "d", name: "Client A" }] }, { ...good(), clients: [{ id: "all", name: "X" }] }, { ...good(), clients: [{ id: " ", name: "X" }] },
+    { ...good(), shipments: null }, { ...good(), shipments: {} }, { ...good(), shipments: "" }, { ...good(), shipments: "x" }, { ...good(), mode: "other" }]) {
+    const web = await site(good());
+    await web.refresh(bad);
+    assert.strictEqual(web.counts()[0], "1", JSON.stringify(bad)?.slice(0, 80));
+    assert.match(web.text("as-of"), /Update failed/);
+    assert.strictEqual(web.csv(), null);
+    const first = await site(bad);
+    assert.match(first.table(), /Unable to load shipments/);
+    assert.strictEqual(first.state.data, null);
+  }
+});
+
+test("#117 a filter that finds nothing is 0 in a full read and — in a partial one", async () => {
+  for (const [entry, expected, words] of [[full("a", 1), "0", "No shipments match"], [cut("a", 1), "—", "None found in what was read"]]) {
+    const web = await site(workspace([entry, full("b", 0), full("c", 0)], [parcel("a")]), "a");
+    for (const change of [{ search: "nothing" }, { search: "", carrier: "ups" }, { carrier: "all", filter: "never" }]) {
+      Object.assign(web.state, change); web.run("render()");
+      assert.strictEqual(web.text("queue-total"), expected, JSON.stringify(change));
+      assert.match(web.table(), new RegExp(words));
+    }
+  }
+});
+
+test("#117 the notes about left-out and unconfirmed shipments stay, labelled as counts from what was read", async () => {
+  const web = await site(workspace([cut("a", 0, { left_out: 5, order_date_unknown: 2 }), full("b", 0), full("c", 0)]));
+  assert.match(web.notice(), /From the shipments actually read: 5 left out: ordered or shipped before 2026.*2 kept with an unconfirmed order date/);
+  for (const left_out of [undefined, null, "5", -1]) {
+    const odd = await site(workspace([full("a", 0, { left_out }), full("b", 0), full("c", 0)]));
+    assert.match(odd.notice(), /Left-out count not reported for Client A/);
+    assert.doesNotMatch(odd.notice(), /NaN|undefined|left out:/);
+  }
+});
+
+test("#117 delivered is not counted when it was never asked for", async () => {
+  const web = await site(workspace(everyClient(id => full(id, 0))));
+  assert.doesNotMatch(web.text("monitoring-count"), /delivered/);
+});
+
+test("#117 sample mode keeps its numbers; a client without a source stays not connected", async () => {
+  const web = await site({ mode: "demo", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a"), parcel("b", "delivered")], as_of: READ });
+  assert.deepStrictEqual(web.counts(), ["1", "1", "0", "0", "1", "1"]);
+  assert.strictEqual(web.text("monitoring-count"), "0 under 5 days · 1 delivered");
+  assert.strictEqual(web.line(), "");
+  web.choose("c");
+  assert.deepStrictEqual(web.counts(), all("—"));
+  assert.match(web.table(), /Not connected/);
+  web.choose("all");
+  const rows = web.csv();
+  assert.match(web.files.at(-1).name, /^SAMPLE-/);
+  assert.ok(rows.slice(1).every(r => /^(COVERAGE ONLY; )?SAMPLE DATA/.test(r.at(-1))));
+  assert.match(rows.at(-1).at(-1), /NOT LOADED/);
+});
+
+const HEAD = ["client", "order_number", "tracking_number", "carrier", "carrier_status", "fulfillment_status", "shipped_at", "last_movement_at", "days_without_movement", "priority", "case_status", "client_data"];
+const blank = Array(10).fill("");
+test("#117 CSV: every selected client has a record that says how complete it is", async () => {
+  const web = await site(workspace([full("a", 1), cut("b", 1), down("c")], [parcel("a"), parcel("b", "monitoring")]));
+  const rows = web.csv();
+  assert.deepStrictEqual(rows[0], HEAD);
+  assert.strictEqual(rows[1].at(-1), `SERVER-REPORTED FULL READ of open shipments at ${READ}`);
+  assert.deepStrictEqual(rows[2], ["Client B", ...blank, `COVERAGE ONLY; INCOMPLETE: list cut off, read at ${READ}; NO MATCHING ROWS IN WHAT WAS READ`]);
+  assert.deepStrictEqual(rows[3], ["Client C", ...blank, "COVERAGE ONLY; NOT LOADED: ShipSidekick did not respond. Try again shortly."]);
+  assert.strictEqual(rows.length, 4);
+});
+
+test("#117 CSV: a full read with nothing to show, and a server list that misses a client", async () => {
+  const web = await site(workspace([full("a", 0), full("b", 0)]));
+  const rows = web.csv();
+  assert.deepStrictEqual(rows[1], ["Client A", ...blank, `COVERAGE ONLY; SERVER-REPORTED FULL READ of open shipments at ${READ}; NO ROWS MATCH THIS VIEW`]);
+  assert.deepStrictEqual(rows[3], ["Client C", ...blank, "COVERAGE ONLY; INCOMPLETE: server answer unclear; NO MATCHING ROWS IN WHAT WAS READ"]);
+});
+
+test("#117 CSV: one client's file never holds another client", async () => {
+  const web = await site(workspace([full("a", 1), cut("b", 1), down("c")], [parcel("a"), parcel("b")]), "b");
+  const rows = web.csv();
+  assert.deepStrictEqual(rows.slice(1).map(r => r[0]), ["Client B"]);
+  assert.ok(!JSON.stringify(rows).includes("Client A"));
+});
+
+test("#117 CSV: live mode says completeness is not proven", async () => {
+  const web = await site({ mode: "live", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a")], as_of: READ });
+  const rows = web.csv(), words = "NOT PROVEN: live feeds have no completeness record";
+  assert.strictEqual(rows[1].at(-1), words);
+  assert.match(rows[2].at(-1), new RegExp("^COVERAGE ONLY; " + words + "; NO MATCHING ROWS"));
+  assert.match(rows[3].at(-1), /^COVERAGE ONLY; NOT LOADED/);
+  assert.strictEqual(web.counts()[0], "1");
+});
+
+test("#117 CSV: unsafe text in a name or a reason cannot become a formula", async () => {
+  const clients = [{ id: "a", name: '=HYPERLINK("x")' }, ...ROSTER.slice(1)];
+  const web = await site(workspace([{ client_id: "a", error_code: "unavailable", error: 'bad "quote"' }, full("b", 0), full("c", 0)], [], { clients }), "a");
+  web.csv();
+  const line = web.files.at(-1).text.split("\r\n")[1];
+  assert.ok(line.startsWith(`"'=HYPERLINK(""x"")"`), line);
+  assert.ok(line.endsWith(`"COVERAGE ONLY; NOT LOADED: bad ""quote"""`), line);
+});
+
+test("#117 export is off while a selected client is loading, and only then", async () => {
+  const web = await site(workspace([full("a", 1), reading("b"), full("c", 0)], [parcel("a")]));
+  for (const [client, off] of [["all", true], ["b", true], ["a", false]]) {
+    web.choose(client);
+    assert.strictEqual(web.cells["export-button"].disabled, off, client);
+    assert.strictEqual(web.csv() === null, off, client);
+    assert.strictEqual(/still loading/.test(web.text("export-note")) && !web.cells["export-note"].hidden, off, client);
+  }
+});
+
+test("#117 a failed first load has nothing to show or export, then recovers", async () => {
+  const web = await site(new Error("offline"));
+  assert.strictEqual(web.cells["export-button"].disabled, true);
+  assert.match(web.text("export-note"), /Export is off until the page updates again/);
+  assert.strictEqual(web.csv(), null);
+  assert.ok(!zeroShown({ ...web, notice: () => "", missing: () => "" }));
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(web.counts()[0], "1");
+  assert.strictEqual(web.cells["export-button"].disabled, false);
+  assert.strictEqual(web.cells["export-note"].hidden, true);
+  assert.strictEqual(web.cells["load-error"].hidden, true);
+  assert.strictEqual(web.cells["client-select"].options.length, 3);
+});
+
+test("#117 a failed refresh keeps the data and its original read time, and turns export off until one succeeds", async () => {
+  const good = at => workspace(everyClient(id => full(id, id === "a" ? 1 : 0, { fetched_at: at })), [parcel("a")], { as_of: at });
+  const web = await site(good(READ));
+  const read = web.run(`date(${JSON.stringify(READ)},true)`), later = web.run(`date(${JSON.stringify(LATER)},true)`);
+  await web.refresh(new Error("offline"));
+  assert.strictEqual(web.counts()[0], "1");
+  assert.match(web.text("as-of"), /Update failed — data may be stale/);
+  assert.ok(web.text("as-of").includes(read), web.text("as-of"));
+  web.choose("a"); web.show("all");
+  assert.strictEqual(web.cells["export-button"].disabled, true, "drawing again does not turn it back on");
+  assert.strictEqual(web.csv(), null, "the function checks too");
+  await web.refresh(good(LATER));
+  assert.ok(web.text("as-of").includes(later) && !/failed/.test(web.text("as-of")));
+  assert.strictEqual(web.cells["export-button"].disabled, false);
+  assert.ok(web.csv()[1].at(-1).includes(LATER));
+});
+
+test("#117 when no store was read the page never shows a read time", async () => {
+  for (const make of [down, noKey, reading]) {
+    const web = await site(workspace(everyClient(make), [], { as_of: new Date().toISOString() }));
+    assert.strictEqual(web.text("as-of"), "Nothing read yet");
+    await web.refresh(new Error("offline"));
+    assert.match(web.text("as-of"), /Update failed/);
+    assert.doesNotMatch(web.text("as-of"), /just now|ago/);
+  }
+});
+
+test("#117 the read time is the oldest store actually read, whatever as_of says", async () => {
+  const web = await site(workspace([full("a", 0, { fetched_at: LATER }), full("b", 0), down("c")], [], { as_of: LATER }));
+  assert.ok(web.text("as-of").includes(web.run(`date(${JSON.stringify(READ)},true)`)));
+});
+
+test("#117 a late answer or failure from an older refresh changes nothing", async () => {
+  const make = n => workspace(everyClient(id => full(id, id === "a" ? n : 0)), Array.from({ length: n }, () => parcel("a")));
+  const web = await site(make(1));
+  for (const late of ["answer", "fail"]) {
+    web.run("load();load()");
+    const [older, newer] = web.requests.slice(-2);
+    newer.answer(make(2)); await flush(); await flush();
+    late === "fail" ? older.fail(new Error("late")) : older.answer(make(3)); await flush(); await flush();
+    assert.strictEqual(web.counts()[0], "2");
+    assert.doesNotMatch(web.text("as-of"), /failed/);
+    assert.strictEqual(web.cells["export-button"].disabled, false);
+  }
+  web.run("load();load()");
+  const [older, newer] = web.requests.slice(-2);
+  newer.fail(new Error("offline")); await flush(); await flush();
+  older.answer(make(4)); await flush(); await flush();
+  assert.strictEqual(web.counts()[0], "2");
+  assert.match(web.text("as-of"), /Update failed/);
+  assert.strictEqual(web.csv(), null);
+});
+
+test("#117 a store goes from — to its number and back", async () => {
+  const bad = workspace([down("a"), full("b", 0), full("c", 0)]), good = workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]);
+  const web = await site(bad, "a");
+  assert.strictEqual(web.counts()[0], "—");
+  await web.refresh(good); assert.strictEqual(web.counts()[0], "1");
+  await web.refresh(bad); assert.deepStrictEqual(web.counts(), all("—"));
+});
+
+test("#117 a chosen client that leaves the client list is not read, never 0", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]), "a");
+  await web.refresh(workspace([full("b", 0), full("c", 0)], [], { clients: ROSTER.slice(1) }));
+  assert.deepStrictEqual(web.counts(), all("—"));
+  assert.match(web.line(), /no longer on the client list/);
+  assert.strictEqual(web.csv(), null);
+});
+
+test("#117 the export button starts off, and the page has a place for both messages", () => {
+  const html = fs.readFileSync(require("node:path").join(__dirname, "templates/workspace.html"), "utf8");
+  assert.match(html, /id="export-button" disabled/);
+  assert.match(html, /id="coverage-line"[^>]*role="status"[^>]*hidden/);
+  assert.match(html, /id="export-note"[^>]*hidden/);
+  assert.ok(html.indexOf('id="movement-section"') < html.indexOf('id="export-note"'), "not shown on other sections");
+  assert.ok(html.indexOf('id="coverage-line"') < html.indexOf('id="shipment-rows"'));
+});
+
+// PR #118 review: rows that share an ID, malformed row fields, and coverage-only records.
+const detail = web => web.cells["detail-content"]?.innerHTML ?? "";
+test("#117 two clients' rows with one ID: neither is shown or opened, and neither client is complete", async () => {
+  for (const order of [["a", "b"], ["b", "a"]]) {
+    const rows = [...order.map(c => parcel(c, "watch", { id: 900001, tracking_number: "SHARED-" + c })), parcel("b")];
+    const web = await site(workspace([full("a", 1), full("b", 2), full("c", 0)], rows));
+    for (const [client, expected] of [["all", "1+"], ["a", "—"], ["b", "1+"]]) {
+      web.choose(client);
+      assert.strictEqual(web.counts()[0], expected, client);
+      assert.match(web.line(), /Unclear/);
+      web.run("details(900001)");
+      assert.strictEqual(web.state.selected, null);
+      assert.ok(!(detail(web) + web.table() + JSON.stringify(web.csv())).includes("SHARED"));
+    }
+    web.choose("c"); assert.strictEqual(web.counts()[0], "0", "another client is not affected");
+  }
+});
+
+test("#117 a repeated ID within one client, or shared with an unknown or unusable row, is ambiguous too", async () => {
+  for (const other of [parcel("a"), parcel("zz"), parcel("a", "odd")]) {
+    const web = await site(workspace([full("a", other.client_id === "a" ? 2 : 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { id: 900002 }), { ...other, id: 900002 }]), "a");
+    assert.strictEqual(web.counts()[0], "—");
+    web.run("details(900002)");
+    assert.strictEqual(web.state.selected, null);
+  }
+});
+
+test("#117 details open only for the chosen client", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 1), full("c", 0)], [parcel("a", "watch", { id: 900003, tracking_number: "ONLY-A" }), parcel("b")]), "b");
+  web.run("details(900003)");
+  assert.strictEqual(web.state.selected, null);
+  for (const client of ["a", "all"]) {
+    web.choose(client); web.state.selected = null; web.run("details(900003)");
+    assert.strictEqual(web.state.selected, 900003);
+    assert.match(detail(web), /ONLY-A/);
+  }
+});
+
+const TEXT = ["order_number", "tracking_number", "carrier_status", "fulfillment_status", "case_status", "notes", "reason", "anchor_source", "tracking_url", "ssk_id"];
+const DATES = ["shipped_at", "label_created_at", "last_movement_at", "last_received_at", "anchor_at"];
+const BROKEN = [...TEXT.flatMap(k => [{ toString: null }, 5, [], true, "\ud800"].map(v => [k, v])), ...DATES.flatMap(k => [{ toString: null }, 5, "soon", "5", "2026-99-99", true].map(v => [k, v])),
+  ...[undefined, null, "false", 0].map(v => ["never_scanned", v]), ...[["critical"], { toString: null }, 5].map(v => ["tier", v]), ["days", { toString: null }], ["days", -1], ["id", 1.5], ["id", 2 ** 60],
+  ...["x", {}, [null], ["x"], [5], [{ description: {} }], [{ at: "soon" }], [{ at: {} }], ...["false", "true", 0, 1, {}, []].map(movement => [{ description: "Label created", at: READ, movement }])].map(v => ["events", v]), ...["x", {}, [null], [5], [{ name: {} }], [{ sku: 5 }], [{ qty: "2" }]].map(v => ["items", v])];
+test("#117 a refresh with any malformed row field never replaces good rows with a plain number", async () => {
+  for (const [key, value] of BROKEN) {
+    const name = `${key} = ${JSON.stringify(value)}`;
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+    const bad = parcel("a", "watch", { tracking_number: "BROKEN", [key]: value });
+    await web.refresh(workspace([full("a", 2, { fetched_at: LATER }), full("b", 0), full("c", 0)], [parcel("a"), bad]));
+    for (const client of ["all", "a"]) for (const filter of ["exceptions", "all", "never"]) {
+      web.choose(client); web.show(filter);
+      assert.strictEqual(web.counts()[0], "1+", name);
+      assert.ok(!web.table().includes("BROKEN"), name);
+    }
+    assert.match(web.line(), /Unclear: Client A/, name);
+    assert.strictEqual(web.cells["load-error"].hidden, true, name);
+    await web.refresh(workspace([full("a", 2), full("b", 0), full("c", 0)], [parcel("a"), parcel("a")]));
+    assert.strictEqual(web.counts()[0], "2", name);
+  }
+});
+
+test("#117 a row that has no age may only have an empty one", async () => {
+  for (const tier of ["data_gap", "delivered", "cancelled"]) for (const [days, expected] of [[null, "1"], [undefined, "1"], ["6", "—"], [{ toString: null }, "—"], [-1, "—"]]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, { ...NONE, shipped_at: null, days })]), "a");
+    web.show("all");
+    assert.strictEqual(web.text("queue-total"), expected, tier + JSON.stringify(days));
+  }
+});
+
+test("#117 a malformed first answer is a minimum too, and later failures keep it", async () => {
+  const web = await site(workspace([full("a", 2), full("b", 0), full("c", 0)], [parcel("a"), parcel("a", "watch", { tracking_number: { toString: null } })]));
+  assert.strictEqual(web.counts()[0], "1+");
+  await web.refresh(new Error("offline"));
+  assert.strictEqual(web.counts()[0], "1+");
+  assert.match(web.text("as-of"), /Update failed/);
+});
+
+test("#117 a row with its optional fields missing or empty is still a normal shipment", async () => {
+  for (const empty of [undefined, null, ""]) {
+    const row = parcel("a", "data_gap", { days: null, ...Object.fromEntries([...TEXT, ...DATES].map(k => [k, empty])), never_scanned: true });
+    if (empty !== "") Object.assign(row, { events: empty, items: empty });
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
+    web.show("all");
+    assert.deepStrictEqual([web.text("queue-total"), web.line()], ["1", ""]);
+    web.run(`details(${row.id})`);
+    assert.strictEqual(web.state.selected, row.id);
+  }
+});
+
+test("#117 details show a full row's events", async () => {
+  const row = parcel("a", "watch", { events: [{ at: READ, status: "in_transit", description: "Arrived", movement: true }], items: [{ sku: "S", name: "N", qty: 2 }] });
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
+  assert.strictEqual(web.counts()[0], "1");
+  web.run(`details(${row.id})`);
+  assert.match(detail(web), /Arrived/);
+});
+
+test("#117 if drawing a new answer fails, everything goes back to the last good answer", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { tracking_number: "GOOD" })]));
+  const seen = () => [web.counts(), web.missing(), web.table(), web.notice(), web.text("side-connection"), web.text("showing"), web.line()];
+  const before = seen(), data = web.state.data;
+  assert.ok(web.csv());
+  for (const step of ["updateExport", "showReadTime", "showSources", "amount"]) {
+    web.run(`{ const real = ${step}; ${step} = (...x) => { if (state.data?.queue_start === "bad") throw new Error("drawing failed"); return real(...x); }; }`);
+    await web.refresh(workspace([full("a", 2, { fetched_at: LATER }), full("b", 0), full("c", 0)], [parcel("a"), parcel("a")], { queue_start: "bad" }));
+    assert.strictEqual(web.state.data, data, step);
+    assert.deepStrictEqual(seen(), before, step);
+    assert.match(web.text("as-of"), /Update failed/);
+    assert.ok(web.text("as-of").includes(web.run(`date(${JSON.stringify(READ)},true)`)));
+    assert.match(web.text("load-error"), /drawing failed/);
+    assert.strictEqual(web.csv(), null);
+    web.choose("a"); web.choose("all");
+    assert.deepStrictEqual(seen(), before, "still the good data when drawn again");
+  }
+  await web.refresh(workspace([full("a", 2), full("b", 0), full("c", 0)], [parcel("a"), parcel("a")]));
+  assert.strictEqual(web.counts()[0], "2");
+  assert.ok(web.csv());
+});
+
+test("#117 if drawing the very first answer fails, no number stays on the page", async () => {
+  const web = await site();
+  web.run(`{ const real = updateExport; updateExport = view => { if (state.data?.queue_start === "bad") throw new Error("drawing failed"); return real(view); }; }`);
+  web.requests[0].answer(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { queue_start: "bad" })); await flush(); await flush();
+  assert.strictEqual(web.state.data, null);
+  assert.deepStrictEqual(web.counts(), all("—"));
+  assert.ok(!/\d/.test(web.missing() + web.text("showing") + web.text("monitoring-count") + web.notice() + web.table().replace(/<[^>]*>/g, "")));
+  assert.strictEqual(web.csv(), null);
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(web.counts()[0], "1");
+  assert.strictEqual(web.cells["client-select"].options.length, 3, "clients are listed once");
+});
+
+test("#117 other malformed parts of an answer never stop the page or show nonsense", async () => {
+  for (const extra of [{ queue_start: { toString: null } }, { queue_start: null }, { shopify_orders: 5 }, { shopify_orders: {} }, { daily_orders: 5 }, { as_of: { toString: null } }]) {
+    const row = parcel("a", "watch", { ssk_id: "x" });
+    const web = await site(workspace([full("a", 1, { left_out: 2 }), full("b", 0), full("c", 0)], [row], extra));
+    assert.strictEqual(web.counts()[0], "1", JSON.stringify(extra));
+    assert.doesNotMatch(web.notice(), /NaN|undefined|null/);
+    web.run(`details(${row.id})`);
+    assert.strictEqual(web.state.selected, row.id);
+  }
+  for (const as_of of [undefined, null, "soon", { toString: null }]) {
+    const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [parcel("a")], as_of });
+    assert.strictEqual(web.counts()[0], "1");
+    assert.strictEqual(web.text("as-of"), "Queue calculated · time not reported");
+  }
+});
+
+test("#117 CSV: a real shipment without a tracking number can be told from a coverage-only record", async () => {
+  const web = await site(workspace([full("a", 1), cut("b", 0), down("c")], [parcel("a", "critical", { tracking_number: "", order_number: null })]));
+  assert.strictEqual(web.counts()[0], "1+");
+  const rows = web.csv().slice(1), shipments = rows.filter(r => !r.at(-1).startsWith("COVERAGE ONLY; "));
+  assert.deepStrictEqual(shipments.map(r => [r[0], r[2], r[3], r[9]]), [["Client A", "", "usps", "critical"]]);
+  assert.deepStrictEqual(rows.filter(r => r.at(-1).startsWith("COVERAGE ONLY; ")).map(r => r[0]), ["Client B", "Client C"]);
+  const clear = await site(workspace([full("a", 0), full("b", 0), full("c", 0)]));
+  assert.ok(clear.csv().slice(1).every(r => /^COVERAGE ONLY; SERVER-REPORTED FULL READ/.test(r.at(-1))));
+});
+
+test("#117 the README tells people to count by the marker, not by the tracking number", () => {
+  const text = fs.readFileSync(require("node:path").join(__dirname, "README.md"), "utf8").replace(/\s+/g, " ");
+  assert.match(text, /starts with `COVERAGE ONLY`/);
+  assert.doesNotMatch(text, /it has no tracking number, so do not count it/);
+});
+
+// Second PR #118 review: values that only look right, and returning completely to the page before a failure.
+test("#117 a tier that is not plain text is never a false all-clear", async () => {
+  for (const extra of [[], [parcel("a")]]) {
+    const odd = parcel("a", "critical", { tier: ["critical"], days: 10, tracking_number: "ODD" });
+    const web = await site(workspace([full("a", 1 + extra.length), full("b", 0), full("c", 0)], [odd, ...extra]));
+    for (const client of ["all", "a"]) for (const filter of ["exceptions", "all"]) {
+      web.choose(client); web.show(filter);
+      assert.strictEqual(web.counts()[0], extra.length ? "1+" : "—");
+      assert.ok(!web.counts().includes("0") && !web.table().includes("ODD") && !/No shipments match/.test(web.table()));
+      assert.match(web.line(), /Unclear: Client A/);
+      assert.match(web.csv()[1].at(-1), /INCOMPLETE: server answer unclear/);
+    }
+  }
+});
+
+test("#117 a row that contradicts itself is left out", async () => {
+  const wrong = [["monitoring", { days: 12 }], ["monitoring", { days: 5 }], ["watch", { days: 4 }], ["watch", { days: 7 }], ["urgent", { days: 6 }], ["urgent", { days: 10 }], ["critical", { days: 9 }],
+    ["watch", { never_scanned: true }], ["watch", { last_movement_at: null }], ["delivered", { carrier_status: "in_transit" }], ["cancelled", { carrier_status: "in_transit" }], ["watch", { carrier_status: "delivered" }], ["watch", { carrier_status: "cancelled" }]];
+  for (const [tier, extra] of wrong) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, extra)]), "a");
+    assert.deepStrictEqual(web.counts(), all("—"), tier + JSON.stringify(extra));
+  }
+  for (const [tier, days] of [["monitoring", 0], ["monitoring", 4], ["watch", 5], ["watch", 6], ["urgent", 7], ["urgent", 9], ["critical", 10], ["critical", 400]]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, { days })]), "a");
+    web.show("all");
+    assert.strictEqual(web.text("queue-total"), "1", tier + days);
+  }
+});
+
+test("#117 details call a scan physical only when the server says exactly that", async () => {
+  for (const [movement, words] of [[true, "Physical scan"], [false, "Does not reset movement clock"], [undefined, "Scan type not reported"], [null, "Scan type not reported"]]) {
+    const row = parcel("a", "watch", { events: [{ description: "Label created", at: READ, movement }] });
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [row]), "a");
+    web.run(`details(${row.id})`);
+    const found = ["Physical scan", "Does not reset movement clock", "Scan type not reported"].filter(w => detail(web).includes(w));
+    assert.deepStrictEqual(found, [words]);
+  }
+});
+
+test("#117 details and the table never print code or 'undefined' for an unusual value", async () => {
+  const row = parcel("a", "data_gap", { days: undefined, shipped_at: null, carrier: "constructor", carrier_status: "constructor", case_status: "constructor" });
+  const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [row], as_of: READ }, "a");
+  web.show("all"); web.run(`details(${row.id})`);
+  assert.doesNotMatch(web.table() + detail(web), /native code|undefined days|function/);
+  assert.match(detail(web), /Date needed/);
+});
+
+const good12 = () => workspace([full("a", 12), full("b", 0), full("c", 0)], Array.from({ length: 12 }, (_, i) => parcel("a", "watch", { tracking_number: "ROW" + i })));
+const breakDraw = (web, step = "updateExport") => web.run(`{ const real = ${step}; ${step} = (...x) => { real(...x); if (state.data?.queue_start === "bad") throw new Error("drawing failed"); }; }`);
+test("#117 a failed drawing returns to the same page of the table", async () => {
+  const web = await site(good12());
+  web.state.page = 2; web.run("render()"); breakDraw(web);
+  const before = [web.table(), web.text("page-number"), web.text("showing")];
+  assert.strictEqual(before[1], "2 / 2");
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { queue_start: "bad" }));
+  assert.strictEqual(web.state.page, 2);
+  assert.deepStrictEqual([web.table(), web.text("page-number"), web.text("showing")], before);
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(web.text("page-number"), "1 / 1");
+});
+
+const MODES = {
+  demo: { mode: "demo", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a")], as_of: READ },
+  live: { mode: "live", clients: ROSTER, not_connected: ["c"], shipments: [parcel("a")], as_of: READ },
+  ssk: workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]) };
+const banner = web => [web.cells["mode-notice"].querySelector("strong").textContent, web.notice(), web.text("side-connection"), web.cells["setup-button"].hidden, web.text("as-of").replace(/\(.*\)/, ""), web.text("monitoring-count")];
+const START = { demo: ["Sample workspace", "Illustrative shipments only. Live carrier tracking is not connected.", "Not connected", false], live: ["Live workspace", "Check each client’s tracking feed before relying on coverage.", "Verify client feeds", false] };
+test("#117 the notice, sidebar and setup button always match the data on screen, whatever came before", async () => {
+  const html = fs.readFileSync(require("node:path").join(__dirname, "templates/workspace.html"), "utf8");
+  for (const words of START.demo.slice(0, 3)) assert.ok(html.includes(words), words);
+  for (const [name, answer] of Object.entries(MODES)) {
+    const fresh = banner(await site(answer));
+    if (START[name]) assert.deepStrictEqual(fresh.slice(0, 4), START[name]);
+    const failed = await site(new Error("offline"));
+    assert.match(banner(failed)[0], /not loaded/);
+    await failed.refresh(answer);
+    assert.deepStrictEqual(banner(failed), fresh, "first failure, then " + name);
+    assert.strictEqual(failed.counts()[0], "1");
+    for (const [other, next] of Object.entries(MODES)) {
+      const web = await site(answer);
+      breakDraw(web);
+      await web.refresh({ ...next, queue_start: "bad" });
+      assert.deepStrictEqual(banner(web).filter((_, i) => i !== 4), fresh.filter((_, i) => i !== 4), `${name}, failed ${other}, back to ${name}`);
+      assert.ok(web.text("as-of").includes("Update failed") && web.text("as-of").includes(fresh[4].trim()));
+      await web.refresh(next);
+      assert.deepStrictEqual(banner(web), banner(await site(next)), `${name} to ${other}`);
+    }
+  }
+});
+
+test("#117 a failed drawing leaves nothing of the new answer in the page's memory", async () => {
+  const web = await site(good12());
+  web.state.page = 2; web.state.search = "ROW"; web.state.filter = "all"; web.run("render()"); breakDraw(web);
+  const { refresh, stale, ...before } = { ...web.state };
+  await web.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")], { queue_start: "bad" }));
+  const { refresh: r, stale: s, ...after } = { ...web.state };
+  for (const key of Object.keys(before)) assert.strictEqual(after[key], before[key], key);
+  assert.strictEqual(s, true);
+});
+
+// Independent review before the third submission.
+const stored = (shipments, not_connected, mode = "live") => ({ mode, clients: ROSTER, not_connected, shipments, as_of: READ });
+test("#117 live and sample mode: a client listed as not connected that has shipments is unclear", async () => {
+  for (const mode of ["live", "demo"]) {
+    const web = await site(stored([parcel("a"), parcel("c")], ["c"], mode));
+    assert.strictEqual(web.counts()[0], "2+");
+    assert.match(web.line(), /Unclear: Client C/);
+    assert.match(web.csv().find(r => r[0] === "Client C").at(-1), /INCOMPLETE: server answer unclear/);
+    web.choose("c"); assert.strictEqual(web.counts()[0], "1+");
+    web.choose("a"); assert.strictEqual(web.counts()[0], "1");
+  }
+});
+
+test("#117 live and sample mode: no usable not-connected list, or no connected client at all, is never 0", async () => {
+  for (const mode of ["live", "demo"]) for (const not_connected of [undefined, null, "c", [1], ["a", "b", "c"]]) {
+    const web = await site(stored([], not_connected, mode));
+    for (const client of ["all", "c"]) {
+      web.choose(client);
+      assert.deepStrictEqual(web.counts(), all("—"), `${mode} ${JSON.stringify(not_connected)} ${client}`);
+      assert.doesNotMatch(web.table(), /No shipments match/);
+    }
+  }
+});
+
+test("#117 CSV: live and sample mode name a client whose answer is unclear", async () => {
+  for (const [mode, words] of [["live", "NOT PROVEN: live feeds have no completeness record"], ["demo", "SAMPLE DATA"]]) {
+    const web = await site(stored([parcel("a"), parcel("a", "watch", { days: 99 })], [], mode), "a");
+    assert.strictEqual(web.csv()[1].at(-1), words + "; INCOMPLETE: server answer unclear");
+  }
+});
+
+test("#117 a refresh that never answers ends as a failure before the next one starts", async () => {
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  web.run("load()");
+  const limit = web.requests.at(-1).options.signal.ms;
+  assert.ok(limit >= 30000 && limit < 60000, String(limit));
+  web.requests.at(-1).fail(Object.assign(new Error("signal timed out"), { name: "TimeoutError" })); await flush(); await flush();
+  assert.match(web.text("load-error"), /took too long/);
+  assert.match(web.text("as-of"), /Update failed/);
+  assert.strictEqual(web.csv(), null);
+  assert.strictEqual(web.counts()[0], "1");
+});
+
+test("#117 CSV: a formula hidden behind a line break, space or full-width sign is made plain text", async () => {
+  for (const start of ["\n", "\r\n", " ", "\t", "", "\u3000"]) for (const sign of ["=", "+", "-", "@", "\uff1d"]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { order_number: start + sign + "1" })]), "a");
+    web.csv();
+    assert.ok(web.files.at(-1).text.includes(`,"'${start}${sign}1",`), JSON.stringify(start + sign));
+  }
+  const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { order_number: "#1=2" })]), "a");
+  assert.strictEqual(web.csv()[1][1], "#1=2");
+});
+
+// Third PR #118 review: a tier its own dates disagree with, and the two automatic timers overlapping.
+test("#117 a tier that the row's own scan, dates or status contradict is never a false all-clear", async () => {
+  const wrong = [
+    ["data_gap", { days: 12, last_movement_at: "2026-12-17T10:00:00+00:00", never_scanned: false }],  // the reviewer's row
+    ["data_gap", { days: 12, last_movement_at: null, never_scanned: true, carrier_status: "pre_transit" }],
+    ["data_gap", { days: 12, ...NONE, shipped_at: null, label_created_at: daysBefore(12), carrier_status: "pre_transit" }],
+    ["data_gap", { days: null }], ["data_gap", { days: 3, ...NONE, shipped_at: null }],
+    ["critical", NONE], ["monitoring", NONE], ["monitoring", { ...NONE, carrier_status: "unknown" }], ["monitoring", { ...NONE, carrier_status: null }],
+    ["monitoring", { ...NONE, shipped_at: null, carrier_status: "pre_transit" }],
+    ["monitoring", { last_movement_at: daysBefore(12) }], ["watch", { last_movement_at: daysBefore(7.5) }],
+    ["monitoring", { ...NONE, carrier_status: "pre_transit", shipped_at: daysBefore(12) }],
+    ["monitoring", { last_movement_at: daysBefore(12).slice(0, 19) }], ["monitoring", { last_movement_at: daysBefore(12).slice(0, 10) }],
+    ["watch", { last_movement_at: daysBefore(7 + 1 / 24).slice(0, 19) }],  // no zone means UTC, near the end of a day
+    ["delivered", { days: null }]];
+  for (const [tier, extra] of wrong) for (const others of [[], [parcel("a")]]) {
+    const odd = parcel("a", tier, { ...extra, tracking_number: "ODD" }), at = JSON.stringify([tier, extra]);
+    const web = await site(workspace([full("a", 1 + others.length), full("b", 0), full("c", 0)], [odd, ...others]));
+    for (const client of ["all", "a"]) for (const filter of ["exceptions", "all", "data_gap"]) {
+      web.choose(client); web.show(filter);
+      assert.strictEqual(web.counts()[0], others.length ? "1+" : "—", at);
+      assert.ok(!web.counts().includes("0") && !web.table().includes("ODD") && !/No shipments match/.test(web.table()), at);
+      assert.match(web.line(), /Unclear: Client A/);
+      const mine = web.csv().filter(r => r[0] === "Client A");
+      assert.ok(mine.length && mine.every(r => /INCOMPLETE: server answer unclear/.test(r.at(-1))), at);
+    }
+  }
+});
+
+test("#117 genuine Missing data and a label that was never scanned are still shown", async () => {
+  const fine = [["data_gap", {}], ["data_gap", { days: 40 }], ["data_gap", { days: null, ...NONE, shipped_at: null }], ["data_gap", { days: null, ...NONE, shipped_at: null, carrier_status: "pre_transit" }],
+    ...["monitoring", "watch", "urgent", "critical"].flatMap(tier => [[tier, { ...NONE, carrier_status: "pre_transit" }],
+      [tier, { ...NONE, carrier_status: "pre_transit", shipped_at: null, label_created_at: daysBefore(AGE[tier]) }]]),
+    ["watch", { last_movement_at: daysBefore(6).slice(0, 19) }], ["watch", { last_movement_at: daysBefore(7 - 1 / 24).slice(0, 19) }], ["watch", { last_movement_at: daysBefore(6).slice(0, 10) }],
+    ["delivered", NONE], ["cancelled", { days: null, ...NONE, shipped_at: null }]];
+  for (const [tier, extra] of fine) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", tier, extra)]), "a");
+    web.show("all");
+    assert.deepStrictEqual([web.text("queue-total"), web.line()], ["1", ""], JSON.stringify([tier, extra]));
+    if (tier === "data_gap") assert.match(web.missing(), /\(1\)/);
+  }
+  // Sample and live mode note their time just after the days are worked out; a day may end in between.
+  const late = parcel("a", "monitoring", { days: 4, last_movement_at: new Date(Date.parse(READ) - 5 * 864e5 + 1000).toISOString() });
+  const web = await site({ mode: "live", clients: ROSTER, not_connected: [], shipments: [late], as_of: new Date(Date.parse(READ) + 2000).toISOString() });
+  web.show("all"); assert.strictEqual(web.text("queue-total"), "1");
+});
+
+const reads = web => web.requests.filter(r => r.url === "/api/workspace");
+const timedOut = async (web, n) => { reads(web)[n].fail(Object.assign(new Error("signal timed out"), { name: "TimeoutError" })); await flush(); await flush(); };
+const partLoaded = () => workspace([full("a", 1), { client_id: "b", loading: true }, full("c", 0)], [parcel("a")]);
+test("#117 the minute timer never hides a short check that is still waiting", async () => {
+  const web = await site(partLoaded(), "a"), read = web.text("as-of");
+  const short = web.timers.find(t => t.ms === 5000).fn, minute = web.intervals.find(t => t.ms === 60000).fn;
+  assert.notStrictEqual(web.csv(), null);
+  short(); assert.strictEqual(reads(web).length, 2);
+  minute(); assert.strictEqual(reads(web).length, 2, "the waiting check is left alone");
+  await timedOut(web, 1);
+  assert.match(web.text("load-error"), /took too long/);
+  assert.strictEqual(web.text("as-of"), "Update failed — data may be stale · " + read);
+  assert.deepStrictEqual([web.csv(), web.cells["export-button"].disabled, web.counts()[0]], [null, true, "1"]);
+  minute(); assert.strictEqual(reads(web).length, 3, "the next minute tries again");
+  reads(web)[2].answer(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")])); await flush(); await flush();
+  assert.deepStrictEqual([web.cells["load-error"].hidden, web.cells["export-button"].disabled], [true, false]);
+  assert.doesNotMatch(web.text("as-of"), /Update failed/);
+  assert.notStrictEqual(web.csv(), null);
+  minute(); assert.strictEqual(reads(web).length, 4, "later minutes carry on");
+});
+
+test("#117 the short check never hides a minute refresh that is still waiting", async () => {
+  const web = await site(partLoaded(), "a");
+  const short = web.timers.find(t => t.ms === 5000).fn, minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); short(); minute();
+  assert.strictEqual(reads(web).length, 2);
+  await timedOut(web, 1);
+  assert.match(web.text("as-of"), /Update failed/);
+  assert.strictEqual(web.csv(), null);
+});
+
+test("#117 a refresh the user starts still replaces a waiting one, and timers then wait for the new one", async () => {
+  const web = await site(partLoaded(), "a"), minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); web.run("load()");
+  assert.strictEqual(reads(web).length, 3);
+  await timedOut(web, 1);
+  assert.doesNotMatch(web.text("as-of"), /Update failed/);
+  minute(); assert.strictEqual(reads(web).length, 3, "the older one ending does not free the timers");
+  await timedOut(web, 2);
+  assert.match(web.text("as-of"), /Update failed/);
+  minute(); assert.strictEqual(reads(web).length, 4);
+});
+
+test("#117 a first load that never answers is not replaced by the minute timer", async () => {
+  const web = await site(undefined), minute = web.intervals.find(t => t.ms === 60000).fn;
+  minute(); assert.strictEqual(reads(web).length, 1);
+  await timedOut(web, 0);
+  assert.match(web.text("load-error"), /took too long/);
+  assert.deepStrictEqual(web.counts(), all("—"));
+  minute(); assert.strictEqual(reads(web).length, 2);
+});
