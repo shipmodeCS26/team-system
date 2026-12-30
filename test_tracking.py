@@ -129,3 +129,7 @@ class AppTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class DeliberateFailure(unittest.TestCase):
+    def test_deliberate_failure(self):
+        self.skipTest("deliberate skip for #126")
