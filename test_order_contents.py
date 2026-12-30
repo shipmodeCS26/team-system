@@ -192,6 +192,10 @@ class ShownQuantityTests(unittest.TestCase):
         for client, (name, _) in PRODUCTS.items():
             with self.subTest(client=client):
                 self.assertEqual(self.shown(client, [parcel(sent(client, 2), sent(client)), parcel(sent(client, 3))]), ({name: 6}, False))
+                spaced = sent(client, 3)
+                spaced["productVariant"]["product"] = {"name": f" {name} "}
+                self.assertEqual(self.shown(client, [parcel(sent(client, 2), spaced)]), ({name: 5}, False))
+                self.assertEqual(len(ssk_shipments.to_row(raw_shipment([parcel(sent(client, 2), spaced)]), client)["items"]), 1)
                 for bad in (None, {"lineItems": []}, parcel(None), parcel(5)):  # nothing says it was this item
                     self.assertEqual(self.shown(client, [bad, parcel(sent(client, 2))]), ({name: 2}, True))
 
