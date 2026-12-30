@@ -71,14 +71,20 @@ def to_row(shipment, client_id, now=None):
             if not isinstance(line, dict):
                 items_incomplete = True
                 continue
-            qty, variant = line.get("quantity"), _dict(line.get("productVariant"))
-            sku, name = variant.get("sku"), _dict(variant.get("product")).get("name") or variant.get("title")
-            exact = item_lines.exact(name or "Unnamed item", sku) is not None
+            qty, variant = line.get("quantity"), line.get("productVariant")
+            product = _dict(variant).get("product")
+            readable = all(part is None or isinstance(part, dict) for part in (variant, product))
+            sku, name = _dict(variant).get("sku"), _dict(product).get("name")
+            if name is None or name == "":  # not {} or 0: a malformed name is never replaced by the title
+                name = _dict(variant).get("title")
+            unnamed = name is None or name == ""
+            exact = readable and item_lines.exact("Unnamed item" if unnamed else name, sku) is not None
             counts = type(qty) is int and qty > 0  # not True, 1.0 or "1"
             if not exact or not counts:
                 items_incomplete = True  # not this item's whole name and code (#123), or no usable quantity (#127)
-            shown = tuple(str(text or "").strip()[:item_lines.LONGEST] for text in (sku, name))
-            # Items that only look alike once shortened or turned into text are never added together.
+            # Only real text is kept: an object or list here could carry an address or a note to the browser.
+            shown = tuple(text.strip()[:item_lines.LONGEST] if isinstance(text, str) else "" for text in (sku, name))
+            # Items that only look alike once shortened or left blank are never added together.
             item = items.setdefault(shown if exact else repr((sku, name)), {"sku": shown[0], "name": shown[1], "qty": 0})
             # One unusable quantity leaves the whole item without a number: a net or partial amount would look real.
             item["qty"] = item["qty"] + qty if counts and item["qty"] is not None else None

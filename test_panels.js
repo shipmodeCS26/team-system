@@ -2288,3 +2288,25 @@ print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "pa
     assert.strictEqual(/\(list incomplete\)/.test(sent), !last, `case ${i}`);
   }
 });
+
+test("#127 a malformed parcel name or code never reaches the page", async () => {
+  const code = `import json, ssk_shipments as s
+bad = {"private_address": "SYNTHETIC_PRIVATE_SENTINEL"}
+print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "packages": [{"lineItems": [
+    {"quantity": q, "productVariant": {"sku": sku, "title": bad, "product": {"name": name}}},
+    {"quantity": 4, "productVariant": {"sku": "B", "product": {"name": "B"}}}]}]}, "a")
+    for q in (None, -1, 2) for sku, name in ((bad, bad), ("A", bad), (bad, "A"), ([bad], [bad]))]))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  const web = await site(liveWith([])), rows = JSON.parse(made.stdout);
+  assert.strictEqual(rows.length, 12);
+  for (const [i, row] of rows.entries()) {
+    web.run(`state.selected=7;$("detail-dialog").open=true;loadOrder(${JSON.stringify({ ...row, id: 7 })})`);
+    web.requests.at(-1).answer({ order: { name: "#1", financial: "PAID", fulfillment: "FULFILLED", items: [], items_truncated: true }, flag_text: [] });
+    await flush(); await flush();
+    const page = web.cells["order-panel"].innerHTML, sent = page.match(/<h4>Items in this shipment.*?<h4>Ship to/s)[0];
+    assert.doesNotMatch(page, /SENTINEL|private_address|object Object/, `case ${i}`);
+    assert.match(sent, /\(list incomplete\)/); assert.match(sent, /B × 4</);
+    assert.match(sent, i < 8 ? / × unknown</ : / × 2</, `case ${i}`);
+  }
+});

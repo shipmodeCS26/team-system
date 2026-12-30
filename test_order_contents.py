@@ -208,6 +208,73 @@ class ShownQuantityTests(unittest.TestCase):
                 self.assertEqual((sorted(item["qty"] for item in row["items"]), row["items_truncated"]), ([2, 3], True))
 
 
+PRIVATE = "SYNTHETIC_PRIVATE_SENTINEL"
+NOT_TEXT = ({"private_address": PRIVATE}, [PRIVATE], [{"deep": [PRIVATE]}], {PRIVATE: 1}, 5, 1.5, True, False, 0, {}, [])
+
+
+class ShownIdentityTests(unittest.TestCase):
+    """Only a source's own text is kept as a name or code. Anything else may hold private data, so it is
+    never turned into text; the line stays, unnamed, and the parcel is not known."""
+
+    def bad_lines(self, client):
+        """(case, line, the name and code that may be kept)."""
+        name, sku = PRODUCTS[client]
+        for bad in NOT_TEXT:
+            for case, variant, kept in (
+                    ("sku", {"sku": bad, "product": {"name": name}}, (name, "")),
+                    ("name", {"sku": sku, "product": {"name": bad}}, ("", sku)),
+                    ("name with a title", {"sku": sku, "title": name, "product": {"name": bad}}, ("", sku)),
+                    ("title", {"sku": sku, "title": bad}, ("", sku)),
+                    ("all", {"sku": bad, "title": bad, "product": {"name": bad}}, ("", ""))):
+                yield f"{case} {bad!r}", variant, kept
+        for bad in (PRIVATE, [PRIVATE], 5, 0, False, "", []):
+            yield f"product {bad!r}", {"sku": sku, "product": bad}, ("", sku)
+            yield f"variant {bad!r}", bad, ("", "")
+
+    def test_malformed_names_and_codes_are_never_shown_or_compared(self):
+        for client, (name, sku) in PRODUCTS.items():
+            for case, variant, kept in self.bad_lines(client):
+                for quantity in (MISSING, None, -1, "1", {"note": PRIVATE}, 1):
+                    line, shown = fields(quantity=quantity, productVariant=variant), 1 if quantity == 1 else None
+                    for lines in ([line], [sent(client), line], [line, sent(client)]):
+                        with self.subTest(client=client, case=case, quantity=quantity, lines=len(lines)):
+                            row = ssk_shipments.to_row(raw_shipment([parcel(*lines)]), client)
+                            self.assertNotIn(PRIVATE, json.dumps(row))
+                            expected = [{"sku": kept[1], "name": kept[0], "qty": shown}]
+                            if len(lines) == 2:  # the known item keeps its own total
+                                expected.insert(0 if lines[1] is line else 1, {"sku": sku, "name": name, "qty": 1})
+                            self.assertEqual((row["items"], row["items_truncated"]), (expected, True))
+                            self.assertEqual(flags(client, listed(ordered(client, len(lines))), [parcel(*lines)]), UNVERIFIED)
+
+    def test_a_malformed_line_never_joins_an_item_shown_the_same_way(self):
+        line = lambda name, sku, n: {"quantity": n, "productVariant": {"sku": sku, "product": {"name": name}}}
+        for known, bad in ((line(None, "S", 2), line({"a": 1}, "S", 3)), (line("N", None, 2), line("N", ["x"], 3)),
+                           (line(None, None, 2), line({"a": 1}, {"a": 1}, 3)), (line(None, None, 2), line(0, None, 3)),
+                           (line({"a": 1}, "S", 2), line({"a": 2}, "S", 3))):
+            for lines in ([known, bad], [bad, known]):
+                with self.subTest(lines=lines):
+                    row = ssk_shipments.to_row(raw_shipment([parcel(*lines)]), "muravai")
+                    self.assertEqual(sorted(item["qty"] for item in row["items"]), [2, 3])
+
+    def test_ordinary_names_are_kept_as_before(self):
+        for variant, kept in (({"sku": " S ", "product": {"name": " N "}}, ("N", "S")), ({"sku": None, "title": "T"}, ("T", "")),
+                              ({"sku": "S", "title": "T", "product": {"name": ""}}, ("T", "S")),
+                              ({"sku": "S", "title": "T", "product": {"name": None}}, ("T", "S")),
+                              ({"sku": "S", "title": "T", "product": None}, ("T", "S")), ({"sku": "S"}, ("", "S")),
+                              ({"sku": "S", "title": "", "product": {"name": ""}}, ("", "S")), (None, ("", ""))):
+            with self.subTest(variant=variant):
+                row = ssk_shipments.to_row(raw_shipment([parcel({"quantity": 2, "productVariant": variant})]), "muravai")
+                self.assertEqual((row["items"], row["items_truncated"]), ([{"sku": kept[1], "name": kept[0], "qty": 2}], False))
+
+    def test_a_malformed_shopify_name_or_code_is_never_shown(self):
+        for bad in NOT_TEXT:
+            for quantity in (1, None):
+                with self.subTest(bad=bad, quantity=quantity):
+                    order = shopify.read(SCOPES, [order_node(listed(ordered("muravai", quantity, name=bad, sku=bad)))])[0][0]
+                    self.assertEqual((order["items"], order["items_truncated"]),
+                                     ([{"name": "", "sku": "", "qty": quantity, "changed": quantity is None}], True))
+
+
 class CheckTests(unittest.TestCase):
     """The comparison checks both lists itself, whatever a source adapter lets through."""
     ITEM = {"name": "Filtered Showerhead", "sku": "", "qty": 1}
@@ -291,6 +358,13 @@ class EndpointTests(unittest.TestCase):
                 self.assertEqual((answer.status_code, answer.get_json()["flags"], answer.get_json()["writes"]), (200, UNVERIFIED, "disabled"))
                 self.assertEqual(answer.get_json()["order"]["items_truncated"], name.startswith("Shopify"))
                 self.assertEqual((sorted(bad_reads), [c["query"] for c in bad_calls]), (sorted(reads), [c["query"] for c in calls]))
+
+    def test_malformed_names_reach_neither_the_answer_nor_the_stored_rows(self):
+        bad = {"sku": {"private_address": PRIVATE}, "product": {"name": {"customer_note": PRIVATE}}}
+        answer, _, _ = self.ask(listed(ordered("muravai", name=[PRIVATE], sku={"a": PRIVATE})), [parcel({"productVariant": bad})])
+        self.assertEqual((answer.status_code, answer.get_json()["flags"]), (200, UNVERIFIED))
+        self.assertTrue(ssk_source._shipment_cache)
+        self.assertNotIn(PRIVATE, answer.get_data(as_text=True) + repr(ssk_source._shipment_cache))
 
     def test_signed_out_reads_nothing(self):
         answer, reads, calls = self.ask(listed(None), 5, headers={})
