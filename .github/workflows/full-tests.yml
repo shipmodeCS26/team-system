@@ -6,7 +6,8 @@ name: Full tests
 on:
   pull_request:
     branches: [staging]
-    types: [opened, synchronize, reopened]
+    # "edited" covers a pull request whose base is changed to staging without a new commit.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
@@ -66,6 +67,7 @@ jobs:
           node-version: "24"
       - run: pip install --quiet -r requirements.txt
       - name: Write the result checker and prove it refuses bad results
+        id: ready
         run: |
           cat > "$RUNNER_TEMP/check.py" <<'PY'
           """check.py python|node <exit code> <log>: passes only a complete run with no failure and no skip."""
@@ -142,7 +144,8 @@ jobs:
           cat "$RUNNER_TEMP/python.log"
           python -B "$RUNNER_TEMP/check.py" python "$code" "$RUNNER_TEMP/python.log"
       - name: Page tests
-        if: ${{ !cancelled() }}
+        # Also runs after a Python test failure, but never if the version check or the setup did not succeed.
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           code=0
           node --test --test-reporter=tap test_panels.js > "$RUNNER_TEMP/node.log" 2>&1 || code=$?
