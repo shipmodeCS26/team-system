@@ -46,7 +46,7 @@ jobs:
       - name: Confirm which version is being tested
         run: |
           staging=$(git ls-remote origin refs/heads/staging | cut -f1)
-          if [ "$VERSION" = "exact head" ]; then expected=$HEAD_SHA; else expected=$MERGE_SHA; fi
+          if [ "$VERSION" = "exact head" ]; then expected=wrong; else expected=wrong; fi
           echo "Version:  $VERSION"
           echo "Expected: $expected"
           echo "Actual:   $(git rev-parse HEAD) (tree $(git rev-parse 'HEAD^{tree}'))"
