@@ -40,7 +40,9 @@ CLEAR = {"muravai": GOOD, "fascial-labs": "2x Support (FASCSUPP-1)", "puravita":
 UNCLEAR = {"an unknown item": OTHER, "a known and an unknown item": MIXED, "blank Items": "", "only separators": " ; ;",
            "a line that can't be read": "two showerheads", "a known item with an unreadable line": f"{GOOD}; lots",
            "quantity 0": "0x THE FILTERED SHOWERHEAD (showerhead)",
-           "a kit whose parts don't line up": "2x Teflon Tape; 1x Shower Hose"}
+           "a kit whose parts don't line up": "2x Teflon Tape; 1x Shower Hose",
+           "a set of several products": "1x Shower Hose & Connector Set (hose and connector set)",
+           "a single filter": "1x Replacement Filters (1filter)", "filters with no pack size": "1x Replacement Filters"}
 
 
 def rows_for(client, *items, created="9/1/26"):

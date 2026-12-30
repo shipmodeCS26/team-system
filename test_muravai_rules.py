@@ -90,35 +90,35 @@ class DailyRules(unittest.TestCase):
         self.assertTrue(rep.needs_review)
 
     def test_same_order_different_tracking_is_split_shipment(self):
-        rows = [row(1, "1x Replacement Filters", order="#9"),
+        rows = [row(1, "1x Replacement Filters (3 Pack)", order="#9"),
                 row(2, "1x THE FILTERED SHOWERHEAD", order="#9")]
         rep = build_eod(rows)[date(2026, 9, 1)]
         self.assertEqual((rep.usage["MUR001"], rep.usage["MUR002"]), (1, 1))
         self.assertFalse(rep.flags)
 
     def test_same_order_identical_items_flagged(self):
-        rows = [row(1, "1x Replacement Filters", order="#9"),
-                row(2, "1x Replacement Filters", order="#9")]
+        rows = [row(1, "1x Replacement Filters (3 Pack)", order="#9"),
+                row(2, "1x Replacement Filters (3 Pack)", order="#9")]
         self.assertTrue(build_eod(rows)[date(2026, 9, 1)].flags)
 
     def test_loose_shipment_counted_and_reported(self):
-        rep = build_eod([row(1, "1x Replacement Filters", mission="")])[date(2026, 9, 1)]
+        rep = build_eod([row(1, "1x Replacement Filters (3 Pack)", mission="")])[date(2026, 9, 1)]
         self.assertEqual((rep.usage["MUR001"], len(rep.loose_shipments), rep.missions), (1, 1, 0))
 
     def test_each_date_calculated_independently(self):
-        reports = build_eod([row(1, "1x Replacement Filters", created="9/1/26"),
-                             row(2, "3x Replacement Filters", created="9/2/26")])
+        reports = build_eod([row(1, "1x Replacement Filters (3 Pack)", created="9/1/26"),
+                             row(2, "3x Replacement Filters (3 Pack)", created="9/2/26")])
         self.assertEqual(reports[date(2026, 9, 1)].usage["MUR001"], 1)
         self.assertEqual(reports[date(2026, 9, 2)].usage["MUR001"], 3)
 
     def test_other_origin_split_and_flagged(self):
-        rep = build_eod([row(1, "1x Replacement Filters"),
-                         row(2, "1x Replacement Filters", origin="Reno, NV, 89502, US")])[date(2026, 9, 1)]
+        rep = build_eod([row(1, "1x Replacement Filters (3 Pack)"),
+                         row(2, "1x Replacement Filters (3 Pack)", origin="Reno, NV, 89502, US")])[date(2026, 9, 1)]
         self.assertEqual(set(rep.usage_by_origin), {"Miami", "Reno, NV, 89502, US"})
         self.assertNotIn("All shipments originated in Miami", audit_statement(rep))
 
     def test_other_organization_excluded(self):
-        rep = build_eod([row(1, "1x Replacement Filters", org="Fascial Labs")])[date(2026, 9, 1)]
+        rep = build_eod([row(1, "1x Replacement Filters (3 Pack)", org="Fascial Labs")])[date(2026, 9, 1)]
         self.assertEqual(rep.orders, 0)
         self.assertTrue(rep.flags)
 

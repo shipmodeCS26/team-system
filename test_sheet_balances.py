@@ -274,7 +274,7 @@ class UnreadableRowTests(Case):
                 self.held("row 3", env=env, sales=[sale(4), sale(5, **change), sale(6)])
 
     def muravai(self, items):
-        rows = [sale(d, Organization="Muravai", Items="1x Replacement Filters") for d in (4, 5, 6)]
+        rows = [sale(d, Organization="Muravai", Items="1x Replacement Filters (3 Pack)") for d in (4, 5, 6)]
         rows[1]["Items"] = items
         counts = [["C1", "09/03/2026", "MUR001", "100", "PHYSICAL CLOSING COUNT", *OK]]
         ledger_sources._cache.clear()

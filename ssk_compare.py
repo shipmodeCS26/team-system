@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import client_rules
 import eod
 import inventory
+import item_lines
 import ledger_sources
 import registry
 import ssk_reader
@@ -221,7 +222,10 @@ def _items_text(packages) -> str | None:
                 sku, name = variant["sku"].strip(), variant["product"]["name"].strip()
                 if type(quantity) is not int or quantity <= 0 or not sku or not name:
                     return None
-                parts.append(f"{quantity}x {name.replace(';', ',')} ({sku})")
+                text = item_lines.exact(name, sku)
+                if text is None:
+                    return None
+                parts.append(f"{quantity}x {text}")
     except (TypeError, KeyError, AttributeError):
         return None
     return "; ".join(parts) or None

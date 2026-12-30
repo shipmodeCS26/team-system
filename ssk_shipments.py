@@ -11,6 +11,7 @@ from __future__ import annotations
 import sys
 from datetime import timedelta
 
+import item_lines
 from tracking import STATUS, is_physical, parse_date, utcnow
 
 
@@ -66,8 +67,10 @@ def to_row(shipment, client_id, now=None):
             if not isinstance(qty, int) or isinstance(qty, bool):
                 items_incomplete = True  # a line we can't count makes the item comparison unverified
                 continue
-            sku = str(variant.get("sku") or "").strip()[:60]
-            name = str(_dict(variant.get("product")).get("name") or variant.get("title") or "").strip()[:120]
+            sku, name = variant.get("sku"), _dict(variant.get("product")).get("name") or variant.get("title")
+            if item_lines.exact(name or "Unnamed item", sku) is None:
+                items_incomplete = True  # not this item's whole name and code: never compared (#123)
+            sku, name = (str(text or "").strip()[:item_lines.LONGEST] for text in (sku, name))
             item = items.setdefault((sku, name), {"sku": sku, "name": name, "qty": 0})
             item["qty"] += qty
     carrier_status = "cancelled" if shipment.get("voidStatus") else status(tracker.get("status"))
