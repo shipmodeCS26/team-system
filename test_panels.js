@@ -2269,3 +2269,22 @@ test("#127 the Shopify order panel never shows unknown contents as complete", as
   const none = await show({ items: [], items_truncated: true }, { items: [], items_truncated: true });
   assert.match(none.sent, /\(list incomplete\).*Not listed by ShipSidekick/);
 });
+
+test("#127 the queue's own parcel items show unknown, never a net or partial amount", async () => {
+  // The rows come from the real adapter, so an amount it makes up would be seen here.
+  const code = `import json, ssk_shipments as s
+line = lambda name, q: {"quantity": q, "productVariant": {"sku": name, "product": {"name": name}}}
+print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "packages": [{"lineItems": [line("A", q) for q in qs]}, {"lineItems": [line("B", 4)]}]}, "a")
+                  for qs in ([2, -1], [-1, 2], [0], [2, 0], [2, None], [True], [1.5], [2, 1])]))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  const web = await site(liveWith([])), rows = JSON.parse(made.stdout);
+  for (const [i, row] of rows.entries()) {
+    web.run(`state.selected=7;$("detail-dialog").open=true;loadOrder(${JSON.stringify({ ...row, id: 7 })})`);
+    web.requests.at(-1).answer({ order: { name: "#1", financial: "PAID", fulfillment: "FULFILLED", items: [], items_truncated: true }, flag_text: [] });
+    await flush(); await flush();
+    const sent = web.cells["order-panel"].innerHTML.match(/<h4>Items in this shipment.*?<h4>Ship to/s)[0], last = i === rows.length - 1;
+    assert.match(sent, last ? /A × 3</ : /A × unknown</, `case ${i}`); assert.match(sent, /B × 4</);
+    assert.strictEqual(/\(list incomplete\)/.test(sent), !last, `case ${i}`);
+  }
+});

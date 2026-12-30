@@ -170,6 +170,40 @@ class ContentsTests(unittest.TestCase):
         self.assertEqual(ssk_shipments.to_row(raw_shipment(5), "muravai", now), {**good, "items": [], "items_truncated": True})
 
 
+class ShownQuantityTests(unittest.TestCase):
+    """What the page shows for a parcel: a real total, or no number. Never a net or partial amount."""
+
+    def shown(self, client, packages):
+        row = ssk_shipments.to_row(raw_shipment(packages), client)
+        return {item["name"]: item["qty"] for item in row["items"]}, row["items_truncated"]
+
+    def test_one_unusable_quantity_leaves_the_item_without_a_number(self):
+        for client, (name, _) in PRODUCTS.items():
+            other = {"quantity": 4, "productVariant": {"sku": "OTHER", "product": {"name": "Other"}}}
+            for bad in (*NOT_COUNTS, 0, "2", [2], {"a": 1}):
+                for lines in ([sent(client, bad)], [sent(client, 2), sent(client, bad)], [sent(client, bad), sent(client, 2)],
+                              [sent(client, 2), sent(client, bad), sent(client, 3)]):
+                    with self.subTest(client=client, bad=bad, lines=len(lines)):
+                        for packages in ([parcel(*lines, other)], [parcel(other, *lines)], [parcel(line) for line in (*lines, other)]):
+                            self.assertEqual(self.shown(client, packages), ({name: None, "Other": 4}, True))
+                            self.assertEqual(flags(client, listed(ordered(client, 2)), packages), UNVERIFIED)
+
+    def test_real_totals_are_still_added_up(self):
+        for client, (name, _) in PRODUCTS.items():
+            with self.subTest(client=client):
+                self.assertEqual(self.shown(client, [parcel(sent(client, 2), sent(client)), parcel(sent(client, 3))]), ({name: 6}, False))
+                for bad in (None, {"lineItems": []}, parcel(None), parcel(5)):  # nothing says it was this item
+                    self.assertEqual(self.shown(client, [bad, parcel(sent(client, 2))]), ({name: 2}, True))
+
+    def test_items_that_only_look_alike_when_shortened_are_not_added_up(self):
+        line = lambda name, sku, n: {"quantity": n, "productVariant": {"sku": sku, "product": {"name": name}}}
+        for one, two in ((line("N" * 255 + "a", "S", 2), line("N" * 255 + "b", "S", 3)), (line("N", "5", 2), line("N", 5, 3)),
+                         (line("N", ["x"], 2), line("N", "['x']", 3))):
+            for lines in ([one, two], [two, one]):
+                row = ssk_shipments.to_row(raw_shipment([parcel(*lines)]), "muravai")
+                self.assertEqual((sorted(item["qty"] for item in row["items"]), row["items_truncated"]), ([2, 3], True))
+
+
 class CheckTests(unittest.TestCase):
     """The comparison checks both lists itself, whatever a source adapter lets through."""
     ITEM = {"name": "Filtered Showerhead", "sku": "", "qty": 1}
@@ -251,6 +285,7 @@ class EndpointTests(unittest.TestCase):
             with self.subTest(case=name):
                 answer, bad_reads, bad_calls = self.ask(lines, packages)
                 self.assertEqual((answer.status_code, answer.get_json()["flags"], answer.get_json()["writes"]), (200, UNVERIFIED, "disabled"))
+                self.assertEqual(answer.get_json()["order"]["items_truncated"], name.startswith("Shopify"))
                 self.assertEqual((sorted(bad_reads), [c["query"] for c in bad_calls]), (sorted(reads), [c["query"] for c in calls]))
 
     def test_signed_out_reads_nothing(self):

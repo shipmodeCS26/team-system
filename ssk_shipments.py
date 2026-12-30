@@ -68,19 +68,20 @@ def to_row(shipment, client_id, now=None):
             items_incomplete = True  # never hidden behind another package's items
             continue
         for line in lines:
-            variant = _dict(_dict(line).get("productVariant"))
-            qty = line.get("quantity") if isinstance(line, dict) else None
-            if not isinstance(qty, int) or isinstance(qty, bool):
-                items_incomplete = True  # a line we can't count makes the item comparison unverified
+            if not isinstance(line, dict):
+                items_incomplete = True
                 continue
-            if qty <= 0:
-                items_incomplete = True  # before adding up: it could cancel out or vanish in the total
+            qty, variant = line.get("quantity"), _dict(line.get("productVariant"))
             sku, name = variant.get("sku"), _dict(variant.get("product")).get("name") or variant.get("title")
-            if item_lines.exact(name or "Unnamed item", sku) is None:
-                items_incomplete = True  # not this item's whole name and code: never compared (#123)
-            sku, name = (str(text or "").strip()[:item_lines.LONGEST] for text in (sku, name))
-            item = items.setdefault((sku, name), {"sku": sku, "name": name, "qty": 0})
-            item["qty"] += qty
+            exact = item_lines.exact(name or "Unnamed item", sku) is not None
+            counts = type(qty) is int and qty > 0  # not True, 1.0 or "1"
+            if not exact or not counts:
+                items_incomplete = True  # not this item's whole name and code (#123), or no usable quantity (#127)
+            shown = tuple(str(text or "").strip()[:item_lines.LONGEST] for text in (sku, name))
+            # Items that only look alike once shortened or turned into text are never added together.
+            item = items.setdefault(shown if exact else repr((sku, name)), {"sku": shown[0], "name": shown[1], "qty": 0})
+            # One unusable quantity leaves the whole item without a number: a net or partial amount would look real.
+            item["qty"] = item["qty"] + qty if counts and item["qty"] is not None else None
     carrier_status = "cancelled" if shipment.get("voidStatus") else status(tracker.get("status"))
     url = str(tracker.get("trackingUrl") or "")
     return {
