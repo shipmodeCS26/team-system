@@ -24,10 +24,10 @@ import ssk_reader
 import ssk_source
 from ssk_reader import POSSIBLE_CAP, Held, identifier
 
-# The API documentation describes these lists; nobody has observed them on live data yet. Until that is reviewed,
-# a run reports which checks and fields passed and no number. This is code, not a setting, and it is not the
-# comparison's gate.
-STOCK_BEHAVIOUR_REVIEWED = False
+# The clients whose live lists were read once and reviewed (Issue #16). For any other client a run reports which
+# checks and fields passed and no number. Every later run must still pass every check itself. This is code, not a
+# setting, and it is not the comparison's gate.
+REVIEWED_CLIENTS = frozenset({"muravai"})
 
 MAX_REQUESTS = 20  # per run, all three lists together
 
@@ -56,7 +56,7 @@ REASONS = {
     "link": "Stock, items and products do not point to each other correctly.",
     "empty_products": "ShipSidekick returned no products, so stock can't be checked.",
     "empty_stock": "ShipSidekick returned no stock rows. That does not prove there is no stock.",
-    "not_reviewed": "ShipSidekick's live behaviour has not been reviewed yet, so no numbers are shown.",
+    "not_reviewed": "ShipSidekick's live behaviour has not been reviewed for this client yet, so no numbers are shown.",
     "failed": "The check stopped unexpectedly.",
     "not_approved": "SKU mapping not approved.",
     "unmatched": "ShipSidekick items do not match one SKU in this client's rules. Their stock is not shown.",
@@ -362,7 +362,7 @@ def snapshot(job: Job, read: Reader) -> dict:
         return _result(job, UNKNOWN if held.code.startswith("empty_") else INCOMPLETE, {held.code: 1}, read, checks)
     checks, reasons = _proof(items, levels)
     fields = {name: "FAIL" if any(level.amounts[i] is None for level in levels.values()) else "PASS" for i, name in enumerate(QUANTITIES)}
-    if not STOCK_BEHAVIOUR_REVIEWED:
+    if job.client_id not in REVIEWED_CLIENTS:
         return _result(job, UNKNOWN, {**reasons, "not_reviewed": 1}, read, checks, fields)
     rows, found = _rows(job.rules, items)
     reasons.update(found)
