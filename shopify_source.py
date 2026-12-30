@@ -325,6 +325,34 @@ def _optional(store, document, variables):
         raise
 
 
+def _whole(value):
+    return type(value) is int and value >= 0  # not True, 1.0 or "1"
+
+
+def _order_lines(connection):
+    """(an order's shipping lines, whether any of its contents are not known). Checked before anything is left
+    out or replaced, so a line that can't be read never disappears into a valid match (#127)."""
+    connection = connection if isinstance(connection, dict) else {}
+    nodes, page = connection.get("nodes"), connection.get("pageInfo")
+    nodes = nodes if isinstance(nodes, list) else []
+    items, incomplete = [], not nodes or not isinstance(page, dict) or page.get("hasNextPage") is not False
+    for line in nodes:
+        if not isinstance(line, dict):
+            incomplete = True
+            continue
+        if line.get("requiresShipping") is False:
+            continue  # gift cards, digital goods and tips never ship, so they can't be in a parcel
+        name, sku, original, current = (line.get(key) for key in ("name", "sku", "quantity", "currentQuantity"))
+        known = _whole(original) and _whole(current)
+        if not known or not all(text is None or isinstance(text, str) for text in (name, sku)):
+            incomplete = True
+        # currentQuantity drops refunded/removed units; a line where it differs from the original
+        # quantity can't tell us what physically shipped, so it is marked "changed" (comparison unverified).
+        items.append({"name": name.strip() if isinstance(name, str) else "", "sku": sku.strip() if isinstance(sku, str) else "",
+                      "qty": current if known else None, "changed": not known or current != original})
+    return items, incomplete
+
+
 def read_order(client_id, order_name):
     """One client's Shopify order by its exact name, read on demand (#13). Never cached: it carries
     the shipping address, which is returned to the signed-in browser and never stored or logged."""
@@ -355,19 +383,12 @@ def read_order(client_id, order_name):
     complete = search_complete and "read_all_orders" in scopes
     orders = []
     for node in matches:
-        lines = node.get("lineItems") or {}
+        items, incomplete = _order_lines(node.get("lineItems"))
         orders.append({
             "id": node.get("id"),
             "name": node.get("name"), "created_at": node.get("createdAt"), "cancelled_at": node.get("cancelledAt"),
             "financial": node.get("displayFinancialStatus") or "", "fulfillment": node.get("displayFulfillmentStatus") or "",
-            # currentQuantity drops refunded/removed units; a line where it differs from the original
-            # quantity can't tell us what physically shipped, so it is marked "changed" (comparison unverified).
-            "items": [{"name": (line.get("name") or "").strip(), "sku": (line.get("sku") or "").strip(),
-                       "qty": line.get("currentQuantity") if isinstance(line.get("currentQuantity"), int) else line.get("quantity"),
-                       "changed": isinstance(line.get("currentQuantity"), int) and line.get("currentQuantity") != line.get("quantity")}
-                      # Gift cards, digital goods and tips never ship, so they can't be in a parcel.
-                      for line in (lines.get("nodes") or []) if isinstance(line, dict) and line.get("requiresShipping") is not False],
-            "items_truncated": bool((lines.get("pageInfo") or {}).get("hasNextPage")),
+            "items": items, "items_truncated": incomplete,
             "address": None, "address_visible": False, "address_withheld": False,
             "tracking_numbers": None, "fulfillment_count": None, "fulfillments_truncated": False,
         })

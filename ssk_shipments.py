@@ -55,18 +55,26 @@ def to_row(shipment, client_id, now=None):
                        "movement": is_physical(state, description)})
     events.sort(key=lambda e: e["at"])
     movement = [e["at"] for e in events if e["movement"]]
-    labels = [_date(_dict(p.get("shippingLabel")).get("createdAt"), now)
-              for p in shipment.get("packages") or [] if isinstance(p, dict)]
+    packages = shipment.get("packages")
+    items_incomplete = not isinstance(packages, list) or not packages  # contents not known: never compared (#127)
+    packages = [] if items_incomplete else packages
+    labels = [_date(_dict(p.get("shippingLabel")).get("createdAt"), now) for p in packages if isinstance(p, dict)]
     labels = [d for d in labels if d] or [d for d in [_date(shipment.get("createdAt"), now)] if d]
     received = _date(shipment.get("updatedAt"), now)
-    items, items_incomplete = {}, False
-    for package in shipment.get("packages") or []:
-        for line in _dict(package).get("lineItems") or []:
+    items = {}
+    for package in packages:
+        lines = _dict(package).get("lineItems")
+        if not isinstance(lines, list) or not lines:
+            items_incomplete = True  # never hidden behind another package's items
+            continue
+        for line in lines:
             variant = _dict(_dict(line).get("productVariant"))
             qty = line.get("quantity") if isinstance(line, dict) else None
             if not isinstance(qty, int) or isinstance(qty, bool):
                 items_incomplete = True  # a line we can't count makes the item comparison unverified
                 continue
+            if qty <= 0:
+                items_incomplete = True  # before adding up: it could cancel out or vanish in the total
             sku, name = variant.get("sku"), _dict(variant.get("product")).get("name") or variant.get("title")
             if item_lines.exact(name or "Unnamed item", sku) is None:
                 items_incomplete = True  # not this item's whole name and code: never compared (#123)

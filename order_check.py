@@ -22,7 +22,7 @@ FLAG_TEXT = {
     "refunded": "Refunded in Shopify",
     "partially_refunded": "Partially refunded in Shopify",
     "items_differ": "Items differ between the Shopify order and this shipment",
-    "items_unverified": "Items could not be compared (unmapped SKU, a very long order, or a split shipment)",
+    "items_unverified": "Items could not be compared (unmapped SKU, incomplete contents, a very long order, or a split shipment)",
     "several_shipments": "More than one shipment for this order (possible reship or split)",
 }
 
@@ -39,6 +39,14 @@ def _units(rules, items):
     # A rule warning (e.g. a Muravai kit whose parts don't line up) means the mapping needs
     # confirmation, even when every item was recognised.
     return Counter({k: v for k, v in result.usage.items() if v}), bool(result.unknown_items or result.flags)
+
+
+def _known(items, least):
+    """(the items with a whole-number quantity of at least `least`, whether anything else was in the list)."""
+    if not isinstance(items, list):
+        return [], True
+    known = [i for i in items if isinstance(i, dict) and type(i.get("qty")) is int and i["qty"] >= least]
+    return known, len(known) != len(items)
 
 
 def check(client_id, shipment, orders, shipments_for_order=1, unlinked=False, complete=True, search_complete=True,
@@ -70,14 +78,16 @@ def check(client_id, shipment, orders, shipments_for_order=1, unlinked=False, co
         elif financial == "PARTIALLY_REFUNDED":
             flags.append("partially_refunded")
         rules = client_rules.package(client_id)
-        shopify, unmapped_a = _units(rules, [i for i in order.get("items", []) if (i.get("qty") or 0) > 0])
-        shipped, unmapped_b = _units(rules, shipment.get("items") or [])
+        ordered, unknown_a = _known(order.get("items"), 0)
+        sent, unknown_b = _known(shipment.get("items"), 1)
+        shopify, unmapped_a = _units(rules, [i for i in ordered if i["qty"]])
+        shipped, unmapped_b = _units(rules, sent)
         # A split shipment carries only part of the order, so a whole-order comparison would be wrong.
         # Partly fulfilled: the rest of the order hasn't shipped yet, so this parcel is only part of it.
         partial = str(order.get("fulfillment") or "").upper() == "PARTIALLY_FULFILLED"
         # Refunded or edited lines: the order's current quantities no longer show what was shipped.
-        changed = any(item.get("changed") for item in order.get("items", []))
-        if unmapped_a or unmapped_b or not shipped or order.get("items_truncated") or split or split_unknown or partial \
+        changed = any(item.get("changed") for item in ordered)
+        if unknown_a or unknown_b or unmapped_a or unmapped_b or not shipped or order.get("items_truncated") or split or split_unknown or partial \
                 or changed \
                 or shipment.get("items_truncated"):
             flags.append("items_unverified")
