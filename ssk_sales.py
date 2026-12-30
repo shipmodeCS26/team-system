@@ -82,7 +82,10 @@ def items_text(shipment: dict) -> str:
     """'{qty}x {name} ({sku})' per package line, joined with '; ' (the Daily Sales Items format)."""
     parts = []
     for package in shipment.get("packages") or []:
-        for line in _dict(package).get("lineItems") or []:
+        lines = _dict(package).get("lineItems") or []
+        if not lines:
+            parts.append("0x Package with no items listed")  # never hidden behind another package's items (#123)
+        for line in lines:
             line = _dict(line)
             variant = _dict(line.get("productVariant"))
             qty = line.get("quantity")
@@ -227,10 +230,12 @@ def message(code: str) -> str:
 
 def parity(sheet_reports: dict, ssk_reports: dict, covered: list, skus) -> dict:
     """Per-day, per-SKU usage from the Sheet's Daily Sales vs. ShipSidekick, for days both cover.
-    Read-only comparison; it changes nothing. A day the Sheet lacks is listed, never treated as zero."""
+    Read-only comparison; it changes nothing. A day the Sheet lacks is listed, never treated as zero.
+    A day held on either side (#123) is listed as held and not compared."""
     covered_set = set(covered)
     sheet_days = set(sheet_reports)
-    both = sorted(d for d in covered_set if d in sheet_days)
+    held = {d for d in covered_set for side in (sheet_reports, ssk_reports) if d in side and side[d].held}
+    both = sorted(d for d in covered_set if d in sheet_days and d not in held)
     differences = []
     for day in both:
         for sku in skus:
@@ -240,5 +245,6 @@ def parity(sheet_reports: dict, ssk_reports: dict, covered: list, skus) -> dict:
                 differences.append({"date": day.isoformat(), "sku": sku, "sheet": a, "shipsidekick": b,
                                     "difference": b - a})
     return {"days_compared": [d.isoformat() for d in both],
+            "days_held": [d.isoformat() for d in sorted(held)],
             "days_missing_from_sheet": [d.isoformat() for d in sorted(covered_set - sheet_days)],
             "differences": differences, "writes": "disabled"}

@@ -2,6 +2,9 @@
 
 Each client supplies a rule package (see client_rules.py). This module never
 changes inventory; it produces usage proposals and audit findings per date.
+
+A day with a shipment whose contents aren't fully known is HELD (Issue #123): its quantities are None,
+never 0 and never the part that could be read. The unknown item could be any product, so the whole day is held.
 """
 from __future__ import annotations
 
@@ -29,31 +32,35 @@ class OrderResult:
 
 @dataclass
 class DayReport:
+    """`usage`, `usage_by_origin` and `total_units` are None on a held day; `held` says why."""
     day: date
     skus: tuple = ()
     orders: int = 0
     missions: int = 0
     loose_shipments: list[str] = field(default_factory=list)
-    usage: dict[str, int] = field(default_factory=dict)
-    usage_by_origin: dict[str, dict[str, int]] = field(default_factory=dict)
+    usage: dict[str, int] | None = field(default_factory=dict)
+    usage_by_origin: dict[str, dict[str, int]] | None = field(default_factory=dict)
     voided_excluded: int = 0
     duplicate_tracking_excluded: list[str] = field(default_factory=list)
     possible_split_orders: list[str] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
     unknown_items: list[str] = field(default_factory=list)
+    held: list[str] = field(default_factory=list)
+    recognized: dict[str, int] = field(default_factory=dict)  # held days: the part that was read. Audit only, never shown.
+    origins: list[str] = field(default_factory=list)
 
     def __post_init__(self):
-        if not self.usage:
+        if self.usage is not None and not self.usage:
             self.usage = {s: 0 for s in self.skus}
 
     @property
-    def total_units(self) -> int:
-        return sum(self.usage.values())
+    def total_units(self) -> int | None:
+        return None if self.usage is None else sum(self.usage.values())
 
     @property
     def needs_review(self) -> bool:
-        return bool(self.flags or self.unknown_items or self.duplicate_tracking_excluded
-                    or len(self.usage_by_origin) > 1)
+        return bool(self.held or self.flags or self.unknown_items or self.duplicate_tracking_excluded
+                    or len(self.origins) > 1)
 
 
 def parse_items(items: str) -> list[tuple[int, str]]:
@@ -65,6 +72,21 @@ def parse_items(items: str) -> list[tuple[int, str]]:
         match = ITEM_PATTERN.match(part)
         parsed.append((int(match.group(1)), match.group(2).strip()) if match else (0, part.strip()))
     return parsed
+
+
+def unclear_items(items: str, result: OrderResult) -> list[str]:
+    """Why a shipment's contents aren't fully known, or [] when they are (Issue #123)."""
+    parsed = parse_items(items)
+    if not parsed:
+        return ["no items are listed"]
+    doubts = [*result.unknown_items, *result.flags]
+    return doubts or [f"{name}: quantity can't be read" for quantity, name in parsed if quantity <= 0]
+
+
+def shipment_details(row: dict) -> tuple:
+    """What has to be equal before a repeated tracking code is an exact repeat, safe to leave out."""
+    return (parse_created_date(row.get("Created Date", "")), (row.get("Order Name") or "").strip(),
+            (row.get("Items") or "").strip())
 
 
 def parse_created_date(value: str) -> date:
@@ -107,12 +129,20 @@ def build_eod(rows: list[dict], rules, row_numbers: list[int] | None = None) -> 
         tracking = (row.get("Tracking Code") or "").strip()
         items = row.get("Items", "")
         if tracking and tracking in seen_tracking:
-            report.duplicate_tracking_excluded.append(
-                f"Row {index}: tracking {tracking} repeats row {seen_tracking[tracking][0]}; "
-                "not counted twice, needs review.")
+            first_index, first_details = seen_tracking[tracking]
+            if shipment_details(row) == first_details:
+                report.duplicate_tracking_excluded.append(
+                    f"Row {index}: tracking {tracking} repeats row {first_index}; "
+                    "not counted twice, needs review.")
+                continue
+            # Not an exact repeat: which row is right is unknown, so neither row's day has a proven total.
+            note = f"Row {index}: tracking {tracking} repeats row {first_index} with different details."
+            for unsure in {day, first_details[0]}:
+                reports[unsure].duplicate_tracking_excluded.append(note)
+                reports[unsure].held.append(note)
             continue
         if tracking:
-            seen_tracking[tracking] = (index,)
+            seen_tracking[tracking] = (index, shipment_details(row))
 
         order = (row.get("Order Name") or "").strip()
         order_rows[(day, order)].append((tracking, items))
@@ -134,6 +164,10 @@ def build_eod(rows: list[dict], rules, row_numbers: list[int] | None = None) -> 
             report.usage_by_origin[origin_key][sku] += result.usage.get(sku, 0)
         report.flags.extend(f"Order {order}: {flag}" for flag in result.flags)
         report.unknown_items.extend(f"Order {order}: {item}" for item in result.unknown_items)
+        doubts = unclear_items(items, result)
+        report.held.extend(f"Order {order}: {doubt}" for doubt in doubts)
+        if doubts and not (result.unknown_items or result.flags):
+            report.unknown_items.extend(f"Order {order}: {doubt}" for doubt in doubts)
 
     for (day, order), shipments in order_rows.items():
         if len(shipments) > 1:
@@ -147,8 +181,11 @@ def build_eod(rows: list[dict], rules, row_numbers: list[int] | None = None) -> 
 
     for day, report in reports.items():
         report.missions = len(missions[day])
-        if len(report.usage_by_origin) > 1:
+        report.origins = list(report.usage_by_origin)
+        if len(report.origins) > 1:
             report.flags.append("Shipments from more than one origin; totals are split by origin.")
+        if report.held:
+            report.recognized, report.usage, report.usage_by_origin = report.usage, None, None
     return reports
 
 
@@ -160,6 +197,11 @@ def eod_message(report: DayReport, prefix: str = "MUR", labels: dict | None = No
         f"Orders: {report.orders}",
         f"Missions: {report.missions}",
     ]
+    if report.held:
+        # No quantity and no row to paste: a partial total would read as a finished one.
+        lines += ["", "INCOMPLETE: units are withheld until these are resolved:", *(f"- {reason}" for reason in report.held),
+                  "", audit_statement(report)]
+        return "\n".join(lines)
     lines += [f"{sku} — {labels.get(sku, sku)}: {qty}" for sku, qty in report.usage.items()]
     lines += [
         f"Total units: {report.total_units}",
@@ -174,10 +216,12 @@ def eod_message(report: DayReport, prefix: str = "MUR", labels: dict | None = No
 def audit_statement(report: DayReport) -> str:
     """Only claims what the data confirms."""
     parts = []
-    if list(report.usage_by_origin) == ["Miami"]:
+    if report.held:
+        parts.append(f"INCOMPLETE: units withheld, {len(report.held)} item(s) or row(s) unclear.")
+    if report.origins == ["Miami"]:
         parts.append("All shipments originated in Miami.")
-    else:
-        parts.append("Origins: " + ", ".join(report.usage_by_origin) + " (flagged).")
+    elif report.origins or not report.held:
+        parts.append("Origins: " + ", ".join(report.origins) + " (flagged).")
     clean = []
     if report.voided_excluded:
         parts.append(f"{report.voided_excluded} voided shipment(s) excluded.")

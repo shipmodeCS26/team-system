@@ -404,6 +404,9 @@ override.
 - **INCOMPLETE:** no shipments for the date. "No shipments on this day (confirmed)" passes only
   when the Sheet shows 0.
 
+When what shipped that day isn't fully known (see "Held days" below), the recount and every gap are
+withheld. The Sheet's own figures stay, as the Sheet's.
+
 Anything not VERIFIED starts with `HOLD, DO NOT SEND` and lists the reasons.
 
 The window also shows a dashboard image drawn from the same read (`dashboard_image.py`, Pillow),
@@ -418,6 +421,25 @@ Open rules held in code, never guessed:
 Entry points:
 - `POST /api/eod-report`: signed in, CSRF token required, one client.
 - `eod_cli.py`: builds the report from saved values. `--out` is required.
+
+## Held days: an unidentified item withholds the totals (#123)
+
+A client's day is **held** when one of its own shipments, not voided and not an exact repeat, has:
+- an item the client's rules can't identify, or a quantity that is 0 or can't be read
+- no Items at all
+- a structure the client's rules flag as unclear, such as kit parts that don't line up
+- a tracking code used twice with a different order, date or items (both dates are held)
+
+The unknown item could be any product, so the whole day is held. `eod.build_eod` then gives `None`
+for the quantities, never 0 and never the part that could be read. Everything that adds days up follows:
+- **Balances** that need the day are INCOMPLETE, with the date in the reason, for approved counts and estimates.
+  A count that already includes the day isn't affected. A confirmed zero never covers a held day.
+- **EOD text and the latest EOD card** say INCOMPLETE and name the items. There is nothing to paste.
+- **Shopify vs. shipped and its CSV** write "withheld" in the columns that depend on the item. A dash or an
+  empty cell still means the data is missing.
+- **Sheet vs. ShipSidekick** lists the day as held and doesn't compare it.
+
+Fix the item, or approve its rule, and the numbers come back by themselves.
 
 ## Calculated inventory (shadow check)
 

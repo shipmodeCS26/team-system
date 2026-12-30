@@ -62,7 +62,7 @@ class MappingTests(unittest.TestCase):
         rules = client_rules.package("puravita")
         row = ssk_sales.to_sales_row(shipment(1, "2026-12-10T15:00:00Z", sku=CODE + "X3"), rules.organization)
         report = eod.build_eod([row], rules)[date(2026, 12, 10)]
-        self.assertEqual(report.usage["PVT001"], 0)
+        self.assertIsNone(report.usage)  # withheld, not 0 (#123)
         self.assertTrue(report.unknown_items and report.needs_review)
 
     def test_a_line_without_a_whole_quantity_is_never_counted(self):
