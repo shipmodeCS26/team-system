@@ -15,6 +15,7 @@ from test_muravai_rules import FULL, row
 
 RULES = muravai_rules.RULES
 USAGE = ("MUR001", "MUR002", "MUR003", "MUR004", "MUR005")
+WRONG_MARK = "\u201a\u00d1\u00a2"  # the trademark sign as one source wrongly encodes it, exactly
 # Item text and what 2 of it use, as (3-packs, showerheads, kits, hoses, brackets).
 KNOWN = {
     "Replacement Filters (3 Pack) (3 filters)": (2, 0, 0, 0, 0),
@@ -72,9 +73,17 @@ class ExactItemTests(unittest.TestCase):
 
     def test_case_and_spacing_do_not_matter(self):
         for text, expected in KNOWN.items():
-            for changed in (text.upper(), text.lower(), text.replace(" ", "  "), text.replace(" ", "\u00a0")):
+            lower = WRONG_MARK.join(part.lower() for part in text.split(WRONG_MARK))  # that spelling has one form only
+            for changed in (text.upper(), lower, text.replace(" ", "  "), text.replace(" ", "\u00a0")):
                 with self.subTest(changed):
                     self.assertEqual(used(f"2x {changed}"), expected)
+
+    def test_only_the_documented_wrong_encoding_is_accepted(self):
+        for mark, expected in ((WRONG_MARK, 2), ("\u201a\u00f1\u00a2", 0), ("\u00e2\u201e\u00a2", 0)):
+            for name in ("THE FILTERED SHOWERHEAD", "the filtered showerhead"):
+                with self.subTest(mark=mark, name=name):
+                    result = muravai_rules.order_usage(f"2x {name}{mark} (showerhead)")
+                    self.assertEqual((result.usage["MUR002"], bool(result.unknown_items)), (expected, not expected))
 
     def test_every_tape_name_makes_a_kit_with_its_hose_and_connector(self):
         for tape in TAPE:

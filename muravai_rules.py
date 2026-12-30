@@ -42,8 +42,8 @@ def classify(description: str) -> str | None:
 # Shipped items count only when the WHOLE text is one of these, ignoring case and spacing (Issue #123).
 # Anything else (a set, a single filter, no pack size, another product's code) is an unknown item and is
 # named, never guessed. A new wording needs Carlos's decision before it is added here.
-SHOWERHEAD_MARKS = ("", "\u2122", "\u2122\ufe0f", "\u201a\u00f1\u00a2")  # none, the trademark sign (two forms), and
-#                                                       that sign as one source wrongly encodes it (lower case)
+WRONG_MARK = "\u201a\u00d1\u00a2"  # the trademark sign as one source wrongly encodes it; this exact form only
+SHOWERHEAD_MARKS = ("", "\u2122", "\u2122\ufe0f", WRONG_MARK)
 SHIPPED_ITEMS = {
     "replacement filters (3 pack)": "filter",
     "replacement filters (3 filters)": "filter",
@@ -64,7 +64,8 @@ SHIPPED_ITEMS = {
 
 def shipped_kind(description: str) -> str | None:
     """What one shipped line is, or None. Stock cards and Shopify listings use `classify` instead."""
-    return SHIPPED_ITEMS.get(" ".join(description.lower().split()))
+    text = WRONG_MARK.join(part.lower() for part in description.split(WRONG_MARK))
+    return SHIPPED_ITEMS.get(" ".join(text.split()))
 
 
 def order_usage(items: str) -> OrderResult:
