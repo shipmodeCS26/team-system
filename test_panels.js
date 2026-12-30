@@ -2249,3 +2249,5 @@ test("#119 a refusal that surely saved nothing is not called unconfirmed", async
   await web.reply(web.save(), { error: "Saving is off.", saved: false }, 503);
   assert.match(web.says(), /This attempt was not saved: Saving is off\. An earlier one may have been\./, "it says nothing about the save whose answer was lost");
 });
+
+test("deliberate failure for #126", () => assert.fail("deliberate"));
