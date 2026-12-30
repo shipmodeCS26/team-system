@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 import client_rules
 import eod
 import inventory
+import item_lines
 import ledger_sources
 import shopify_source
 import ssk_check
@@ -104,12 +105,16 @@ def _clean(text) -> str:
 def shopify_usage(rules, order) -> eod.OrderResult:
     """Shopify lines go through the same client rules as a ShipSidekick Items cell, so kits and
     bundles are counted exactly as the EOD counts them. The SKU goes in brackets at the end, where
-    single-product clients' rules read their product code."""
+    single-product clients' rules read their product code. Clients whose rules match the exact item
+    (`exact_items`) get the name and code as Shopify has them, or an unknown item (#123)."""
     parts = []
     for item in order.get("items") or []:
         qty = item.get("qty")
         if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
             parts.append(f"0x {_clean(item.get('name')) or _clean(item.get('sku')) or 'item'}")
+            continue
+        if getattr(rules, "exact_items", False):
+            parts.append(item_lines.line(qty, item.get("name"), item.get("sku")))
             continue
         sku = _clean(item.get("sku")).replace("(", "").replace(")", "")
         parts.append(f"{qty}x {_clean(item.get('name'))}" + (f" ({sku})" if sku else ""))

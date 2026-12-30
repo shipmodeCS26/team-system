@@ -444,7 +444,9 @@ Fix the item, or approve its rule, and the numbers come back by themselves.
 **Muravai items** count only when the whole item text is in `SHIPPED_ITEMS` (`muravai_rules.py`), ignoring case
 and spacing. A set, a single filter (`1filter`), filters with no pack size, or a name with another product's code
 is an unknown item, so it holds its day. The same list reads Shopify order lines in Shopify vs. shipped. Stock
-cards and the Shopify listing check keep their own name match (`classify`). A new wording is added only after Carlos
+cards and the Shopify listing check keep their own name match (`classify`). An item read from ShipSidekick (any
+client) or from a Muravai Shopify order goes through `item_lines.py`: if its name and code can't be written as one
+line and read back unchanged, it is an unknown item. It is never cleaned, cut or split. A new wording is added only after Carlos
 decides what it is.
 
 ## Calculated inventory (shadow check)

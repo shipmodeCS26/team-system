@@ -24,6 +24,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import item_lines
 import ssk_source
 from ssk_source import SourceError
 from tracking import parse_date
@@ -89,13 +90,10 @@ def items_text(shipment: dict) -> str:
             line = _dict(line)
             variant = _dict(line.get("productVariant"))
             qty = line.get("quantity")
-            sku = str(variant.get("sku") or "").strip()[:60]
-            name = str(_dict(variant.get("product")).get("name") or variant.get("title") or "").strip()[:120]
-            name = name.replace(";", ",") or "Unnamed item"
+            name = _dict(variant.get("product")).get("name") or variant.get("title") or "Unnamed item"
             if not isinstance(qty, int) or isinstance(qty, bool):
-                parts.append(f"0x {name} ({sku})")  # 0 makes it an unknown item: reviewed, never guessed
-                continue
-            parts.append(f"{qty}x {name} ({sku})" if sku else f"{qty}x {name}")
+                qty = 0  # 0 makes it an unknown item: reviewed, never guessed
+            parts.append(item_lines.line(qty, name, variant.get("sku")))
     return "; ".join(parts)
 
 

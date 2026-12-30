@@ -175,6 +175,7 @@ class _Rules:
         approval record in rule_approvals.py (Issues #70 and #77, blueprint C10/D7)."""
         return rule_version.digest([self.client_id], [sys.modules[__name__], eod])
     source = "docs/clients/muravai/RULES.md"
+    exact_items = True  # item text is never cleaned before `shipped_kind` reads it
     order_usage = staticmethod(lambda items: order_usage(items))
     shopify_match = staticmethod(lambda variant: shopify_match(variant))
     sheet_names = SHEET_NAMES
