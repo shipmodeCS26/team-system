@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
         s.reset()
         self.addCleanup(s.reset)
         for target in (patch.dict("os.environ", ENV, clear=True), patch.object(ssk_reader, "pause", self.pauses.append),
-                       patch.object(ssk_reader, "now", lambda: self.clock[0]), patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", True)):
+                       patch.object(ssk_reader, "now", lambda: self.clock[0]), patch.object(s, "REVIEWED_CLIENTS", frozenset(client_rules.PACKAGES))):
             target.start()
             self.addCleanup(target.stop)
 
@@ -428,13 +428,46 @@ class WindowTests(Base):
 
 
 class GateTests(Base):
-    def test_the_shipped_gate_is_closed(self):
+    SHIPPED = frozenset({"muravai"})  # the one client whose live run was reviewed; another needs its own
+
+    def test_the_shipped_gate_is_open_for_the_reviewed_client_only(self):
         with open(s.__file__) as source:
-            self.assertIn("\nSTOCK_BEHAVIOUR_REVIEWED = False\n", source.read())
+            self.assertIn('\nREVIEWED_CLIENTS = frozenset({"muravai"})\n', source.read())
+
+    def test_every_other_client_still_shows_no_number(self):
+        others = [c for c in client_rules.PACKAGES if c not in self.SHIPPED]
+        self.assertGreater(len(others), 1)
+        for name in others:
+            slug = ssk_source.store_slug(name)
+            if not (registry.get(name).shared_ssk and slug):
+                continue
+            with self.subTest(name), patch.object(s, "REVIEWED_CLIENTS", self.SHIPPED), patch.dict("os.environ", {"SSK_STOCK_SCOPE": name}):
+                self.held(self.run_one(Api([level(1)], [product(1, organizationSlug=slug)], [client(slug)]), name), "not_reviewed", "UNKNOWN")
+
+    def test_the_reviewed_client_shows_numbers_that_still_need_review(self):
+        names = ("Filtered Showerhead", "Replacement Filters, 3-Pack", "Shower Hose")
+        rows = [level(n, sku=f"c{n}", variant={"title": name, "product": {"name": name}}) for n, name in enumerate(names, 1)]
+        api = Api(rows, [product(n, organizationSlug="muravai") for n in (1, 2, 3)], [client("muravai")])
+        with patch.object(s, "REVIEWED_CLIENTS", self.SHIPPED), patch.dict("os.environ", {"SSK_STOCK_SCOPE": "muravai"}):
+            out = self.run_one(api, "muravai")
+        self.assertEqual((out["status"], out["provisional"], out["rules_status"] == "APPROVED"), ("REVIEW", True, False))
+        self.assertIn("not_approved", self.codes(out))
+        self.assertNotIn("not_reviewed", self.codes(out))
+        self.assertEqual({r["sku"]: r["quantities"] for r in out["skus"]},
+                         {**dict.fromkeys(client_rules.package("muravai").skus), "MUR001": AMOUNTS, "MUR002": AMOUNTS})
+
+    def test_the_reviewed_client_shows_no_number_when_a_later_run_is_not_proven(self):
+        def run(**kind):
+            return self.run_one(Api([level(1)], kind.get("products", [product(1, organizationSlug="muravai")]),
+                                    [client("muravai")], change=kind.get("change")), "muravai")
+        with patch.object(s, "REVIEWED_CLIENTS", self.SHIPPED), patch.dict("os.environ", {"SSK_STOCK_SCOPE": "muravai"}):
+            self.held(run(products=[product(1)]), "wrong_store")
+            self.held(run(change=lambda n, path, body: {**body, "totalCount": 9} if path == LEVELS else body), "paging")
+            self.held(run(change=lambda n, path, body: sales.Reply({}, 500) if path == LEVELS else body), "unavailable")
 
     def closed(self, levels, products=None, change=None):
         approve(self)
-        with patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
+        with patch.object(s, "REVIEWED_CLIENTS", frozenset()):
             out = self.run_one(Api(levels, products, change=change))
         self.assertNotIn("skus", out)
         for private in (*PRIVATE, CODE, ": 50", ": 70"):
@@ -472,7 +505,7 @@ class GateTests(Base):
         self.assertEqual((out["checks"]["links"], out["checks"]["kit_labels"], self.codes(out)), ("FAIL", "FAIL", {"unmatched", "not_listed", "kit_unknown"}))
 
     def test_each_gate_opens_only_its_own_check(self):
-        with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", True), patch.object(s, "STOCK_BEHAVIOUR_REVIEWED", False):
+        with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", True), patch.object(s, "REVIEWED_CLIENTS", frozenset()):
             self.held(self.run_one(Api([level(1)])), "not_reviewed", "UNKNOWN")
         with patch.object(ssk_compare, "API_BEHAVIOUR_REVIEWED", False), patch.dict("os.environ", sales.ENV):
             job = ssk_compare.prepare("puravita", "2026-10-08", sales.TODAY)
