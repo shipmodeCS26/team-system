@@ -2249,3 +2249,64 @@ test("#119 a refusal that surely saved nothing is not called unconfirmed", async
   await web.reply(web.save(), { error: "Saving is off.", saved: false }, 503);
   assert.match(web.says(), /This attempt was not saved: Saving is off\. An earlier one may have been\./, "it says nothing about the save whose answer was lost");
 });
+
+test("#127 the Shopify order panel never shows unknown contents as complete", async () => {
+  const web = await site(liveWith([])), item = (name, qty) => ({ name, sku: "S-" + name, qty });
+  const show = async (order, row) => {
+    web.run(`state.selected=7;$("detail-dialog").open=true`);
+    web.run(`loadOrder(${JSON.stringify({ id: 7, client_id: "a", ssk_id: "s1", ...row })})`);
+    web.requests.at(-1).answer({ order: { name: "#1", financial: "PAID", fulfillment: "FULFILLED", ...order }, flag_text: ["Items could not be compared"] });
+    await flush(); await flush();
+    const [, shop, sent] = web.cells["order-panel"].innerHTML.match(/(<h4>Items in Shopify.*?)(<h4>Items in this shipment.*?)<h4>Ship to/s);
+    return { shop, sent };
+  };
+  const good = await show({ items: [item("A", 2), item("Z", 0)], items_truncated: false }, { items: [item("A", 2)], items_truncated: false });
+  assert.match(good.shop, /<h4>Items in Shopify<\/h4>/); assert.match(good.sent, /<h4>Items in this shipment<\/h4>/);
+  assert.match(good.shop, /A × 2</); assert.match(good.shop, /Z × 0</); assert.match(good.sent, /A × 2</);
+  const bad = await show({ items: [item("<b>", null), item("Z", 0)], items_truncated: true }, { items: [item("A", 1)], items_truncated: true });
+  assert.match(bad.shop, /Items in Shopify \(list incomplete\)<\/h4>/); assert.match(bad.sent, /Items in this shipment \(list incomplete\)<\/h4>/);
+  assert.match(bad.shop, /&lt;b&gt; × unknown</); assert.match(bad.shop, /Z × 0</); assert.doesNotMatch(bad.shop, /<b>|× <|null|first 30/);
+  const none = await show({ items: [], items_truncated: true }, { items: [], items_truncated: true });
+  assert.match(none.sent, /\(list incomplete\).*Not listed by ShipSidekick/);
+});
+
+test("#127 the queue's own parcel items show unknown, never a net or partial amount", async () => {
+  // The rows come from the real adapter, so an amount it makes up would be seen here.
+  const code = `import json, ssk_shipments as s
+line = lambda name, q: {"quantity": q, "productVariant": {"sku": name, "product": {"name": name}}}
+print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "packages": [{"lineItems": [line("A", q) for q in qs]}, {"lineItems": [line("B", 4)]}]}, "a")
+                  for qs in ([2, -1], [-1, 2], [0], [2, 0], [2, None], [True], [1.5], [2, 1])]))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  const web = await site(liveWith([])), rows = JSON.parse(made.stdout);
+  for (const [i, row] of rows.entries()) {
+    web.run(`state.selected=7;$("detail-dialog").open=true;loadOrder(${JSON.stringify({ ...row, id: 7 })})`);
+    web.requests.at(-1).answer({ order: { name: "#1", financial: "PAID", fulfillment: "FULFILLED", items: [], items_truncated: true }, flag_text: [] });
+    await flush(); await flush();
+    const sent = web.cells["order-panel"].innerHTML.match(/<h4>Items in this shipment.*?<h4>Ship to/s)[0], last = i === rows.length - 1;
+    assert.match(sent, last ? /A × 3</ : /A × unknown</, `case ${i}`); assert.match(sent, /B × 4</);
+    assert.strictEqual(/\(list incomplete\)/.test(sent), !last, `case ${i}`);
+  }
+});
+
+test("#127 a malformed parcel name or code never reaches the page", async () => {
+  const code = `import json, ssk_shipments as s
+bad = {"private_address": "SYNTHETIC_PRIVATE_SENTINEL"}
+print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "packages": [{"lineItems": [
+    {"quantity": q, "productVariant": {"sku": sku, "title": bad, "product": {"name": name}}},
+    {"quantity": 4, "productVariant": {"sku": "B", "product": {"name": "B"}}}]}]}, "a")
+    for q in (None, -1, 2) for sku, name in ((bad, bad), ("A", bad), (bad, "A"), ([bad], [bad]))]))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  const web = await site(liveWith([])), rows = JSON.parse(made.stdout);
+  assert.strictEqual(rows.length, 12);
+  for (const [i, row] of rows.entries()) {
+    web.run(`state.selected=7;$("detail-dialog").open=true;loadOrder(${JSON.stringify({ ...row, id: 7 })})`);
+    web.requests.at(-1).answer({ order: { name: "#1", financial: "PAID", fulfillment: "FULFILLED", items: [], items_truncated: true }, flag_text: [] });
+    await flush(); await flush();
+    const page = web.cells["order-panel"].innerHTML, sent = page.match(/<h4>Items in this shipment.*?<h4>Ship to/s)[0];
+    assert.doesNotMatch(page, /SENTINEL|private_address|object Object/, `case ${i}`);
+    assert.match(sent, /\(list incomplete\)/); assert.match(sent, /B × 4</);
+    assert.match(sent, i < 8 ? / × unknown</ : / × 2</, `case ${i}`);
+  }
+});

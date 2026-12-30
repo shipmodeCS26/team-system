@@ -729,12 +729,15 @@ class ShipmentMappingTests(unittest.TestCase):
         self.assertEqual(self.classify(shipment("4", "weird"))["carrier_status"], "unknown")
         self.assertEqual(self.classify(shipment("5", voidStatus="voided"))["tier"], "cancelled")
 
-    def test_no_addresses_items_or_label_files_in_row(self):
+    def test_no_addresses_prices_or_label_files_in_row(self):
         import ssk_shipments
-        text = json.dumps(ssk_shipments.to_row(shipment("6", "in-transit", [
-            ("in-transit", "2026-10-01T10:00:00Z", "Arrived at carrier facility")]), "muravai", self.NOW))
-        for private in ("Jane", "Main St", "Dock Rd", "Warehouse", "Doral", "labels.example", "MUR002", "Miami"):
+        row = ssk_shipments.to_row(shipment("6", "in-transit", [
+            ("in-transit", "2026-10-01T10:00:00Z", "Arrived at carrier facility")]), "muravai", self.NOW)
+        text = json.dumps(row)
+        for private in ("Jane", "Main St", "Dock Rd", "Warehouse", "Doral", "labels.example", "price", "Miami"):
             self.assertNotIn(private, text)
+        # An item keeps only its code, name and quantity (#13); this one has no quantity, so it shows none (#127).
+        self.assertEqual(row["items"], [{"sku": "MUR002", "name": "", "qty": None}])
         self.assertIn("https://track.example/6", text)
 
 
