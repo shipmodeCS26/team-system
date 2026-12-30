@@ -1,0 +1,153 @@
+# Runs every Python and page test for each pull request into staging (#126): once on the exact commit under
+# review, and once on that commit merged into staging. The database is a throwaway container with invented rows.
+# No secrets or source keys are used, so nothing live can be read. A pass here is evidence, not a review verdict.
+name: Full tests
+
+on:
+  pull_request:
+    branches: [staging]
+    # "edited" covers a pull request whose base is changed to staging without a new commit.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: All tests, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [exact head, trial merge]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: shipmode_test
+          POSTGRES_PASSWORD: shipmode_test
+          POSTGRES_DB: shipmode_test
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U shipmode_test" --health-interval 2s --health-timeout 5s --health-retries 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ matrix.version }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      MERGE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.version == 'exact head' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm which version is being tested
+        run: |
+          staging=$(git ls-remote origin refs/heads/staging | cut -f1)
+          if [ "$VERSION" = "exact head" ]; then expected=$HEAD_SHA; else expected=$MERGE_SHA; fi
+          echo "Version:  $VERSION"
+          echo "Expected: $expected"
+          echo "Actual:   $(git rev-parse HEAD) (tree $(git rev-parse 'HEAD^{tree}'))"
+          echo "Parents:  $(git log -1 --format=%P)"
+          echo "PR head:  $HEAD_SHA"
+          echo "Staging:  $staging"
+          if [ -z "$staging" ] || [ -z "$expected" ] || [ "$(git rev-parse HEAD)" != "$expected" ]; then
+            echo "The wrong version is checked out, or staging could not be read."; exit 1
+          fi
+          if [ "$VERSION" = "trial merge" ] && [ "$(git log -1 --format=%P)" != "$staging $HEAD_SHA" ]; then
+            echo "This is not the pull request's head merged into the current staging. Update the branch."; exit 1
+          fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - run: pip install --quiet -r requirements.txt
+      - name: Write the result checker and prove it refuses bad results
+        id: ready
+        run: |
+          cat > "$RUNNER_TEMP/check.py" <<'PY'
+          """check.py python|node <exit code> <log>: passes only a complete run with no failure and no skip."""
+          import re
+          import sys
+
+          # Today's counts. Raise them as tests are added; lowering one needs a reason in the pull request.
+          LEAST = {"python": 891, "database": 21, "node": 230}
+
+
+          def problem(kind, code, log):
+              if code != "0":
+                  return f"the test command ended with exit code {code}"
+              if kind == "python":
+                  found = re.findall(r"^Ran (\d+) tests? in [\d.]+s\n\n(.*)$", log, re.M)
+                  if len(found) != 1:
+                      return f"expected one unittest summary, found {len(found)}"
+                  count, result = int(found[0][0]), found[0][1]
+                  if result != "OK":  # "OK (skipped=1)" is not a full pass
+                      return f"the result is {result!r}, not 'OK'"
+                  database = len(re.findall(r"^test_\w+ \(test_follow_up_db\.", log, re.M))
+                  if database < LEAST["database"]:
+                      return f"{database} database tests ran, expected at least {LEAST['database']}"
+              else:
+                  totals = {}
+                  for name in ("tests", "pass", "fail", "cancelled", "skipped", "todo"):
+                      found = re.findall(rf"^# {name} (\d+)$", log, re.M)
+                      if len(found) != 1:
+                          return f"expected one '# {name}' total, found {len(found)}"
+                      totals[name] = int(found[0])
+                  count = totals["tests"]
+                  if totals != {"tests": count, "pass": count, "fail": 0, "cancelled": 0, "skipped": 0, "todo": 0}:
+                      return f"not every page test passed: {totals}"
+              if count < LEAST[kind]:
+                  return f"{count} tests ran, expected at least {LEAST[kind]}"
+              return None
+
+
+          def self_check():
+              rows = "".join(f"test_a{i} (test_follow_up_db.T.test_a{i}) ... ok\n" for i in range(LEAST["database"]))
+              py = rows + "\nRan 5000 tests in 1.0s\n\nOK\n"
+              node = "# tests 5000\n# pass 5000\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n"
+              assert problem("python", "0", py) is None and problem("node", "0", node) is None
+              bad = [("python", "1", py), ("python", "0", ""), ("python", "0", rows), ("python", "0", py + py),
+                     ("python", "0", py.replace("5000", "0")), ("python", "0", py.replace("5000", "890")),
+                     ("python", "0", py.replace("OK", "OK (skipped=1)")), ("python", "0", py.replace("OK", "FAILED (failures=1)")),
+                     ("python", "0", py.replace("test_follow_up_db", "test_other")),
+                     ("node", "1", node), ("node", "0", ""), ("node", "0", node + node),
+                     ("node", "0", node.replace("5000", "0")), ("node", "0", node.replace("5000", "229")),
+                     ("node", "0", node.replace("pass 5000", "pass 4999"))]
+              bad += [("node", "0", node.replace(f"{name} 0", f"{name} 1")) for name in ("fail", "cancelled", "skipped", "todo")]
+              bad += [("node", "0", node.replace(f"# {name} ", "# ")) for name in ("tests", "pass", "fail", "cancelled", "skipped", "todo")]
+              for case in bad:
+                  assert problem(*case), f"accepted a bad result: {case[0]} {case[1]} {case[2][-120:]!r}"
+              print(f"The checker accepts a full pass and refuses {len(bad)} bad results.")
+
+
+          if sys.argv[1:] == ["self-check"]:
+              self_check()
+          else:
+              kind, code, path = sys.argv[1:]
+              with open(path, encoding="utf-8", errors="replace") as file:
+                  reason = problem(kind, code, file.read())
+              print(f"{kind}: " + (f"NOT A FULL PASS: {reason}" if reason else "every test ran and passed, none skipped"))
+              sys.exit(1 if reason else 0)
+          PY
+          python -B "$RUNNER_TEMP/check.py" self-check
+      - name: Python tests
+        env:
+          FOLLOW_UP_DB_TEST: "1"
+        run: |
+          code=0
+          python -B -m unittest discover -v -p 'test_*.py' > "$RUNNER_TEMP/printed.log" 2> "$RUNNER_TEMP/python.log" || code=$?
+          cat "$RUNNER_TEMP/python.log"
+          python -B "$RUNNER_TEMP/check.py" python "$code" "$RUNNER_TEMP/python.log"
+      - name: Page tests
+        # Also runs after a Python test failure, but never if the version check or the setup did not succeed.
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          code=0
+          node --test --test-reporter=tap test_panels.js > "$RUNNER_TEMP/node.log" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/node.log"
+          python -B "$RUNNER_TEMP/check.py" node "$code" "$RUNNER_TEMP/node.log"
