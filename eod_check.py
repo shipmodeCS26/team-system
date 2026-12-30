@@ -7,7 +7,8 @@ The Sheet is the official number (Gly, 2026-09-29). This module only checks it: 
 changes a Sheet value and never replaces one with the recount. Result:
 
 - VERIFIED: every Dashboard product's "shipped on date" equals the CSV recount for that date.
-- REVIEW: any gap, unknown item, duplicate, other client's row, or Dashboard warning.
+- REVIEW: any gap, unknown item, duplicate, other client's row, or Dashboard warning. When what shipped
+  isn't fully known the recount is withheld (None): the part that was read is never compared or shown (#123).
 - INCOMPLETE: no CSV for the date (unless the day is confirmed as no shipments), or no rules.
 """
 from __future__ import annotations
@@ -54,7 +55,7 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
         result["reasons"].append("The Dashboard as-of date is blank or unreadable.")
         return result
 
-    usage, orders, missing = None, 0, None
+    usage, orders, missing, withheld = None, 0, None, False
     header = columns if columns is not None else (list(csv_rows[0]) if csv_rows else None)
     absent = [name for name in REQUIRED_COLUMNS if header is not None and name not in header]
     if csv_rows is not None and absent:
@@ -77,6 +78,7 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
                 if not is_voided(row.get("Voided", "")) and any(str(value or "").strip() for value in row.values()):
                     result["reasons"].append(f"{csv_name or 'Shipments'} row {number}: Created Date "
                                              f"{row.get('Created Date', '')!r} can't be read; it may belong to this date.")
+                    withheld = True
                 continue
             tracking = str(row.get("Tracking Code") or "").strip()
             if tracking and mine(row):
@@ -88,6 +90,7 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
                     # Can't tell whether this shipment should be excluded, so it can't be counted either way.
                     result["reasons"].append(f"{csv_name or 'Shipments'} row {number}: Voided shows "
                                              f"{str(row.get('Voided')).strip()!r}; it can't be read.")
+                    withheld = True
                 if mine(row) and not tracking:
                     # Without a tracking code the duplicate checks can't run on this shipment.
                     result["reasons"].append(f"{csv_name or 'Shipments'} row {number}: a shipment on this date has no Tracking Code.")
@@ -100,13 +103,15 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
             if report_date in days and len(days) > 1:
                 rows_text = ", ".join(str(number) for number, _ in uses)
                 result["reasons"].append(f"Tracking {tracking} appears on more than one date (rows {rows_text}).")
+                withheld = True
         try:
             day = build_eod(dated, rules, numbers).get(report_date)
         except ValueError as error:
             result["reasons"].append(f"The shipments could not be read: {error}.")
             day = None
             missing = "unreadable"
-        if day is not None and day.orders == 0:
+        withheld = withheld or bool(day and day.held)
+        if day is not None and day.orders == 0 and not day.held:
             # Other clients' rows, unknown items or duplicates still hold the report, even when the
             # warehouse confirms no shipments.
             result["reasons"] += day.flags + day.unknown_items + day.duplicate_tracking_excluded
@@ -118,8 +123,8 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
             if day.loose_shipments:  # no Mission Num: not tied to a warehouse batch, so checked by a person
                 result["reasons"].append(f"{len(day.loose_shipments)} shipment(s) without a Mission Num: "
                                          f"{', '.join(day.loose_shipments)}.")
-            other = [origin for origin in day.usage_by_origin if origin != "Miami"]
-            if other and len(day.usage_by_origin) == 1:  # more than one origin is already flagged
+            other = [origin for origin in day.origins if origin != "Miami"]
+            if other and len(day.origins) == 1:  # more than one origin is already flagged
                 result["reasons"].append(f"Shipments did not originate in Miami: {', '.join(other)}.")
             result["voided_excluded"] = day.voided_excluded
         elif missing is None:
@@ -127,7 +132,12 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
     else:
         missing = missing_reason or "No ShipSidekick shipments were provided for this date."
     # "No shipments confirmed" only replaces an empty day, never a failed read of ShipSidekick data.
-    if usage is None and no_shipments_confirmed and missing != "unreadable" and not missing_reason:
+    if withheld and (orders or no_shipments_confirmed) and missing != "unreadable":
+        # A row that may belong to this date is no proof of an empty day, so the confirmation doesn't apply either.
+        usage = None
+        result["reasons"].append("The ShipSidekick recount is withheld: what shipped on this date is not fully known."
+                                 + (" 'No shipments confirmed' was not applied." if no_shipments_confirmed else ""))
+    elif usage is None and no_shipments_confirmed and missing != "unreadable" and not missing_reason:
         usage = {sku: 0 for sku in rules.skus}
         result["no_shipments_confirmed"] = True
     elif usage is None:
@@ -152,12 +162,12 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
         sku = ssk_check.match_sheet_row(rules, row.get("product", ""))
         sheet = whole_units(row.get("shipped"))  # 2.5 or -1 is never read as a whole number of units
         item = {"product": row.get("product", "").strip(), "sku": sku or "", "sheet": row.get("shipped", ""),
-                "csv": usage.get(sku) if sku else None}
+                "csv": usage.get(sku) if usage and sku else None}
         if sku is None:
             result["reasons"].append(f"Dashboard product {item['product']!r} has no SKU mapping for this client.")
         elif sheet is None:
             result["reasons"].append(f"{item['product']}: Sheet shipped value {row.get('shipped')!r} is not a whole number.")
-        elif sheet != usage[sku]:
+        elif usage is not None and sheet != usage[sku]:
             item["gap"] = sheet - usage[sku]
             result["reasons"].append(f"{item['product']} ({sku}): Sheet shows {sheet:,} shipped, "
                                      f"ShipSidekick recount is {usage[sku]:,} (gap {item['gap']:+,}).")
@@ -167,7 +177,7 @@ def check(client_id: str, source: dict, csv_rows: list[dict] | None, *,
         result["checks"].append(item)
     listed = {item["sku"] for item in result["checks"]}
     for sku in rules.skus:
-        if usage.get(sku) and sku not in listed:
+        if usage and usage.get(sku) and sku not in listed:
             result["reasons"].append(f"ShipSidekick shows {usage[sku]:,} units of {sku}, which is not on the Dashboard.")
         elif sku not in listed:
             # Even with no shipments today, a tracked product missing from the Dashboard leaves its

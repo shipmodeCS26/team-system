@@ -120,6 +120,48 @@ const calculatedPage = clients => {
   return cells;
 };
 
+// #123: units that depend on an unidentified item say "withheld" on the page and in the CSV, never 0 or a dash.
+const latestCard = change => calculatedPage([{ client_id: "c", skus: [], latest_eod: { date: "2026-09-01", orders: 3, missions: 1, usage: { S1: 0 },
+  total_units: 0, held: false, needs_review: false, audit: "AUDIT", findings: [], ...change } }])["calculated-eod"].innerHTML;
+test("#123 the latest EOD card says units are withheld and names the item; a real zero stays 0", () => {
+  const held = latestCard({ usage: null, total_units: null, held: true, needs_review: true, findings: ["Order #1: Mystery"] });
+  for (const text of ["3 orders", "units withheld (INCOMPLETE)", "needs review", "Order #1: Mystery"]) assert.ok(held.includes(text), text);
+  assert.doesNotMatch(held, /\d+ units|null|— units/);
+  assert.match(latestCard({}), /0 units/);
+  assert.doesNotMatch(latestCard({}), /withheld/);
+});
+const dailyColumns = ["shopify_ordered", "eod_shipped", "sheet_sold", "eod_minus_shopify", "timing", "unexplained", "sheet_minus_eod"];
+const dailyResult = (withheld, missing = []) => {
+  const line = Object.fromEntries(dailyColumns.map((k, i) => [k, withheld.includes(k) || missing.includes(k) ? null : k === "timing" ? 0 : i + 1]));
+  return { client_id: "c", date: "2026-09-01", rows: [{ sku: "S1", label: "One", ...line }], totals: line, withheld, exceptions: [], timing_orders: [],
+    counts: { orders: 1, eod_orders: 1 }, notes: ["NOTE"], rules_status: "APPROVED" };
+};
+const dailyPage = result => {
+  const saved = [], state = { client: "c", data: { daily_orders: ["c"] }, daily: { status: "done", result } };
+  const { context, cells } = page(["renderDaily", "exportDaily"], { state, ruleStatusText: v => v,
+    Blob: class { constructor(parts) { saved.push(parts.join("")); } }, URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
+    document: { createElement: () => ({ click() {} }) } });
+  context.renderDaily(); context.exportDaily();
+  const cellsOf = row => [...row.matchAll(/<td>(?:<strong>)?([^<]*)/g)].map(m => m[1]).slice(1);
+  return { rows: cells["daily-rows"].innerHTML.split("</tr>").slice(0, 2).map(cellsOf), csv: saved[0].split("\r\n")[1].split(",").slice(4).map(v => v.slice(1, -1)),
+    extra: cells["daily-extra"].innerHTML, exportOff: cells["daily-export"].disabled };
+};
+test("#123 the daily comparison and its CSV write withheld where it is withheld, and keep zeros and missing data apart", () => {
+  const cases = [[["eod_shipped", "eod_minus_shopify", "timing", "unexplained", "sheet_minus_eod"], []], [["shopify_ordered", "eod_minus_shopify", "timing", "unexplained"], []],
+    [["timing", "unexplained"], []], [[], []], [[], ["eod_shipped", "sheet_sold"]], [["timing", "unexplained"], ["sheet_sold"]]];
+  for (const [withheld, missing] of cases) {
+    const shown = dailyPage(dailyResult(withheld, missing));
+    dailyColumns.forEach((key, i) => {
+      const gap = ["eod_minus_shopify", "unexplained", "sheet_minus_eod"].includes(key), n = key === "timing" ? 0 : i + 1;
+      const want = withheld.includes(key) ? ["withheld", "withheld"] : missing.includes(key) ? ["—", ""] : [`${gap ? "+" : ""}${n}`, String(n)];
+      for (const row of shown.rows) assert.strictEqual(row[i], want[0], `${key} on the page`);
+      assert.strictEqual(shown.csv[i], want[1], `${key} in the CSV`);
+    });
+    assert.ok(shown.extra.includes("NOTE")); assert.strictEqual(shown.exportOff, false);
+  }
+  const old = dailyResult([]); delete old.withheld; assert.strictEqual(dailyPage(old).rows[0][4], "0");
+});
+
 test("a withheld balance shows dashes, the reason and both dates", () => {
   const html = calculatedPage([{ client_id: "c", skus: [balance({})] }])["calculated-rows"].innerHTML;
   assert.deepStrictEqual(numbers(html).slice(1), ["100", "—", "—", "—", "—"]);

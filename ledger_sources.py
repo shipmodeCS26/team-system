@@ -613,9 +613,10 @@ def serialize(result: dict, reports: dict, rules) -> dict:
         } for row in result["skus"]],
         "latest_eod": None if report is None else {
             "date": latest.isoformat(), "orders": report.orders, "missions": report.missions,
-            "usage": report.usage, "total_units": report.total_units,
+            "usage": report.usage, "total_units": report.total_units, "held": bool(report.held),
             "needs_review": report.needs_review, "audit": eod.audit_statement(report),
-            "findings": (report.flags + report.unknown_items + report.duplicate_tracking_excluded)[:20],
+            "findings": list(dict.fromkeys(report.held + report.flags + report.unknown_items
+                                           + report.duplicate_tracking_excluded))[:20],
         },
         "rules_source": rules.source,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -684,8 +685,10 @@ def calculate_client(client_id: str, sheet_id: str, credentials: dict) -> dict:
         if unread:
             result["latest_eod"]["needs_review"] = True
             result["latest_eod"]["audit"] = (
-                "Provisional, not final: rows named below can't be relied on. A row with no readable date is not in "
-                "these totals; the others are counted as far as the EOD rules can read them. "
+                "Provisional, not final: rows named below can't be relied on. "
+                + ("" if result["latest_eod"]["held"] else
+                   "A row with no readable date is not in these totals; the others are counted as far as the EOD rules "
+                   "can read them. ")
                 + result["latest_eod"]["audit"])
             result["latest_eod"]["findings"] = unread + result["latest_eod"]["findings"]
     result["estimates_enabled"] = enabled

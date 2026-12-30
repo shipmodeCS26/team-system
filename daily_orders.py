@@ -10,6 +10,9 @@ Defaults for the #14 open questions (proposed to Gly, 2026-10-06):
      included); cancelled and test orders are excluded and counted separately.
   3. An order placed on the day and shipped on a later day (or one placed earlier and shipped on
      the day) is a timing difference, shown separately from unexplained differences.
+
+Items nobody can identify withhold every column that depends on them (#123): the column is None and is
+named in `withheld`, so it is never read as 0, as a partial total or as data that is simply missing.
 """
 from __future__ import annotations
 
@@ -56,6 +59,11 @@ EXCEPTIONS = ("not_in_ssk", "fulfilled_not_in_ssk", "not_in_shopify", "quantity_
 SHIPPED_STATUSES = ("FULFILLED", "PARTIALLY_FULFILLED")
 LOOKUP_LIMIT = 40  # shipped orders older than the window are looked up by name, at most this many
 TIMING = ("shipped_later", "partly_shipped", "ordered_earlier")
+
+# Columns that depend on what shipped that day, on what was ordered that day, and on matching the two.
+TIMING_COLUMNS = ("timing", "unexplained")
+SHOPIFY_COLUMNS = ("shopify_ordered", "eod_minus_shopify", *TIMING_COLUMNS)
+SHIPPED_COLUMNS = ("eod_shipped", "eod_minus_shopify", *TIMING_COLUMNS, "sheet_minus_eod")
 
 AS_OF_FORMATS = ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y", "%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d")
 
@@ -108,27 +116,42 @@ def shopify_usage(rules, order) -> eod.OrderResult:
     return rules.order_usage("; ".join(parts))
 
 
+def order_unclear(usage, order) -> list[str]:
+    """Why a Shopify order's contents aren't fully known, by the same rule as a shipment's (#123)."""
+    return list(usage.unknown_items + usage.flags) or ([] if order.get("items") else ["no items are listed"])
+
+
 def _shipments(rules, rows):
     """ShipSidekick labels per order, filtered exactly as the EOD filters them."""
-    by_order, seen = defaultdict(list), set()
+    by_order, seen = defaultdict(list), {}
     for row in rows:
         if (row.get("Organization") or "").strip().lower() != rules.organization.lower():
             continue
         if eod.is_voided(row.get("Voided", "")):
             continue
         tracking = (row.get("Tracking Code") or "").strip()
+        details = eod.shipment_details(row)
         if tracking and tracking in seen:
-            continue  # the EOD holds repeated tracking codes for review and does not count them
-        if tracking:
-            seen.add(tracking)
-        result = rules.order_usage(row.get("Items", ""))
-        by_order[order_key(row.get("Order Name"))].append({
-            "day": eod.parse_created_date(row.get("Created Date", "")),
-            "usage": Counter({k: v for k, v in result.usage.items() if v}),
-            "unknown": list(result.unknown_items),
-            "flags": list(result.flags),
-            "name": (row.get("Order Name") or "").strip(),
-        })
+            first_details, first = seen[tracking]
+            if details == first_details:
+                continue  # an exact repeat: the EOD does not count it either
+            # Which row is right is unknown, so neither order's contents are known.
+            doubt = f"tracking {tracking} is used twice with different details"
+            first["unknown"].append(doubt)
+            label = {"day": details[0], "usage": Counter(), "unknown": [doubt], "flags": [], "name": details[1], "repeat": True}
+        else:
+            result = rules.order_usage(row.get("Items", ""))
+            unclear = eod.unclear_items(row.get("Items", ""), result)
+            label = {
+                "day": details[0],
+                "usage": Counter({k: v for k, v in result.usage.items() if v}),
+                "unknown": list(result.unknown_items) if result.unknown_items or result.flags else unclear,
+                "flags": list(result.flags),
+                "name": details[1], "repeat": False,
+            }
+            if tracking:
+                seen[tracking] = (details, label)
+        by_order[order_key(row.get("Order Name"))].append(label)
     return by_order
 
 
@@ -178,7 +201,8 @@ def lookup_names(client_id, day, shopify, sales_rows):
         return []
     known = {order_key(order.get("name")) for order in shopify.get("orders") or []}
     names = [labels[0]["name"] for key, labels in shipments.items()
-             if key and key not in known and any(label["day"] == day for label in labels) and labels[0]["name"]]
+             if key and key not in known and any(label["day"] == day and not label["repeat"] for label in labels)
+             and labels[0]["name"]]
     return names[:LOOKUP_LIMIT]
 
 
@@ -222,6 +246,10 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     found = {kind: [] for kind in EXCEPTIONS + TIMING}
     counts = Counter()
     truncated = False
+    withheld = set(SHIPPED_COLUMNS) if report is not None and report.held else set()
+    if withheld:
+        notes.append(f"EOD: units withheld, {len(report.held)} shipped item(s) or row(s) could not be identified")
+    unclear_ordered = unclear_timing = 0
 
     def add(kind, name, detail="", units=None):
         counts[kind] += 1
@@ -250,8 +278,14 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         usage = shopify_usage(rules, order)
         shop = Counter({k: v for k, v in usage.usage.items() if v})
         ordered.update(shop)
-        if usage.unknown_items:
-            add("unmapped", name, "Shopify: " + ", ".join(usage.unknown_items))
+        unclear = order_unclear(usage, order)
+        if unclear:
+            unclear_ordered += 1
+            shop = Counter()  # never listed as this order's units
+        elif any(label["unknown"] or label["flags"] for label in labels):
+            unclear_timing += 1
+        if usage.unknown_items or (unclear and not usage.flags):
+            add("unmapped", name, "Shopify: " + ", ".join(usage.unknown_items or unclear))
         if order.get("items_truncated"):
             truncated = True  # the order's later lines were not read: Shopify totals are not shown
             add("items_truncated", name)
@@ -273,7 +307,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
                 add("not_in_ssk", name, units=shop)
                 # Only a fully known order is explained as "not shipped yet": unmapped, rule-flagged,
                 # cut-off or edited items leave what is still owed unknown.
-                if not (usage.unknown_items or usage.flags or order.get("items_truncated") or edited):
+                if not (unclear or order.get("items_truncated") or edited):
                     timing.subtract(shop)
             continue
         financial = str(order.get("financial") or "").upper()
@@ -286,7 +320,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         if unknown:
             add("unmapped", name, "ShipSidekick: " + ", ".join(unknown))
         # Timing and quantity verdicts need fully known items on both sides.
-        comparable = not (usage.unknown_items or unknown or rule_flags or order.get("items_truncated") or edited)
+        comparable = not (unclear or unknown or rule_flags or order.get("items_truncated") or edited)
         when = "Shipped " + ", ".join(sorted({l["day"].strftime("%m/%d/%Y") for l in later})) if later else ""
         if comparable:
             extra, missing = shipped - shop, shop - shipped
@@ -311,6 +345,8 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         if not any(label["day"] == day for label in labels):
             continue
         on_day = sum((label["usage"] for label in labels if label["day"] == day), Counter())
+        if any(label["unknown"] or label["flags"] for label in labels if label["day"] == day):
+            on_day = Counter()  # contents not fully known: never listed or explained as units
         name = labels[0]["name"] or "(no order name)"
         matches = by_key.get(key, [])
         if not matches:
@@ -350,12 +386,15 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         usage = shopify_usage(rules, match)
         unknown = [item for label in labels for item in label["unknown"]]
         rule_flags = usage.flags + [flag for label in labels for flag in label["flags"]]
+        unclear = order_unclear(usage, match)
+        if unclear or unknown or rule_flags or match.get("items_truncated"):
+            unclear_timing += 1
         if rule_flags:
             add("rule_review", name, when + ": " + "; ".join(dict.fromkeys(rule_flags)))
             continue  # the client rule says this structure needs confirmation: never timing
-        if usage.unknown_items or unknown or match.get("items_truncated"):
-            add("unmapped" if usage.unknown_items or unknown else "items_truncated", name,
-                when + (": " + ", ".join(usage.unknown_items + unknown) if usage.unknown_items or unknown else ""))
+        if unclear or unknown or match.get("items_truncated"):
+            add("unmapped" if unclear or unknown else "items_truncated", name,
+                when + (": " + ", ".join(unclear + unknown) if unclear or unknown else ""))
             continue  # not comparable: nothing is explained as timing
         if any(item.get("changed") for item in match.get("items") or []):
             add("edited", name, when)
@@ -372,7 +411,14 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
             add("quantity_mismatch", name, when + "; shipped more than was still owed (reship or extra units?)",
                 units=excess)
 
-    eod_units = dict(report.usage) if report else None
+    if unclear_ordered:
+        withheld |= set(SHOPIFY_COLUMNS)
+        notes.append(f"Shopify: units withheld, {unclear_ordered} order(s) have items that could not be identified")
+    if unclear_timing:
+        withheld |= set(TIMING_COLUMNS)
+        notes.append(f"Timing and unexplained units withheld: {unclear_timing} related order(s) or label(s) have items "
+                     "that could not be identified")
+    eod_units = dict(report.usage) if report and not report.held else None
     sheet_units, sheet_notes = _sheet_column(rules, sheet, day)
     notes += sheet_notes
     if truncated:
@@ -389,12 +435,14 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
                      "sheet_sold": sold, "eod_minus_shopify": diff, "timing": wait,
                      "unexplained": None if diff is None or wait is None else diff - wait,
                      "sheet_minus_eod": None if sold is None or shipped is None else sold - shipped})
+        rows[-1].update(dict.fromkeys(withheld))
     total = lambda key: None if any(r[key] is None for r in rows) else sum(r[key] for r in rows)
     return {
         "client_id": client_id, "date": day.isoformat(), "timezone": "America/New_York",
         "window_start": start.date().isoformat(), "rows": rows,
         "totals": {k: total(k) for k in ("shopify_ordered", "eod_shipped", "sheet_sold", "eod_minus_shopify",
                                          "timing", "unexplained", "sheet_minus_eod")},
+        "withheld": sorted(withheld),
         "counts": {"orders": counts["orders"], "cancelled_orders": counts["cancelled_orders"],
                    "test_orders": counts["test_orders"], "digital_orders": counts["digital_orders"],
                    "not_checked": counts["not_checked"], "eod_orders": report.orders if report else 0,

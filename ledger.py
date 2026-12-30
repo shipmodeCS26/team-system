@@ -101,6 +101,10 @@ def applies_after(baseline: Baseline, day: date) -> bool:
 NOT_RECONCILED = "Calculated from the Sheet only; not yet reconciled with a physical count or another source."
 
 
+UNIDENTIFIED = ("Shipped items or quantities not identified on {} (see the EOD findings), so what this SKU used "
+                "is unknown.")
+
+
 def end_of_day(day: date) -> dict:
     return {"date": day.isoformat(), "moment": "end of day"}
 
@@ -117,18 +121,20 @@ def _approved_row(row: SkuBalance, base: Baseline, eod_reports: dict, movements:
     days = [first + timedelta(days=n) for n in range((last - first).days + 1)] if last else []
     row.required_through = end_of_day(last) if days else {"date": base.day.isoformat(), "moment": "as counted"}
 
-    missing, contradicted, unreadable, review_days, proven = [], [], [], [], None
+    missing, contradicted, unreadable, unidentified, review_days, proven = [], [], [], [], [], None
     for day in days:
         report = eod_reports.get(day)
         if sales_problems.get(day):
             unreadable += sales_problems[day]
+        elif report and report.held:
+            unidentified.append(day)
         elif report and day in zero_days and (report.orders or any(report.usage.values())):
             contradicted.append(day)
         elif day not in covered and day not in zero_days:
             missing.append(day)
-        elif not (missing or contradicted or unreadable):
+        elif not (missing or contradicted or unreadable or unidentified):
             proven = day
-        if report:
+        if report and not report.held:
             row.usage += report.usage.get(row.sku, 0)
             if report.needs_review:
                 review_days.append(day)
@@ -159,6 +165,8 @@ def _approved_row(row: SkuBalance, base: Baseline, eod_reports: dict, movements:
     if contradicted:
         held.append(f"Confirmed as a zero-activity day, but Daily Sales has orders: {_dates(contradicted)}.")
     held += unreadable
+    if unidentified:
+        held.append(UNIDENTIFIED.format(_dates(unidentified)))
     if held:
         row.reasons += held
         return
@@ -244,12 +252,17 @@ def _estimate_row(row: SkuBalance, est: Estimate, eod_reports: dict, movements: 
     through = last if (last is not None and last >= first) else None
     row.calculated_through = ({"date": through.isoformat(), "moment": "end of day"} if through
                               else _snapshot_label(est.day, est.timing))
-    review_days = []
+    review_days, unidentified = [], []
     for day, report in sorted(eod_reports.items()):
         if through is not None and applies_after(base, day) and day <= through:
+            if report.held:
+                unidentified.append(day)
+                continue
             row.usage += report.usage.get(row.sku, 0)
             if report.needs_review:
                 review_days.append(day)
+    if unidentified:
+        held.append(UNIDENTIFIED.format(_dates(unidentified)))
     for move in movements:
         if move.sku != row.sku:
             continue
@@ -366,7 +379,7 @@ def calculate(client_id: str, rules, eod_reports: dict, baselines: dict[str, Bas
 
     for row in results:
         if row.calculated is None:  # a withheld balance never leaves a partial total behind
-            row.usage = row.receipts = row.adjustments = None
+            row.usage = row.receipts = row.adjustments = row.calculated_through = None
 
     return {
         "client_id": client_id,

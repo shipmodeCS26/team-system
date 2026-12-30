@@ -69,9 +69,9 @@ class DailyRules(unittest.TestCase):
         # Aggregating first would give 2 kits, 0 standalone hoses.
         rows = [row(1, "2x Shower Hose; 2x Shower connector"),
                 row(2, "2x Teflon Tape")]
-        usage = build_eod(rows)[date(2026, 9, 1)].usage
-        self.assertEqual(usage["MUR004"], 2)
-        self.assertEqual(usage["MUR005"], 2)
+        report = build_eod(rows)[date(2026, 9, 1)]
+        self.assertEqual((report.recognized["MUR003"], report.recognized["MUR004"], report.recognized["MUR005"]), (2, 2, 2))
+        self.assertIsNone(report.usage)  # tape without its hose and connector is flagged, so the day is held (#123)
 
     def test_voided_rows_excluded_pre_transit_kept(self):
         rows = [row(1, "1x THE FILTERED SHOWERHEAD", voided="Yes"),
@@ -82,8 +82,8 @@ class DailyRules(unittest.TestCase):
         self.assertEqual((rep.orders, rep.voided_excluded, rep.usage["MUR002"]), (1, 3, 1))
 
     def test_repeated_tracking_code_not_counted_twice(self):
-        rows = [row(1, "1x THE FILTERED SHOWERHEAD", tracking="T1"),
-                row(2, "1x THE FILTERED SHOWERHEAD", tracking="T1")]
+        rows = [row(1, "1x THE FILTERED SHOWERHEAD", tracking="T1", order="#1"),
+                row(2, "1x THE FILTERED SHOWERHEAD", tracking="T1", order="#1")]
         rep = build_eod(rows)[date(2026, 9, 1)]
         self.assertEqual(rep.usage["MUR002"], 1)
         self.assertTrue(rep.duplicate_tracking_excluded)

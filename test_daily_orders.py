@@ -154,14 +154,14 @@ class OrderRulesTests(unittest.TestCase):
         old = order("#2", items, created="2026-08-31T15:00:00Z")
         later = compare([old], [row(2, "2x Teflon Tape; 1x Shower Hose; 1x Shower connector", order="#2")])
         self.assertEqual(kinds(later), {"rule_review": ["#2"]})
-        self.assertEqual(later["totals"]["timing"], 0)
+        self.assertIsNone(later["totals"]["timing"])  # withheld, not 0 (#123)
 
     def test_rule_warning_on_an_unshipped_order_is_not_timing(self):
         items = [item("Teflon Tape", 2), item("Shower Hose", 1), item("Shower connector", 1)]
         result = compare([order("#1", items, fulfillment="UNFULFILLED"), order("#2", [item("Shower Hose", 1)])],
                          [row(2, "1x Shower Hose", order="#2")])
         self.assertEqual(set(kinds(result)), {"rule_review", "not_in_ssk"})
-        self.assertEqual(result["totals"]["timing"], 0)
+        self.assertIsNone(result["totals"]["timing"])
 
     def test_unverifiable_orders_are_never_timing(self):
         odd = [item("Teflon Tape", 2), item("Shower Hose", 1), item("Shower connector", 1)]
@@ -169,7 +169,7 @@ class OrderRulesTests(unittest.TestCase):
                         [row(1, "2x Teflon Tape; 1x Shower Hose; 1x Shower connector", order="#1", created="9/2/26"),
                          row(2, "1x Shower Hose", order="#2")])
         self.assertIn("rule_review", kinds(later))
-        self.assertEqual(later["totals"]["timing"], 0)
+        self.assertIsNone(later["totals"]["timing"])
         edited = compare([order("#3", [item("Shower Hose", 2, changed=True)], fulfillment="UNFULFILLED"),
                           order("#2", [item("Shower Hose", 1)])], [row(2, "1x Shower Hose", order="#2")])
         self.assertIn("edited", kinds(edited))

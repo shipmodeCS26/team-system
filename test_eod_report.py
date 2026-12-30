@@ -235,7 +235,7 @@ class CheckTests(unittest.TestCase):
         rows = csv_for("fascial-labs") + [row("fascial-labs", "9/28/26",
                                               "1x Trueform Fascial Release Bundle (FAC3XBDL)", "T8", "#2")]
         report, _ = report_for("fascial-labs", rows)
-        self.assertEqual(report["check"]["checks"][0]["csv"], 5)
+        self.assertIsNone(report["check"]["checks"][0]["csv"])  # the 5 that could be read is not shown (#123)
         self.assertTrue(any("FAC3XBDL" in r and "not approved" in r for r in report["hold_reasons"]))
 
 
@@ -262,7 +262,8 @@ class ReviewFixTests(unittest.TestCase):
     def test_one_bad_old_date_is_named_and_does_not_stop_the_check(self):
         rows = csv_for("puravita") + [row("puravita", "", "1x Puravita Magnesium Performance Capsules (CAP-MAGNESIUM-360)", "T0")]
         result = check("puravita", parse_dashboard(SHEETS["puravita"]), rows, csv_name="Daily Sales tab")
-        self.assertEqual(result["checks"][0]["csv"], 300)
+        self.assertIsNone(result["checks"][0]["csv"])  # that row may belong to this date (#123)
+        self.assertEqual(result["checks"][0]["sheet"], "300")
         self.assertEqual(result["status"], REVIEW)
         self.assertTrue(any("Daily Sales tab row 3" in reason for reason in result["reasons"]))
 
