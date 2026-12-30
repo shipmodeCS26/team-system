@@ -39,12 +39,40 @@ def classify(description: str) -> str | None:
     return None
 
 
+# Shipped items count only when the WHOLE text is one of these, ignoring case and spacing (Issue #123).
+# Anything else (a set, a single filter, no pack size, another product's code) is an unknown item and is
+# named, never guessed. A new wording needs Carlos's decision before it is added here.
+SHOWERHEAD_MARKS = ("", "\u2122", "\u2122\ufe0f", "\u201a\u00f1\u00a2")  # none, the trademark sign (two forms), and
+#                                                       that sign as one source wrongly encodes it (lower case)
+SHIPPED_ITEMS = {
+    "replacement filters (3 pack)": "filter",
+    "replacement filters (3 filters)": "filter",
+    "replacement filters (3 pack) (3 filters)": "filter",
+    "replacement filters, 3-pack": "filter",
+    "replacement filters, 3-pack (3 filters)": "filter",
+    **{f"{the}filtered showerhead{mark}{code}": "showerhead"
+       for the in ("", "the ") for mark in SHOWERHEAD_MARKS for code in ("", " (showerhead)")},
+    "shower hose": "hose",
+    "shower hose (shower hose)": "hose",
+    "shower connector": "connector",
+    "shower connector (shower connector)": "connector",
+    # "1x" can be part of the tape's own name: "1x 1x Teflon Tape" is one tape (RULES.md).
+    **{f"{prefix}teflon tape{code}": "teflon" for prefix in ("", "1x ") for code in ("", " (teflon tape-360-usa)")},
+    "connector kit": "kit",
+}
+
+
+def shipped_kind(description: str) -> str | None:
+    """What one shipped line is, or None. Stock cards and Shopify listings use `classify` instead."""
+    return SHIPPED_ITEMS.get(" ".join(description.lower().split()))
+
+
 def order_usage(items: str) -> OrderResult:
     """Apply the kit rules to ONE order before any daily totals."""
     raw = Counter()
     unknown = []
     for qty, desc in parse_items(items):
-        kind = classify(desc)
+        kind = shipped_kind(desc)
         if kind is None or qty == 0:
             unknown.append(desc)
             continue

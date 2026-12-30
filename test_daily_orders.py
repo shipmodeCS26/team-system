@@ -61,7 +61,7 @@ def september_first():
             shop.append(item("THE FILTERED SHOWERHEAD™️", 1))
         filters = 3 if n < 6 else 2
         ssk.append(f"{filters}x Replacement Filters (3 Pack) (3 filters)")
-        shop.append(item("Replacement Filters (3 Pack)", filters, "MUR-FILTER-3"))
+        shop.append(item("Replacement Filters (3 Pack)", filters, "3 filters"))
         labels.append(row(n, "; ".join(ssk), order=f"#{1000 + n}"))
         orders.append(order(f"#{1000 + n}", shop))
     return labels, orders

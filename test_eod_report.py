@@ -95,7 +95,7 @@ def csv_for(client):
                     "T3", "#10"),
                 row(client, "9/24/26", "2x Nerve Support (NEURO-120); 1x Magnesium Oil Relief Spray (MAG-SPRAY-360)",
                     "T4", "#11")]
-    return [row(client, "9/28/26", "4x Muravai Replacement Filters, 3-Pack", "T5")]
+    return [row(client, "9/28/26", "4x Replacement Filters, 3-Pack", "T5")]
 
 
 def report_for(client, rows="default", **kwargs):
@@ -222,7 +222,7 @@ class CheckTests(unittest.TestCase):
             "nuerosmile": ("1x Nerve Support (NEURO-120); 1x Pill Carrier (PILL-CARRIER-360)", "PILL-CARRIER-360"),
             "puravita": ("300x Puravita Magnesium Performance Capsules (CAP-MAGNESIUM-360); 1x Gift (GIFT-1)",
                          "GIFT-1"),
-            "muravai": ("4x Muravai Replacement Filters, 3-Pack; 1x Mystery Widget", "Mystery Widget"),
+            "muravai": ("4x Replacement Filters, 3-Pack; 1x Mystery Widget", "Mystery Widget"),
         }
         dates = {"nuerosmile": "9/24/26"}
         for client, (items, name) in cases.items():

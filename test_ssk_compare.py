@@ -207,9 +207,9 @@ class ReviewTests(Base):
                 self.assertNotIn("units", out)
 
     def test_an_ambiguous_kit_is_review(self):
-        kit = [{"lineItems": [{"quantity": 1, "productVariant": {"sku": "T", "product": {"name": "Teflon Tape"}}}]}]
+        kit = [{"lineItems": [{"quantity": 1, "productVariant": {"sku": "Teflon Tape-360-USA", "product": {"name": "Teflon Tape"}}}]}]
         with patch.dict("os.environ", {"SSK_COMPARE_SCOPE": "muravai 2026-10-08"}):
-            good = {"Organization": "Muravai", "Items": "1x Shower Hose (H)"}
+            good = {"Organization": "Muravai", "Items": "1x Shower Hose (shower hose)"}
             out = self.run_one(Store([ship(1, packages=kit)], [order(1, slug="muravai")]), [sale(1, **good)], "muravai")
         self.assertEqual((out["status"], self.reasons(out)), ("REVIEW", {"ssk_item"}))
 

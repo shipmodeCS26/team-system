@@ -441,6 +441,12 @@ for the quantities, never 0 and never the part that could be read. Everything th
 
 Fix the item, or approve its rule, and the numbers come back by themselves.
 
+**Muravai items** count only when the whole item text is in `SHIPPED_ITEMS` (`muravai_rules.py`), ignoring case
+and spacing. A set, a single filter (`1filter`), filters with no pack size, or a name with another product's code
+is an unknown item, so it holds its day. The same list reads Shopify order lines in Shopify vs. shipped. Stock
+cards and the Shopify listing check keep their own name match (`classify`). A new wording is added only after Carlos
+decides what it is.
+
 ## Calculated inventory (shadow check)
 
 See `docs/V1_PLAN.md`. Off by default; set `INVENTORY_LEDGER_ENABLED=true` in the private Render settings after the Sheets connection works. Approved counts for clients without a Manual Counts tab go in `INVENTORY_BASELINES_JSON` (format in the plan). Only nine ShipSidekick columns are read; customer names and addresses are never requested.
