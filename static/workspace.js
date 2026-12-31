@@ -55,27 +55,32 @@ const textOk = optional(v=>typeof v==="string" && !/\p{Surrogate}/u.test(v));
 const timeOk = optional(v=>typeof v==="string" && (v==="" || /^\d{4}-\d\d-\d\d/.test(v) && !isNaN(Date.parse(v))));
 const listOk = check => optional(v=>Array.isArray(v) && v.every(x=>x!==null && typeof x==="object" && check(x)));
 const goodEvents = listOk(e=>textOk(e.description) && timeOk(e.at) && (e.movement==null || typeof e.movement==="boolean")), goodItems = listOk(i=>textOk(i.name) && textOk(i.sku) && (i.qty==null || Number.isFinite(i.qty)));
+// #132: what the server could not read in a shipment. Such a value is left out, never shown as text.
+const unreadNames={id:"ID (may be listed twice)",order:"order number",void:"void",scans:"scans",dates:"dates"};
+const goodUnread = v => Array.isArray(v) && v.every(k=>typeof k==="string" && Object.hasOwn(unreadNames,k));
+const isUnread = (r,kind) => (r.unread||[]).includes(kind);
+const orderName = r => r.order_number||(isUnread(r,"order")?"Order number not readable":"");
 function usableRow(r,at){
   return Number.isSafeInteger(r.id) && typeof r.carrier==="string" && textOk(r.carrier)
     && r.never_scanned===!r.last_movement_at
     && [r.order_number,r.tracking_number,r.carrier_status,r.fulfillment_status,r.case_status,r.notes,r.reason,r.anchor_source,r.tracking_url,r.ssk_id].every(textOk)
-    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at,r.reviewed_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items)
+    && [r.shipped_at,r.label_created_at,r.last_movement_at,r.last_received_at,r.anchor_at,r.reviewed_at].every(timeOk) && goodEvents(r.events) && goodItems(r.items) && optional(goodUnread)(r.unread)
     && daysFit(r,at) && r.tier===expectedTier(r);
 }
 // Sorts an answer's rows once. Rows sharing an ID are all left out: the ID could open another client's shipment.
 function sortRows(data){
   if(sortRows.data===data&&sortRows.cases===newestCase.changes)return sortRows.result;
-  const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
+  const good=new Map(data.clients.map(c=>[c.id,0])), bad=new Map(good), marked=new Map(good), rows=[], ids=new Map(), at=realTime(data.as_of)?Date.parse(data.as_of):NaN;let strays=0;
   for(const r of data.shipments)ids.set(r?.id,(ids.get(r?.id)||0)+1);
   for(const r of data.shipments){
     const id=r?.client_id, row=good.has(id)&&usableRow(r,at)&&ids.get(r.id)===1?data.mode==="live"?newestCase(r):r:null;
     if(!good.has(id))strays++;
-    else if(row){good.set(id,good.get(id)+1);rows.push(row)}
+    else if(row){good.set(id,good.get(id)+1);if(row.unread?.length)marked.set(id,marked.get(id)+1);rows.push(row)}
     else bad.set(id,bad.get(id)+1);
   }
-  sortRows.data=data;sortRows.cases=newestCase.changes;return sortRows.result={good,bad,rows,strays};
+  sortRows.data=data;sortRows.cases=newestCase.changes;return sortRows.result={good,bad,marked,rows,strays};
 }
-function classifyClient(data,id,count,unusable){
+function classifyClient(data,id,count,unusable,marked){
   const listed=Array.isArray(data.not_connected)&&data.not_connected.every(words)?data.not_connected.includes(id):null;
   if(data.mode!=="ssk")return unusable||listed===null||listed&&count?{state:"unclear",reason:UNCLEAR}:listed?{state:"unread",reason:"no shipment source yet",nokey:true}:{state:"full"};
   const unclear={state:"unclear",reason:UNCLEAR};
@@ -92,22 +97,26 @@ function classifyClient(data,id,count,unusable){
   }
   if(listed || !wholeNumber(s.shipments) || s.shipments!==count || typeof s.truncated!=="boolean"
     || !Array.isArray(s.skipped_statuses) || !s.skipped_statuses.every(words) || !realTime(s.fetched_at)
-    || !["production","test"].includes(s.environment))return unclear;
-  const missing=[s.truncated?"list cut off":"",s.skipped_statuses.length?s.skipped_statuses.join(", ")+" not read":""].filter(Boolean);
-  return {state:missing.length?"partial":"full",reason:missing.join("; "),read:s.fetched_at,source:s};
+    || !["production","test"].includes(s.environment)
+    || !wholeNumber(s.unread?.rows) || !goodUnread(s.unread.kinds) || !s.unread.rows!==!s.unread.kinds.length || marked>s.unread.rows)return unclear;
+  const odd=s.unread.rows;
+  const missing=[s.truncated?"list cut off":"",s.skipped_statuses.length?s.skipped_statuses.join(", ")+" not read":"",
+    odd?`${odd} shipment${odd===1?"":"s"} not fully readable: ${s.unread.kinds.map(k=>unreadNames[k]).join(", ")}`:""].filter(Boolean);
+  return {state:missing.length?"partial":"full",reason:missing.join("; "),read:s.fetched_at,source:s,unsure:odd>0};
 }
 // The chosen view: its clients, its usable rows, and one state for every count in it.
 function coverage(client=state.client){
-  const data=state.data, {good,bad,rows,strays}=sortRows(data);
+  const data=state.data, {good,bad,marked,rows,strays}=sortRows(data);
   const all=client==="all", clients=data.clients.filter(c=>all||c.id===client).map(c=>{
-    const n=good.get(c.id);return {id:c.id,name:c.name,rows:n,...classifyClient(data,c.id,n,bad.get(c.id))};});
+    const n=good.get(c.id);return {id:c.id,name:c.name,rows:n,...classifyClient(data,c.id,n,bad.get(c.id),marked.get(c.id))};});
   const seen=c=>c.state==="full"||c.state==="partial"||c.state==="unclear"&&c.rows>0;
   // Sample and live mode have no read record per client, so a client without a source does not change the total there.
   const whole=clients.some(c=>c.state==="full") && clients.every(c=>c.state==="full"||all&&data.mode!=="ssk"&&c.state==="unread") && !(all&&strays);
   const kind=!clients.length?"unread":clients.some(c=>c.state==="loading")?"loading":whole?"full":clients.some(seen)?"partial":"unread";
-  return {kind,clients,strays:all?strays:0,rows:all?rows:rows.filter(r=>r.client_id===client)};
+  return {kind,unsure:clients.some(c=>c.unsure),clients,strays:all?strays:0,rows:all?rows:rows.filter(r=>r.client_id===client)};
 }
-function amount(n,kind){return kind==="full"?String(n):kind==="loading"?"…":kind==="partial"&&n?n+"+":"—"}
+// "+" is a minimum. "?" is neither exact nor a minimum: a shipment may be listed twice, or its scans or void not read (#132).
+function amount(n,kind,unsure){return kind==="full"?String(n):kind==="loading"?"…":kind==="partial"&&n?n+(unsure?"?":"+"):"—"}
 function coverageText(view){
   if(!view.clients.length)return "This client is no longer on the client list, so nothing is shown.";
   const group=(label,kind,why)=>{
@@ -131,7 +140,7 @@ function filtered(view=coverage()){
 }
 function render(){
   if(!state.data)return;
-  const view=coverage(), {rows,kind}=view, count=n=>amount(n,kind), ssk=state.data.mode==="ssk";
+  const view=coverage(), {rows,kind}=view, count=n=>amount(n,kind,view.unsure), ssk=state.data.mode==="ssk";
   const nokey=view.clients.length>0&&view.clients.every(c=>c.nokey);
   $("count-exceptions").textContent=count(rows.filter(exception).length);
   for(const tier of ["watch","urgent","critical"])$("count-"+tier).textContent=count(rows.filter(r=>r.tier===tier).length);
@@ -145,7 +154,7 @@ function render(){
   const start=(state.page-1)*PAGE_SIZE, page=found.slice(start,start+PAGE_SIZE);
   $("queue-total").textContent=count(found.length);
   $("queue-description").textContent=`${state.filter==="all"?"All shipments, oldest open cases first":"Oldest matching shipments first"} · ${state.client==="all"?`All ${state.data.clients.length} clients`:clientName(state.client)+(kind==="unread"&&nokey?" · Not connected: no shipment source yet":"")}`;
-  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(r.order_number||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small></td><td><span class="badge ${esc(r.carrier_status)}">${esc(nameOf(statusNames,r.carrier_status))}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(Object.hasOwn(caseNames,r.case_status)?caseNames[r.case_status]:"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):emptyQueue(view,nokey);
+  $("shipment-rows").innerHTML=page.length?page.map(r=>`<tr><td><strong>${esc(orderName(r)||"Order not linked")}</strong><small>${esc(clientName(r.client_id))}</small></td><td><span class="tracking">${esc(r.tracking_number)}</span><small>${esc(carrierName(r.carrier))} · ${esc(r.fulfillment_status)}</small>${isUnread(r,"id")?'<small class="finding">May be listed twice</small>':""}</td><td><span class="badge ${esc(r.carrier_status)}">${esc(nameOf(statusNames,r.carrier_status))}</span></td><td>${r.last_movement_at?esc(date(r.last_movement_at)):"<span class=\"muted\">No scan recorded</span>"}<small>${r.last_movement_at?"Last physical scan":r.shipped_at?"Shipped "+esc(date(r.shipped_at)):r.label_created_at?"Label "+esc(date(r.label_created_at)):"Date needed"}</small></td><td>${["delivered","cancelled","data_gap"].includes(r.tier)?"":`<span class="age">${r.days}d</span>`}<span class="badge ${r.tier}">${tierNames[r.tier]}</span></td><td><span class="badge">${esc(Object.hasOwn(caseNames,r.case_status)?caseNames[r.case_status]:"Not started")}</span></td><td><button class="row-open" data-detail="${r.id}" aria-label="View shipment ${esc(r.order_number||r.tracking_number)}">↗</button></td></tr>`).join(""):emptyQueue(view,nokey);
   $("showing").textContent=found.length?`Showing ${start+1}–${Math.min(start+PAGE_SIZE,found.length)} of ${count(found.length)} shipments`:{full:"0 shipments",loading:"Loading…",partial:"None found in what was read",unread:nokey?"Not connected":"Not loaded"}[kind];
   $("page-number").textContent=`${state.page} / ${pages}`;$("previous").disabled=state.page===1;$("next").disabled=state.page===pages;
   // ShipSidekick is never asked for delivered shipments, so no delivered count is shown for it.
@@ -158,7 +167,7 @@ function emptyQueue(view,nokey){
   const [title,text]={
     full:["No shipments match this view",view.rows.length?"Try another filter, search, or client store.":state.data.mode==="ssk"?"The server read this queue and found no open shipments.":"Import this client's shipments after live tracking is configured."],
     loading:["Loading shipments from ShipSidekick","The site restarted, so it is reading every store again. Counts appear here as each store finishes; this page checks every few seconds."],
-    partial:["None found in what was read","Some shipments were not read, so this is not a zero. "+coverageText(view)],
+    partial:["None found in what was read","Some shipments were not read or not fully readable, so this is not a zero. "+coverageText(view)],
     unread:[nokey?"Not connected":"Not loaded","No count is shown. "+coverageText(view)]}[view.kind];
   return `<tr><td colspan="7" class="empty-cell"><strong>${title}</strong>${esc(text)}</td></tr>`;
 }
@@ -605,8 +614,13 @@ function trackingUrl(row){
 }
 function details(id){
   const r=coverage().rows.find(r=>r.id===id);if(!r)return;state.selected=id;
+  state.orderRequest++;  // a row number can be another shipment after a refresh: an earlier order answer is not for this window (#132)
+  const others=(r.unread||[]).filter(k=>k!=="id"&&k!=="order").map(k=>unreadNames[k]);
+  const doubts=[isUnread(r,"id")?"ShipSidekick sent no usable ID for this shipment, so it may be listed twice and Shopify is not searched for it.":"",
+    isUnread(r,"order")?"This shipment's order number could not be read, so Shopify is not searched for it.":"",
+    others.length?`Not fully readable: ${others.join(", ")}. Check it in ShipSidekick.`:""].filter(Boolean);
   const link=trackingUrl(r), demo=state.data.mode!=="live", draft=demo?null:openDraft(r), ssk=state.data.mode==="ssk";
-  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(r.order_number||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl><div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div id="case-notice" role="status"></div><div class="dialog-actions"><button id="case-discard" class="button secondary" hidden>Use the saved version</button><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>${demo?"":'<div id="case-history"></div>'}`;
+  $("detail-content").innerHTML=`<div class="detail-title"><h2>${esc(orderName(r)||"Unlinked order")}</h2><span class="badge ${r.tier}">${tierNames[r.tier]}</span></div><div class="detail-client">${esc(clientName(r.client_id))} · ${esc(carrierName(r.carrier))}</div><div class="tracking">${esc(r.tracking_number)}</div><div class="detail-summary"><span class="eyebrow">${r.tier==="delivered"?"CARRIER CONFIRMED":"SHIPMENT EVIDENCE"}</span><strong>${r.tier==="delivered"?"Delivered":r.days==null?"Date needed":r.days+" days without movement"}</strong><p>${esc(r.reason)}</p>${r.anchor_at?`<span class="muted">Clock starts from: ${esc(r.anchor_source)} · ${esc(date(r.anchor_at,true))}</span>`:""}</div><dl class="detail-grid"><div><dt>Order fulfillment</dt><dd>${esc(r.fulfillment_status)}</dd></div><div><dt>Carrier status</dt><dd>${esc(nameOf(statusNames,r.carrier_status))}</dd></div><div><dt>Shipped</dt><dd>${esc(date(r.shipped_at,true))}</dd></div><div><dt>Latest update received</dt><dd>${esc(date(r.last_received_at,true))}</dd></div></dl>${doubts.map(t=>`<div class="setup-note finding">${esc(t)}</div>`).join("")}<div class="setup-note">${ssk?"Read from ShipSidekick (read-only). Saving follow-up notes needs the database and is off.":demo?"Sample shipment — this tracking number is illustrative.":"Latest update received is not a fresh carrier lookup. Missing or delayed feeds require reconciliation."}</div>${link?`<a class="button secondary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open carrier tracking ↗</a>`:""}<h3 class="detail-section-title">Carrier event history</h3><ul class="timeline">${[...(r.events||[])].reverse().map(e=>`<li>${esc(e.description)}<small>${esc(date(e.at,true))}${e.movement===true?" · Physical scan":e.movement===false?" · Does not reset movement clock":" · Scan type not reported"}</small></li>`).join("")||"<li>No scan history available. Import the shipping date and connect tracking updates.</li>"}</ul><h3 class="detail-section-title">Follow-up</h3><label class="field-label" for="case-status">Case status</label><select id="case-status" ${demo?"disabled":""}>${Object.entries(caseNames).map(([key,value])=>`<option value="${key}" ${r.case_status===key?"selected":""}>${value}</option>`).join("")}</select><label class="field-label" for="case-notes">Notes</label><textarea id="case-notes" maxlength="4000" ${demo?"disabled":""} placeholder="Carrier case number, last contact, next action…">${esc(r.notes)}</textarea><p class="muted">${ssk?"Follow-up notes are not saved yet in ShipSidekick mode.":demo?"Notes and follow-up are read-only in the sample workspace.":"Follow-up does not clear an aging exception. Carrier evidence determines priority."}</p><div id="case-notice" role="status"></div><div class="dialog-actions"><button id="case-discard" class="button secondary" hidden>Use the saved version</button><button id="save-case" class="button primary" ${demo?"disabled":""}>Save follow-up</button></div>${demo?"":'<div id="case-history"></div>'}`;
   openCase=draft;closePast();
   if(draft){
     fillCase(draft);
@@ -621,7 +635,7 @@ function details(id){
       if(hit("past"))loadPast(false);else if(hit("more"))loadPast(true);else if(hit("use"))usePast(Number(hit("use").dataset.use));
     });
   }
-  if(ssk&&Array.isArray(state.data.shopify_orders)&&state.data.shopify_orders.includes(r.client_id)&&r.ssk_id){
+  if(ssk&&Array.isArray(state.data.shopify_orders)&&state.data.shopify_orders.includes(r.client_id)&&r.ssk_id&&!isUnread(r,"id")&&!isUnread(r,"order")){
     $("detail-content").insertAdjacentHTML("beforeend",`<h3 class="detail-section-title">Shopify order</h3><div id="order-panel"><p class="muted">Read-only. The shipping address is shown here only and is never saved.</p><button class="button secondary" id="order-load">Show Shopify order and address</button></div>`);
     $("order-load").addEventListener("click",()=>loadOrder(r));
   }
@@ -870,7 +884,7 @@ function showSources(){
   const read=view.clients.filter(c=>c.state==="full"||c.state==="partial"), waiting=of("loading");
   const shown=view.clients.filter(c=>read.includes(c)||c.state==="unclear"&&c.rows);
   const failed=view.clients.filter(c=>c.state==="unread"&&!c.nokey||c.state==="unclear"&&!c.rows), nokey=view.clients.filter(c=>c.nokey);
-  const each=c=>c.state==="full"?`${c.name} ${c.rows.toLocaleString()}`:`${c.name} ${c.rows?c.rows.toLocaleString()+"+":"none found in the part read"} (${c.state==="unclear"?"server answer unclear":c.reason})`;
+  const each=c=>c.state==="full"?`${c.name} ${c.rows.toLocaleString()}`:`${c.name} ${c.rows?c.rows.toLocaleString()+(c.unsure?"?":"+"):"none found in the part read"} (${c.state==="unclear"?"server answer unclear":c.reason})`;
   const sum=key=>read.reduce((n,c)=>n+(wholeNumber(c.source[key])?c.source[key]:0),0), odd=key=>read.filter(c=>!wholeNumber(c.source[key]));
   const leftOut=sum("left_out"), unknown=sum("order_date_unknown"), start=state.data.queue_start, year=words(start)&&new Date(start+"T12:00:00Z").getUTCFullYear();
   const notes=[leftOut?`${leftOut.toLocaleString()} left out: ordered or shipped before ${year||"the cut-off date"}, so carriers no longer show their tracking.`:"",

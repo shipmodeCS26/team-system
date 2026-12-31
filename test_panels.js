@@ -650,7 +650,7 @@ const parcel = (client, tier = "watch", extra = {}) => {
     last_movement_at: scanned ? at : null, days, tier, case_status: "open", never_scanned: !scanned, ...extra };
 };
 const NONE = { last_movement_at: null, never_scanned: true };
-const full = (client, n, extra = {}) => ({ client_id: client, shipments: n, truncated: false, skipped_statuses: [], left_out: 0, order_date_unknown: 0, environment: "production", fetched_at: READ, ...extra });
+const full = (client, n, extra = {}) => ({ client_id: client, shipments: n, truncated: false, skipped_statuses: [], unread: { rows: 0, kinds: [] }, left_out: 0, order_date_unknown: 0, environment: "production", fetched_at: READ, ...extra });
 const cut = (client, n, extra = {}) => full(client, n, { truncated: true, ...extra });
 const noKey = client => ({ client_id: client, error_code: "not_configured", error: "The main ShipSidekick key is not set." });
 const down = client => ({ client_id: client, error_code: "unavailable", error: "ShipSidekick did not respond. Try again shortly." });
@@ -2309,4 +2309,110 @@ print(json.dumps([s.to_row({"id": "s1", "createdAt": "2026-10-01T10:00:00Z", "pa
     assert.match(sent, /\(list incomplete\)/); assert.match(sent, /B × 4</);
     assert.match(sent, i < 8 ? / × unknown</ : / × 2</, `case ${i}`);
   }
+});
+
+// ---- #132 part A: badly formed ShipSidekick values. The answer comes from the real server code with a fake network.
+const SENTINEL = /SYNTHETIC_PRIVATE_SENTINEL|private_address|object Object/;
+const served = python => {
+  const code = `import json, test_shipment_values as t
+case = t.Whole(); case.setUp()
+${python}
+answer, _ = case.visit("/api/workspace", {"in-transit": [shipments]})
+print(json.dumps(answer.get_json()))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  return JSON.parse(made.stdout);
+};
+const unread = (rows, ...kinds) => ({ unread: { rows, kinds } });
+
+test("#132 badly formed values never reach the page or the file, which say the client is partly read", async () => {
+  const body = served(`bad = {"private_address": t.MARK}
+shipments = [t.raw(bad), t.raw("s2", order={"name": bad}), t.raw("s3", voidStatus=bad), t.raw("s4", trackingCode=bad), t.tracker(carrierCode=bad, trackingUrl=bad, trackingDetails=[{**t.SCAN, "message": bad}]),
+    t.raw("s6", createdAt=bad, packages=bad)]`);
+  const web = await site(body, "muravai");
+  web.show("all");
+  const row = "Partly read: Muravai (5 shipments not fully readable: ID (may be listed twice), order number, void, scans, dates)";
+  assert.ok(web.line().includes(row), web.line());
+  assert.strictEqual(web.counts().at(-1), "6?");
+  const file = web.csv();
+  assert.strictEqual(file.length, 7);
+  for (const line of file.slice(1)) assert.match(line.at(-1), /^INCOMPLETE: 5 shipments not fully readable: ID \(may be listed twice\), order number, void, scans, dates, read at /);
+  let shown = web.table() + web.line() + web.notice() + JSON.stringify(file);
+  web.state.data.shopify_orders = [];
+  for (const r of body.shipments) { web.run(`details(${r.id})`); shown += detail(web); }
+  assert.doesNotMatch(shown, SENTINEL);
+  assert.match(shown, /Scan text could not be read/);
+});
+
+test("#132 a client that could not be fully read shows no count as exact or as a minimum", async () => {
+  const web = await site(workspace([full("a", 1, unread(1, "id")), full("b", 1), full("c", 0)], [parcel("a", "watch", { ssk_id: null, unread: ["id"] }), parcel("b", "watch", { unread: [] })]));
+  for (const [client, first] of [["all", "2?"], ["a", "1?"], ["b", "1"], ["c", "0"]]) { web.choose(client); assert.strictEqual(web.counts()[0], first, client); }
+  web.choose("a");
+  assert.deepStrictEqual(web.counts(), ["1?", "1?", "—", "—", "1?", "1?"]);
+  assert.match(web.line(), /Partly read: Client A \(1 shipment not fully readable: ID \(may be listed twice\)\)/);
+  web.choose("all"); assert.match(web.notice(), /Client A 1\? \(1 shipment not fully readable/); assert.match(web.notice(), /Client B 1[,.]/);
+  assert.match(web.table(), /May be listed twice/); assert.strictEqual(web.table().match(/May be listed twice/g).length, 1);
+  const none = await site(workspace([full("a", 0, unread(1, "order")), full("b", 0), full("c", 0)]), "a");
+  assert.deepStrictEqual(none.counts(), all("—"));
+  const both = await site(workspace([cut("a", 1, unread(2, "void", "scans")), full("b", 0), full("c", 0)], [parcel("a")]), "a");
+  assert.match(both.line(), /list cut off; 2 shipments not fully readable: void, scans/); assert.strictEqual(both.counts()[0], "1?");
+  await both.refresh(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a")]));
+  assert.strictEqual(both.counts()[0], "1", "a clean read clears it"); assert.strictEqual(both.line(), "");
+});
+
+test("#132 a completeness record of the wrong form is unclear, never complete", async () => {
+  for (const bad of [undefined, null, 0, [], "x", {}, { rows: 1 }, { rows: 1, kinds: [] }, { rows: 0, kinds: ["id"] }, { rows: -1, kinds: ["id"] }, { rows: "1", kinds: ["id"] }, { rows: 1.5, kinds: ["id"] },
+    { rows: 1, kinds: "id" }, { rows: 1, kinds: ["address"] }, { rows: 1, kinds: ["toString"] }, { rows: 1, kinds: [["id"]] }, { rows: 1, kinds: [null] }]) {
+    const web = await site(workspace([full("a", 1, { unread: bad }), full("b", 0), full("c", 0)], [parcel("a")]), "a");
+    assert.match(web.line(), /Unclear/, JSON.stringify(bad)); assert.strictEqual(web.counts()[0], "1+");
+  }
+  for (const bad of ["id", {}, ["address"], [null], [["id"]], 5, true]) {
+    const web = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { unread: bad })]), "a");
+    assert.match(web.line(), /Unclear/, JSON.stringify(bad)); assert.strictEqual(web.counts()[0], "—");
+  }
+  const hidden = await site(workspace([full("a", 1), full("b", 0), full("c", 0)], [parcel("a", "watch", { unread: ["id"] })]), "a");
+  assert.match(hidden.line(), /Unclear/, "a marked row in a store that claims to be fully read");
+});
+
+const opened = async rows => {
+  const web = await site(workspace(everyClient(id => full(id, rows.filter(r => r.client_id === id).length, unread(rows.filter(r => r.client_id === id && r.unread?.length).length,
+    ...new Set(rows.filter(r => r.client_id === id).flatMap(r => r.unread || []))))), rows, { shopify_orders: ["a", "b"] }));
+  web.run(`$("detail-content").insertAdjacentHTML=function(where,html){this.innerHTML+=html}`);
+  return web;
+};
+const answered = (web, request, name) => { request.answer({ order: { name, financial: "PAID", fulfillment: "FULFILLED", items: [], items_truncated: false, address: { name: "Person " + name } }, flag_text: [] }); return flush().then(flush); };
+
+test("#132 no order button without a usable ID or a readable order number", async () => {
+  const rows = [parcel("a", "watch", { ssk_id: null, unread: ["id"] }), parcel("a", "watch", { ssk_id: "s2", order_number: null, unread: ["order"] }), parcel("a", "watch", { ssk_id: "s3", unread: [] })];
+  const web = await opened(rows);
+  const open = r => { web.run(`details(${r.id})`); return detail(web); };
+  assert.doesNotMatch(open(rows[0]), /order-load/); assert.match(detail(web), /no usable ID.*may be listed twice.*Shopify is not searched/s);
+  assert.doesNotMatch(open(rows[1]), /order-load/); assert.match(detail(web), /order number could not be read.*Shopify is not searched/s);
+  assert.match(detail(web), /Order number not readable/); assert.match(web.table(), /Order number not readable/); assert.doesNotMatch(detail(web), /Unlinked order/);
+  assert.match(open(rows[2]), /order-load/); assert.doesNotMatch(detail(web), /could not be read|listed twice/);
+});
+
+test("#132 after a refresh or a reorder an old order answer never appears under another shipment", async () => {
+  const one = parcel("a", "watch", { ssk_id: "one", id: 1, order_number: "#ONE", unread: [] }), two = parcel("a", "watch", { ssk_id: "two", id: 2, order_number: "#TWO", unread: [] });
+  const other = parcel("b", "watch", { ssk_id: "one", id: 1, order_number: "#B", unread: [] });
+  const now = rows => workspace(everyClient(id => full(id, rows.filter(r => r.client_id === id).length)), rows, { shopify_orders: ["a", "b"] });
+  for (const next of [[{ ...two, id: 1 }, { ...one, id: 2 }], [other]]) {
+    const web = await opened([one, two]);
+    web.run("details(1)"); web.cells["order-load"].listeners.click();
+    const old = web.requests.at(-1);
+    assert.match(old.url, /client_id=a&shipment=one$/);
+    await web.refresh(now(next));
+    web.run("details(1)");  // the same row number is now another shipment
+    await answered(web, old, "#ONE");
+    assert.doesNotMatch(web.cells["order-panel"].innerHTML, /#ONE/);
+    web.cells["order-load"].listeners.click();
+    assert.match(web.requests.at(-1).url, next[0] === other ? /client_id=b&shipment=one$/ : /client_id=a&shipment=two$/);
+  }
+  const web = await opened([one, two]);
+  web.run("details(1)");
+  await web.refresh(now([{ ...two, id: 1 }, { ...one, id: 2 }]));
+  web.cells["order-load"].listeners.click();  // the window still shows the first shipment
+  assert.match(web.requests.at(-1).url, /client_id=a&shipment=one$/);
+  await answered(web, web.requests.at(-1), "#ONE");
+  assert.match(web.cells["order-panel"].innerHTML, /#ONE/);
 });
