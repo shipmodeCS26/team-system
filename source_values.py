@@ -47,6 +47,18 @@ def identity(value):
     return BAD
 
 
+def token(value, longest: int):
+    """An ID or page marker that is sent back to its source, unchanged. No other format is assumed."""
+    if value is None or isinstance(value, str) and not value:
+        return None
+    ok = isinstance(value, str) and len(value) <= longest and value.isprintable() and " " not in value
+    return value if ok else BAD
+
+
+def flag(value):
+    return value if value is None or isinstance(value, bool) else BAD
+
+
 def obj(value):
     return value if value is None or isinstance(value, dict) else BAD
 

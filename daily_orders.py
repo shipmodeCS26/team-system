@@ -49,7 +49,7 @@ TEXT = {
     "several_orders": "More than one Shopify order has this name",
     "rule_review": "Items need confirmation under the client's kit rules (not compared)",
     "test_order_shipped": "Shopify test order, but a label exists",
-    "items_truncated": "Order has more lines than were read; items not compared",
+    "items_truncated": "Order has more lines than were read, or its lines could not be read; items not compared",
     "shipped_later": "Ordered on this day, shipped on a later day (timing)",
     "ordered_earlier": "Shipped on this day, ordered on an earlier day (timing)",
     "partly_shipped": "Ordered on this day, partly shipped; the rest is not shipped yet (timing)",
@@ -284,9 +284,10 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         shop = Counter({k: v for k, v in usage.usage.items() if v})
         ordered.update(shop)
         unclear = order_unclear(usage, order)
+        if unclear or order.get("items_truncated"):
+            shop = Counter()  # never listed as this order's units: some are missing or unknown
         if unclear:
             unclear_ordered += 1
-            shop = Counter()  # never listed as this order's units
         elif any(label["unknown"] or label["flags"] for label in labels):
             unclear_timing += 1
         if usage.unknown_items or (unclear and not usage.flags):
@@ -427,7 +428,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     sheet_units, sheet_notes = _sheet_column(rules, sheet, day)
     notes += sheet_notes
     if truncated:
-        notes.append("Shopify: an order has more lines than were read, so Shopify totals are not shown")
+        notes.append("Shopify: an order has more lines than were read, or lines that could not be read, so Shopify totals are not shown")
     shop_known = day_complete and not truncated
     rows = []
     for sku in rules.skus:

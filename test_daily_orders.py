@@ -409,7 +409,7 @@ class ShopifyReadTests(unittest.TestCase):
         return post, calls
 
     def node(self, name, created=SEP1):
-        return {"name": name, "createdAt": created, "cancelledAt": None, "test": False, "displayFinancialStatus": "PAID",
+        return {"id": "gid://shopify/Order/1", "name": name, "createdAt": created, "cancelledAt": None, "test": False, "displayFinancialStatus": "PAID",
                 "displayFulfillmentStatus": "FULFILLED", "lineItems": {"nodes": [
                     {"name": "Shower Hose", "sku": "H", "quantity": 2, "currentQuantity": 1, "requiresShipping": True},
                     {"name": "Gift card", "sku": "G", "quantity": 1, "currentQuantity": 1, "requiresShipping": False}],

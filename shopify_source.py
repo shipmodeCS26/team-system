@@ -30,11 +30,15 @@ from datetime import datetime, timezone
 
 import requests
 
+from source_values import BAD, field, flag, number, obj, stamp, text, token
+from ssk_shipments import ORDER_LONGEST, TRACKING_LONGEST
+
 API_VERSION = "2026-07"
 SHOP_DOMAIN = re.compile(r"[a-z0-9][a-z0-9-]{0,98}\.myshopify\.com")
 WRITE_OPERATION = re.compile(r"\b(mutation|subscription)\b", re.I)
 PAGE_SIZE = 100
 MAX_PAGES = 50  # 5,000 variants per store; more is reported as a warning, never silently dropped.
+CURSOR_LONGEST, ORDER_ID_LONGEST = 4000, 200
 CACHE_SECONDS = 300  # catalogs change rarely; the Inventory tab refreshes every minute
 REQUIRED_SCOPES = ("read_products",)
 # Needed by the next Shopify Issues (#13, #14). Missing ones are warnings here, not failures.
@@ -99,6 +103,7 @@ ERRORS = {
     "not_found": "Shopify store not found. Check the store domain in the private deployment settings.",
     "unavailable": "Shopify did not respond. Try again shortly.",
     "read_failed": "The Shopify store could not be read.",
+    "unreadable": "Shopify sent something that could not be read exactly, so nothing from this read is shown (it could be wrong).",
     "throttled": "Shopify asked us to slow down. Try again shortly.",
     "order_scope": "The ShipMode app cannot read orders yet (needs read_orders; addresses also need Shopify protected customer data access).",
 }
@@ -215,10 +220,14 @@ def _graphql_once(store, document, variables):
         raise SourceError("unavailable")
     if response.status_code != 200:
         raise SourceError(_status_error(response.status_code), response.status_code)
-    body = response.json()
-    errors = body.get("errors") or []
-    if errors:
-        codes = {str((e.get("extensions") or {}).get("code", "")).upper() for e in errors if isinstance(e, dict)}
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    errors = _required(obj(body)).get("errors")
+    if errors is not None and _rows(errors):
+        # A malformed error is not a refusal of access, which would only hide the optional parts of an order.
+        codes = {(_readable(text(field(obj(e.get("extensions")), "code"))) or "").upper() for e in errors}
         if "ACCESS_DENIED" in codes:
             raise SourceError("missing_scope")
         if "THROTTLED" in codes:
@@ -226,13 +235,46 @@ def _graphql_once(store, document, variables):
         if "MAX_COST_EXCEEDED" in codes:
             raise SourceError("unavailable")
         raise SourceError("read_failed")
-    return body.get("data") or {}
+    return _required(obj(body.get("data")))
+
+
+# One malformed value refuses the read: never "not found", "no access", an empty list or a complete answer (#132).
+def _readable(value):
+    if value is BAD:
+        raise SourceError("unreadable")
+    return value
+
+
+def _required(value):
+    if value is None:
+        raise SourceError("unreadable")
+    return _readable(value)
+
+
+def _rows(value):
+    if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+        raise SourceError("unreadable")
+    return value
+
+
+def _page(data, name, used):
+    """(one page's rows, the marker of the next page or None). `used` collects this read's markers."""
+    connection = _required(obj(data.get(name)))
+    rows, info = _rows(connection.get("nodes")), _required(obj(connection.get("pageInfo")))
+    if not _required(flag(info.get("hasNextPage"))):
+        return rows, None
+    after = _required(token(info.get("endCursor"), CURSOR_LONGEST))
+    if after in used:
+        raise SourceError("unreadable")
+    used.add(after)
+    return rows, after
 
 
 def granted_scopes(store):
-    data = _graphql(store, SCOPES_QUERY)
-    scopes = ((data.get("currentAppInstallation") or {}).get("accessScopes")) or []
-    return sorted({s.get("handle", "") for s in scopes if isinstance(s, dict)})
+    app = _readable(obj(_graphql(store, SCOPES_QUERY).get("currentAppInstallation")))
+    if app is None:
+        return []
+    return sorted({_required(text(scope.get("handle"))) for scope in _rows(app.get("accessScopes"))})
 
 
 def check_scopes(scopes):
@@ -245,27 +287,23 @@ def check_scopes(scopes):
 
 
 def read_variants(store):
-    variants, after, truncated = [], None, False
-    for page in range(MAX_PAGES):
-        data = _graphql(store, VARIANTS_QUERY, {"after": after})
-        connection = data.get("productVariants") or {}
-        for node in connection.get("nodes") or []:
-            product = node.get("product") or {}
+    variants, after, used = [], None, set()
+    words = lambda value: (_readable(text(value)) or "").strip()
+    for _ in range(MAX_PAGES):
+        nodes, after = _page(_graphql(store, VARIANTS_QUERY, {"after": after}), "productVariants", used)
+        for node in nodes:
+            product = _readable(obj(node.get("product")))
             variants.append({
-                "product": (product.get("title") or "").strip(),
-                "variant": (node.get("title") or "").strip(),
-                "sku": (node.get("sku") or "").strip(),
-                "product_status": (product.get("status") or "").upper(),
-                "tracked": bool((node.get("inventoryItem") or {}).get("tracked")),
-                "bundle": node.get("requiresComponents") is True,
+                "product": words(field(product, "title")),
+                "variant": words(node.get("title")),
+                "sku": words(node.get("sku")),
+                "product_status": words(field(product, "status")).upper(),
+                "tracked": bool(_readable(flag(field(obj(node.get("inventoryItem")), "tracked")))),
+                "bundle": bool(_readable(flag(node.get("requiresComponents")))),
             })
-        info = connection.get("pageInfo") or {}
-        if not info.get("hasNextPage"):
-            break
-        after = info.get("endCursor")
-        if page == MAX_PAGES - 1:
-            truncated = True
-    return variants, truncated
+        if after is None:
+            return variants, False
+    return variants, True
 
 
 def read_catalog(client_id, store):
@@ -353,6 +391,56 @@ def _order_lines(connection):
     return items, incomplete
 
 
+def _checked(node, with_id=True):
+    """An order's own fields, checked whether or not it is the one searched for (#132)."""
+    if with_id:
+        _required(token(node.get("id"), ORDER_ID_LONGEST))
+    _required(number(node.get("name"), ORDER_LONGEST))
+    for when in (_required(text(node.get("createdAt"))), _readable(text(node.get("cancelledAt")))):
+        _readable(stamp(when))
+        if when is not None and datetime.fromisoformat(when.strip().replace("Z", "+00:00")).tzinfo is None:
+            raise SourceError("unreadable")  # without a zone it has no certain day
+    _readable(flag(node.get("test")))
+    return {"name": number(node.get("name"), ORDER_LONGEST), "created_at": node.get("createdAt"),
+            "cancelled_at": text(node.get("cancelledAt")),
+            "financial": _readable(text(node.get("displayFinancialStatus"))) or "",
+            "fulfillment": _readable(text(node.get("displayFulfillmentStatus"))) or ""}
+
+
+def _search(store, order_name, sleep=None):
+    """([(order fields, lines as sent)] for one exact name, whether every candidate was read)."""
+    found, after, used = [], None, set()
+    for _ in range(ORDER_SEARCH_PAGES):
+        nodes, after = _page(_paced(store, ORDER_QUERY, {"q": _search_term(order_name), "after": after}, sleep), "orders", used)
+        found += [(_checked(node), node) for node in nodes]
+        if after is None:
+            break
+    return [(order, node) for order, node in found if _name_key(order["name"]) == _name_key(order_name)], after is None
+
+
+def _parcels(answer):
+    """(how many fulfillments are parcels, their tracking numbers)."""
+    count, numbers = 0, set()
+    for row in _rows(_required(obj(answer.get("order"))).get("fulfillments")):
+        state, ships = _required(text(row.get("status"))), _required(flag(row.get("requiresShipping")))
+        tracking = {_readable(number(info.get("number"), TRACKING_LONGEST)) for info in _rows(row.get("trackingInfo"))} - {None}
+        # Cancelled or failed attempts are not parcels; a replacement after one is still one shipment.
+        # Digital-only fulfillments (requiresShipping false) are not parcels either.
+        if state.upper() not in ("CANCELLED", "ERROR", "FAILURE") and ships:
+            count, numbers = count + 1, numbers | tracking
+    return count, sorted(numbers)
+
+
+def _address(answer):
+    address = _readable(obj(_required(obj(answer.get("order"))).get("shippingAddress")))
+    if address is None:
+        return None
+    parts = {key: address.get(key) for key in ("name", "address1", "address2", "city", "provinceCode", "zip", "countryCodeV2")}
+    for part in parts.values():
+        _readable(text(part))
+    return parts
+
+
 def read_order(client_id, order_name):
     """One client's Shopify order by its exact name, read on demand (#13). Never cached: it carries
     the shipping address, which is returned to the signed-in browser and never stored or logged."""
@@ -366,61 +454,34 @@ def read_order(client_id, order_name):
     check_scopes(scopes)  # refuses a token with write access before any order is read
     if "read_orders" not in scopes:
         raise SourceError("order_scope")
-    nodes, after, search_complete = [], None, True
-    for page in range(ORDER_SEARCH_PAGES):
-        data = _paced(store, ORDER_QUERY, {"q": _search_term(order_name), "after": after})
-        connection = data.get("orders") or {}
-        nodes += connection.get("nodes") or []
-        info = connection.get("pageInfo") or {}
-        if not info.get("hasNextPage"):
-            break
-        after = info.get("endCursor")
-        if page == ORDER_SEARCH_PAGES - 1:
-            search_complete = False
-    matches = [node for node in nodes if _name_key(node.get("name")) == _name_key(order_name)]
+    matches, search_complete = _search(store, order_name)
     # Without read_all_orders Shopify only searches the last 60 days: an older order with the same
     # (customised) name could be the real one, so the address is shown only after a full search.
     complete = search_complete and "read_all_orders" in scopes
     orders = []
-    for node in matches:
+    for order, node in matches:
         items, incomplete = _order_lines(node.get("lineItems"))
         orders.append({
-            "id": node.get("id"),
-            "name": node.get("name"), "created_at": node.get("createdAt"), "cancelled_at": node.get("cancelledAt"),
-            "financial": node.get("displayFinancialStatus") or "", "fulfillment": node.get("displayFulfillmentStatus") or "",
-            "items": items, "items_truncated": incomplete,
+            **order, "items": items, "items_truncated": incomplete,
             "address": None, "address_visible": False, "address_withheld": False,
             "tracking_numbers": None, "fulfillment_count": None, "fulfillments_truncated": False,
         })
     # Extra reads only for a single confirmed match: never fan out over duplicate names.
     if len(orders) == 1 and search_complete:
-        order = orders[0]
-        found, _ = _optional(store, ORDER_FULFILLMENTS_QUERY, {"id": order["id"]})
+        order, variables = orders[0], {"id": matches[0][1]["id"]}
+        found, _ = _optional(store, ORDER_FULFILLMENTS_QUERY, variables)
         if found is not None:
-            listed = [f for f in (((found.get("order") or {}).get("fulfillments")) or []) if isinstance(f, dict)]
-            # Cancelled or failed attempts are not parcels; a replacement after one is still one shipment.
-            # Digital-only fulfillments (requiresShipping false) are not parcels either.
-            fulfillments = [f for f in listed if str(f.get("status") or "").upper() not in ("CANCELLED", "ERROR", "FAILURE")
-                            and f.get("requiresShipping") is not False]
-            numbers = {str(info.get("number")).strip() for f in fulfillments
-                       for info in (f.get("trackingInfo") or []) if isinstance(info, dict) and info.get("number")}
-            order["tracking_numbers"] = sorted(numbers)
-            # Fulfillments without tracking still mean separate parcels; a full page (20) means maybe more.
-            order["fulfillment_count"] = len(fulfillments)
+            # Fulfillments without tracking still mean separate parcels.
             # Order.fulfillments takes no page argument in this API version, so the list is complete.
+            order["fulfillment_count"], order["tracking_numbers"] = _parcels(found)
         if complete:
             # Address access is approved per field by Shopify (protected customer data), so ask;
             # a refusal simply leaves the address unavailable.
-            found, _ = _optional(store, ORDER_ADDRESS_QUERY, {"id": order["id"]})
-            address = ((found or {}).get("order") or {}).get("shippingAddress")
-            if isinstance(address, dict):
-                order["address"] = {key: address.get(key) for key in
-                                    ("name", "address1", "address2", "city", "provinceCode", "zip", "countryCodeV2")}
-            order["address_visible"] = found is not None
+            found, _ = _optional(store, ORDER_ADDRESS_QUERY, variables)
+            if found is not None:
+                order["address"], order["address_visible"] = _address(found), True
         else:
             order["address_withheld"] = True
-    for order in orders:
-        order.pop("id", None)
     return {"orders": orders, "complete": complete, "search_complete": search_complete}
 
 
@@ -430,25 +491,36 @@ def _window_term(start, end):
     return f"created_at:>='{fmt(start)}' created_at:<'{fmt(end)}'"
 
 
-def _day_order(node):
+# Stands in for a line that can't be read exactly: every client's rules report it as an unknown item, so each
+# number that depends on the order is withheld (#132). It never carries what Shopify sent.
+UNREADABLE_LINE = {"name": "Item that can't be read exactly", "sku": "", "qty": None, "changed": False}
+
+
+def _day_line(line):
+    """One line for the daily comparison, or None for one that certainly never ships."""
+    ships = flag(field(obj(line), "requiresShipping"))
+    name, sku = (text(field(obj(line), key)) for key in ("name", "sku"))
+    quantity, current = (field(obj(line), key) for key in ("quantity", "currentQuantity"))
+    if ships is None or ships is BAD or name is BAD or sku is BAD or not _whole(quantity) or not (current is None or _whole(current)):
+        return dict(UNREADABLE_LINE)
+    if not ships:
+        return None
+    return {"name": (name or "").strip(), "sku": (sku or "").strip(), "qty": quantity,
+            "changed": current is not None and current != quantity}
+
+
+def _day_order(order, node):
     """An order for the daily comparison: no customer fields. The ordered quantity is kept; a
     refund or edit (currentQuantity differs) is flagged, never subtracted (#14)."""
-    lines = node.get("lineItems") or {}
-    listed = [line for line in (lines.get("nodes") or []) if isinstance(line, dict)]
-    shipping = [line for line in listed if line.get("requiresShipping") is not False]
-    return {
-        "name": str(node.get("name") or "").strip(), "created_at": node.get("createdAt"),
-        "cancelled_at": node.get("cancelledAt"), "test": node.get("test") is True,
-        "financial": node.get("displayFinancialStatus") or "",
-        "fulfillment": node.get("displayFulfillmentStatus") or "",
-        "items": [{"name": (line.get("name") or "").strip(), "sku": (line.get("sku") or "").strip(),
-                   "qty": line.get("quantity"),
-                   "changed": isinstance(line.get("currentQuantity"), int)
-                   and line.get("currentQuantity") != line.get("quantity")} for line in shipping],
-        "items_truncated": bool((lines.get("pageInfo") or {}).get("hasNextPage")),
-        # Gift cards and other digital-only orders never get a shipping label.
-        "digital_only": bool(listed) and not shipping and not (lines.get("pageInfo") or {}).get("hasNextPage"),
-    }
+    connection = obj(node.get("lineItems"))
+    listed, more = field(connection, "nodes"), flag(field(obj(field(connection, "pageInfo")), "hasNextPage"))
+    readable = isinstance(listed, list) and isinstance(more, bool)
+    lines = [_day_line(line) for line in listed] if isinstance(listed, list) else []
+    shipping = [line for line in lines if line is not None] + ([] if readable else [dict(UNREADABLE_LINE)])
+    return {**order, "test": node.get("test") is True, "items": shipping,
+            "items_truncated": not readable or more,
+            # Gift cards and other digital-only orders never get a shipping label.
+            "digital_only": bool(lines) and not shipping and not more}
 
 
 THROTTLE_WAITS = (2, 4, 8, 16)
@@ -477,18 +549,15 @@ def read_day_orders(client_id, start, end, progress=None, sleep=None):
     check_scopes(scopes)  # refuses a token with write access before any order is read
     if "read_orders" not in scopes:
         raise SourceError("order_scope")
-    orders, after, complete = [], None, False
+    orders, after, used, complete = [], None, set(), False
     for _ in range(DAY_ORDER_PAGES):
-        data = _paced(store, DAY_ORDERS_QUERY, {"q": _window_term(start, end), "after": after}, sleep)
-        connection = data.get("orders") or {}
-        orders += [_day_order(node) for node in connection.get("nodes") or [] if isinstance(node, dict)]
+        nodes, after = _page(_paced(store, DAY_ORDERS_QUERY, {"q": _window_term(start, end), "after": after}, sleep), "orders", used)
+        orders += [_day_order(_checked(node, with_id=False), node) for node in nodes]
         if progress:
             progress(len(orders))
-        info = connection.get("pageInfo") or {}
-        if not info.get("hasNextPage"):
+        if after is None:
             complete = True
             break
-        after = info.get("endCursor")
     return {"orders": orders, "complete": complete, "all_orders": "read_all_orders" in scopes,
             "oldest_read": orders[-1]["created_at"] if orders else None,
             "fetched_at": datetime.now(timezone.utc).isoformat()}
@@ -514,18 +583,6 @@ def find_orders(client_id, names, sleep=None):
     for name in names:
         if not isinstance(name, str) or not ORDER_NAME.fullmatch(name.strip()):
             continue  # cannot be searched safely; left unchecked
-        nodes, after, search_complete = [], None, True
-        for page in range(ORDER_SEARCH_PAGES):
-            data = _paced(store, ORDER_QUERY, {"q": _search_term(name.strip()), "after": after}, sleep)
-            connection = data.get("orders") or {}
-            nodes += [node for node in connection.get("nodes") or [] if isinstance(node, dict)]
-            info = connection.get("pageInfo") or {}
-            if not info.get("hasNextPage"):
-                break
-            after = info.get("endCursor")
-            if page == ORDER_SEARCH_PAGES - 1:
-                search_complete = False
-        found[name] = {"orders": [_day_order(node) for node in nodes
-                                  if _name_key(node.get("name")) == _name_key(name)],
-                       "search_complete": search_complete}
+        matches, search_complete = _search(store, name.strip(), sleep)
+        found[name] = {"orders": [_day_order(order, node) for order, node in matches], "search_complete": search_complete}
     return {"found": found, "all_orders": "read_all_orders" in scopes}
