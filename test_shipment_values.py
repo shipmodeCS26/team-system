@@ -303,8 +303,127 @@ class FieldTests(Whole):
             self.assertEqual((row["label_created_at"], row["unread"]), (None, ["dates"]), bad)
         kept = row_of(raw(packages=[parcel(sent("muravai")) | {"shippingLabel": None}]))
         self.assertEqual((kept["label_created_at"], kept["unread"]), ("2026-10-01T10:00:00+00:00", []))
-        for bad in BAD_DATE:
-            self.assertIsNone(row_of(raw(updatedAt=bad))["last_received_at"], bad)
+
+    def test_a_last_received_date_that_cannot_be_read_is_never_a_complete_read(self):
+        good, future = "2026-10-03T10:00:00Z", "2999-01-01T00:00:00Z"
+        for value, shown, marks in ((good, "2026-10-03T10:00:00+00:00", []), (None, None, []), ("", None, []), (future, None, []),
+                                    *((bad, None, ["dates"]) for bad in BAD_DATE)):
+            with self.subTest(updated=value):
+                rows, source, everywhere = self.workspace(raw(updatedAt=value))
+                self.assertEqual((rows[0]["last_received_at"], rows[0]["unread"], source["unread"]),
+                                 (shown, marks, {"rows": len(marks), "kinds": marks}))
+                self.assertEqual(ssk_source._snapshots["muravai"][1]["unread"], source["unread"])
+                self.assertEqual(rows[0]["label_created_at"], "2026-10-01T10:00:00+00:00", "the other dates stay")
+                self.assertNotIn(MARK, everywhere)
+        self.assertEqual(self.workspace(raw())[0][0]["unread"], [], "missing altogether")
+
+
+class RepeatTests(Whole):
+    """One shipment sent more than once in a read: what any copy leaves in doubt stays in doubt, whichever came last."""
+    OTHER = {"name": "#2002"}
+
+    def reads(self, one, two):
+        """Every way the two copies can arrive."""
+        for name, (a, b) in {"in order": (one, two), "reversed": (two, one)}.items():
+            yield f"one page, {name}", {"in-transit": [[a, b]]}
+            yield f"two pages, {name}", {"in-transit": [[a], [b]]}
+            yield f"three copies, {name}", {"in-transit": [[a, b], [a]]}
+            yield f"two statuses, {name}", {"in-transit": [[a]], "failure": [[{**b, "tracker": {**b["tracker"], "status": "failure"}}]]}
+
+    def one(self, pages, **kw):
+        """The combined row, without the tracking status (which may move on between two reads), and the store."""
+        answer, everywhere = self.visit("/api/workspace", pages, **kw)
+        self.assertNotIn(MARK, everywhere)
+        body = answer.get_json()
+        rows, source = body["shipments"], next(s for s in body["sources"] if s["client_id"] == "muravai")
+        self.assertEqual((len(rows), source["shipments"]), (1, 1), "one shipment, never a split")
+        self.assertEqual(ssk_source._snapshots["muravai"][1]["unread"], source["unread"])
+        return rows[0], source
+
+    def test_a_value_unreadable_in_one_copy_stays_unreadable(self):
+        for kind, bad in {"order": raw(order={"name": {"a": MARK}}), "void": raw(voidStatus=[MARK]), "scans": tracker(trackingDetails=[MARK]),
+                          "dates": raw(updatedAt=MARK)}.items():
+            for name, pages in self.reads(raw(), bad):
+                with self.subTest(kind=kind, read=name):
+                    row, source = self.one(pages)
+                    self.assertEqual((row["ssk_id"], row["unread"], source["unread"]), ("s1", [kind], {"rows": 1, "kinds": [kind]}))
+                    if kind == "order":
+                        self.assertIsNone(row["order_number"])
+                    if kind == "void":
+                        self.assertEqual(row["carrier_status"], "unknown")
+
+    def test_two_different_readable_answers_are_in_doubt_too(self):
+        for kind, other in {"order": raw(order=self.OTHER), "no order": raw(order=None), "void": raw(voidStatus="voided"),
+                            "dates": raw(packages=[{**parcel(sent("muravai")), "shippingLabel": {"createdAt": "2025-12-01T10:00:00Z"}}])}.items():
+            for name, pages in self.reads(raw(), other):
+                with self.subTest(kind=kind, read=name):
+                    row, source = self.one(pages)
+                    self.assertEqual((row["unread"], source["left_out"]), ([kind.split()[-1]], 0))
+                    self.assertEqual({"order": row["order_number"], "void": row["carrier_status"], "dates": row["label_created_at"]}[kind.split()[-1]],
+                                     "unknown" if kind == "void" else None)
+
+    def test_the_combined_row_does_not_depend_on_which_copy_came_first(self):
+        for other in (raw(order=[1], voidStatus=[1], updatedAt=5), raw(packages=[]), raw(packages=[parcel(sent("muravai", 2))]),
+                      raw(updatedAt="2026-10-05T10:00:00Z")):
+            one, two = (self.one({"in-transit": [list(page)]})[0] for page in ((raw(), other), (other, raw())))
+            self.assertEqual(one, two)
+
+    def test_the_last_received_date_is_the_latest_one_and_only_if_every_copy_has_it(self):
+        early, late = raw(updatedAt="2026-10-03T10:00:00Z"), raw(updatedAt="2026-10-05T10:00:00Z")
+        for one, two, shown in ((early, late, "2026-10-05T10:00:00+00:00"), (early, raw(), None), (early, raw(updatedAt=5), None)):
+            for name, pages in self.reads(one, two):
+                self.assertEqual(self.one(pages)[0]["last_received_at"], shown, name)
+
+    def test_a_package_that_only_one_copy_could_not_list_is_not_forgotten(self):
+        for name, pages in self.reads(raw(), raw(packages=[parcel(sent("muravai")), {"lineItems": []}])):
+            row, _ = self.one(pages)
+            self.assertEqual((row["items_truncated"], [i["qty"] for i in row["items"]]), (True, [1]), name)
+
+    def test_contents_unreadable_or_different_in_one_copy_have_no_number(self):
+        self.assertEqual([i["qty"] for i in self.one({"in-transit": [[raw(), raw()]]})[0]["items"]], [1])
+        for other in ([parcel({**sent("muravai"), "quantity": {"a": MARK}})], [parcel(sent("muravai", 2))], [parcel({**sent("muravai"), "quantity": -1})], [], {"a": MARK}):
+            for name, pages in self.reads(raw(), raw(packages=other)):
+                with self.subTest(other=other, read=name):
+                    row, source = self.one(pages)
+                    self.assertEqual((row["items_truncated"], [i["qty"] for i in row["items"]], row["unread"]), (True, [None], []))
+
+    def test_an_order_check_never_depends_on_which_copy_came_first(self):
+        node = order_node(listed(ordered("muravai")))
+        second = lambda **extra: raw("s2", **{"order": self.OTHER, **extra})
+        cases = {"another shipment's order": (second(), second(order={"name": {"a": MARK}})), "another shipment's two orders": (second(), second(order={"name": "#1001"})),
+                 "another shipment's void": (second(), second(voidStatus={"a": MARK})), "its own contents": (raw(), raw(packages=[])),
+                 "its own quantity": (raw(), raw(packages=[parcel(sent("muravai", 2))])), "its own void": (raw(), raw(voidStatus={"a": MARK}))}
+        for case, (one, two) in cases.items():
+            for name, pages in self.reads(one, two):
+                with self.subTest(case=case, read=name):
+                    pages = {**pages, "pre-transit": [[{**raw(), "tracker": {"status": "pre-transit"}}]]} if one["id"] == "s2" else pages
+                    answer, everywhere = self.visit("/api/shopify/order?client_id=muravai&shipment=s1", pages, nodes=[node])
+                    self.assertEqual((answer.status_code, answer.get_json().get("flags")), (200, ["items_unverified"]))
+                    self.assertNotIn(MARK, everywhere)
+        for name, pages in self.reads(raw(), raw(order={"name": [MARK]})):
+            answer, _ = self.visit("/api/shopify/order?client_id=muravai&shipment=s1", pages, nodes=[node])
+            self.assertEqual((answer.status_code, self.shopify_calls), (422, []), name)
+        answer, _ = self.visit("/api/shopify/order?client_id=muravai&shipment=s1", {"in-transit": [[raw(), second()], [second(), raw()]]}, nodes=[node])
+        self.assertEqual(answer.get_json()["flags"], [], "ordinary repeats are still compared")
+
+    def test_an_order_in_doubt_is_never_looked_up(self):
+        early = OrderLookupTests.EARLY
+        mine = lambda **extra: raw(createdAt=early, packages=[{**parcel(sent("muravai")), "shippingLabel": {"createdAt": early}}], **extra)
+        old = {name: [{"name": name, "orderDate": "2025-12-27T15:00:00Z"}] for name in ("#1001", "#2002")}
+        for other in (mine(order={"name": [MARK]}), mine(order=self.OTHER)):
+            for name, pages in self.reads(mine(), other):
+                with self.subTest(read=name):
+                    _, source = self.one(pages, orders=old)
+                    self.assertEqual(([u for u, _, _ in self.sent if u.endswith("/orders")], source["left_out"], source["order_date_unknown"]), ([], 0, 1))
+
+    def test_a_clean_read_clears_it_and_other_clients_are_not_affected(self):
+        with patch("ssk_source.SHIPMENT_CACHE_SECONDS", 0), patch("ssk_source.REFRESH_SECONDS", 0):
+            row, _ = self.one({"in-transit": [[raw(voidStatus=[1]), raw()]]})
+            self.assertEqual(row["unread"], ["void"])
+            answer, _ = self.visit("/api/workspace", {"in-transit": [[raw(), raw()]]}, fresh=False)
+        self.assertEqual(answer.get_json()["shipments"][0]["unread"], [])
+        answer, _ = self.visit("/api/workspace", {"in-transit": [[raw(voidStatus=[1]), raw()]]})
+        self.assertEqual({s["unread"]["rows"] for s in answer.get_json()["sources"] if s["client_id"] != "muravai" and "unread" in s}, {0})
 
 
 class OrderLookupTests(Whole):
@@ -494,6 +613,56 @@ class UsageTests(Whole):
             out, _ = self.read({D18: [sold(sid), sold(sid)], D18 + timedelta(days=1): [sold(sid)]})
             self.assertEqual(len(out["rows"]), 1)
 
+    def held_day(self, out):
+        day = eod.build_eod(out["rows"], self.RULES)[D18]
+        return bool(day.held), day.usage, day.total_units
+
+    def repeats(self, one, two):
+        """Every way two copies of one shipment can arrive: in one window, or in two that overlap."""
+        for a, b in ((one, two), (two, one)):
+            yield True, {D18: [a, b]}
+            yield True, {D18: [a, b, a]}
+            yield False, {D18: [a], D18 + timedelta(days=1): [b]}
+
+    def test_contents_that_differ_between_two_copies_hold_the_day(self):
+        others = [{"lineItems": [line({"a": MARK})]}], [{"lineItems": [line(2)]}], [{"lineItems": [line(-1)]}], [{"lineItems": [line(name=[MARK])]}], [], None, {"a": MARK}
+        for packages in others:
+            for _, windows in self.repeats(sold(1), sold(1, packages=packages)):
+                with self.subTest(packages=packages, windows=windows):
+                    out, everywhere = self.read(windows)
+                    self.assertEqual((len(out["rows"]), *self.held_day(out)), (1, True, None, None))
+                    self.assertNotIn(MARK, everywhere)
+        two = [{"lineItems": [line(), line(2, "Other", "X-1")]}], [{"lineItems": [line(2, "Other", "X-1"), line()]}]
+        out, _ = self.read({D18: [sold(1, packages=two[0]), sold(1, packages=two[1])]})
+        self.assertNotIn("two different", out["rows"][0]["Items"], "the same items in another order are the same contents")
+
+    def test_a_cached_window_keeps_its_doubt_until_it_is_read_again(self):
+        bad, after = sold(1, packages=[{"lineItems": [line({"a": MARK})]}]), D18 + timedelta(days=1)
+        for first, second in ((D18, after), (after, D18)):
+            self.read({first: [bad], second: [sold(1)]})
+            del ssk_sales._windows[("puravita", second)]
+            self.assertTrue(self.held_day(self.read({second: [sold(1)]}, fresh=False)[0])[0])
+            del ssk_sales._windows[("puravita", first)]
+            out, _ = self.read({first: [sold(1)]}, fresh=False)
+            self.assertEqual((self.held_day(out)[0], self.held_day(out)[1]["PVT001"]), (False, 1), "a new clean read clears it")
+
+    def test_one_answer_that_contradicts_itself_refuses_the_read(self):
+        for other in (sold(1, voidStatus="voided"), sold(1, order={"name": "#2"}), sold(1, trackingCode="T2"), sold(1, createdAt="2026-12-19T15:00:00Z")):
+            for one_window, windows in self.repeats(sold(1), other):
+                if one_window or other["createdAt"] != sold()["createdAt"]:
+                    with self.subTest(other=other, windows=windows):
+                        self.assertEqual(self.read(windows)[0], "shipment_unreadable")
+
+    def test_a_label_voided_between_two_reads_follows_the_newer_read(self):
+        void, after = sold(1, voidStatus="voided"), D18 + timedelta(days=1)
+        for older, newer in ((D18, after), (after, D18)):
+            for first, last, voided in ((sold(1), void, 1), (void, sold(1), 0)):
+                with self.subTest(older=older, voided=voided):
+                    self.read({older: [first], newer: [first]})
+                    del ssk_sales._windows[("puravita", newer)]
+                    out, _ = self.read({newer: [last]}, fresh=False)
+                    self.assertEqual(eod.build_eod(out["rows"], self.RULES)[D18].voided_excluded, voided)
+
     def balances(self, *pages, headers=AUTH):
         """The signed-in balances answer, with ShipSidekick as the usage source and an empty Sheet; and the requests sent."""
         ledger_sources._cache.clear()
@@ -533,6 +702,11 @@ class UsageTests(Whole):
         for packages in ([MARK], {MARK: 1}, [{"lineItems": [line(name={"a": MARK})]}], [{"lineItems": [line(MARK)]}]):
             with self.subTest(packages=packages):
                 latest = self.balances([sold(1), sold(2, packages=packages)])[0].get_json()["clients"][0]["latest_eod"]
+                self.assertEqual((latest["held"], latest["total_units"], latest["usage"]), (True, None, None))
+        unsure = sold(1, packages=[{"lineItems": [line({"a": MARK})]}])
+        for pages in ([[sold(1), unsure]], [[unsure, sold(1)]], [[sold(1)], [unsure]], [[unsure], [sold(1)]]):
+            with self.subTest(pages=pages):
+                latest = self.balances(*pages)[0].get_json()["clients"][0]["latest_eod"]
                 self.assertEqual((latest["held"], latest["total_units"], latest["usage"]), (True, None, None))
         answer, requests = self.balances([sold(1)], headers={})
         self.assertEqual((answer.status_code, requests), (401, []))

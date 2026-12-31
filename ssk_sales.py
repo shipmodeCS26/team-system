@@ -48,8 +48,8 @@ ERRORS = {
                       "(it could be incomplete).",
     "window_truncated": "One day had more shipments than a single read returns, so daily usage was not read "
                         "(it would be incomplete).",
-    "shipment_unreadable": "ShipSidekick sent a shipment whose ID, order, tracking or void could not be read, so daily usage "
-                  "was not read (it could be wrong).",
+    "shipment_unreadable": "ShipSidekick sent a shipment whose ID, order, tracking or void could not be read, or was sent two "
+                           "different ways, so daily usage was not read (it could be wrong).",
     "too_old": "The count or estimate date is older than the ShipSidekick usage read allows, so usage since "
                "then can't be proven.",
 }
@@ -83,6 +83,7 @@ def max_days() -> int:
 
 CONTENTS_UNREADABLE = item_lines.UNREADABLE + "contents are not in the expected form"
 QUANTITY_UNREADABLE = item_lines.UNREADABLE + "quantity is not a whole number"
+CONTENTS_DIFFER = item_lines.UNREADABLE + "two different contents were sent for one shipment"
 
 
 def _line_text(line) -> str:
@@ -152,6 +153,17 @@ def to_sales_row(shipment, organization: str) -> dict | None:
     }
 
 
+def _add(found: dict, sid, row: dict, fixed: tuple) -> None:
+    """Add one copy of a shipment. A later copy is not proof that an earlier one was corrected (#132): contents that
+    differ hold the day, and a difference in a `fixed` column refuses the read."""
+    earlier = found.get(sid, row)
+    if any(earlier[column] != row[column] for column in fixed):
+        raise SourceError("shipment_unreadable")
+    if sorted(earlier["Items"].split("; ")) != sorted(row["Items"].split("; ")):
+        row = {**row, "Items": CONTENTS_DIFFER}  # a new row: the window it came from may be cached
+    found[sid] = row
+
+
 def read_window(key: str, day: date, organization: str) -> dict:
     """All shipments ShipSidekick returns for window `day`, as {shipment id exactly as sent: row}. GET only."""
     try:
@@ -175,20 +187,21 @@ def read_window(key: str, day: date, organization: str) -> dict:
             raise SourceError("read_failed")     # a shipment without a created time can't be placed on a day
         if identity(shipment.get("id")) in (None, BAD):
             raise SourceError("shipment_unreadable")      # it could be a repeat from an overlapping window (#132)
-        rows[shipment["id"]] = row
+        _add(rows, shipment["id"], row, ("Created Date", "Order Name", "Tracking Code", "Voided"))
     return rows
 
 
 def _window(client_id, key, day, organization, today_utc):
+    """(when it was read, its rows)"""
     ttl = RECENT_SECONDS if (today_utc - day).days <= RECENT_DAYS else OLD_SECONDS
     with _lock:
         cached = _windows.get((client_id, day))
         if cached and time.monotonic() - cached[0] < ttl:
-            return cached[1]
-    rows = read_window(key, day, organization)
+            return cached
+    read = (time.monotonic(), read_window(key, day, organization))
     with _lock:
-        _windows[(client_id, day)] = (time.monotonic(), rows)
-    return rows
+        _windows[(client_id, day)] = read
+    return read
 
 
 def read_sales(client_id: str, start: date, organization: str, now: datetime | None = None) -> dict:
@@ -201,12 +214,16 @@ def read_sales(client_id: str, start: date, organization: str, now: datetime | N
     today_utc = now.date()
     if start > yesterday:
         return {"rows": [], "covered": [], "read_at": now.isoformat()}
-    found = {}
+    windows, found = [], {}
     day = start
     last_window = max(yesterday + timedelta(days=1), today_utc)
     while day <= last_window:
-        found.update(_window(client_id, key, day, organization, today_utc))
+        windows.append(_window(client_id, key, day, organization, today_utc))
         day += timedelta(days=1)
+    # Oldest read first: a label voided between two reads takes the newer one, whichever day's window that is.
+    for _, rows in sorted(windows, key=lambda window: window[0]):
+        for sid, row in rows.items():
+            _add(found, sid, row, ("Created Date",))
     if ambiguous(found):
         raise SourceError("shipment_unreadable")  # 7 and "7" in one read: one shipment or two (#132)
     covered = [start + timedelta(days=i) for i in range((yesterday - start).days + 1)]

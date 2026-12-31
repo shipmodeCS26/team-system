@@ -27,7 +27,7 @@ import requests
 
 import registry
 from source_values import BAD, ambiguous, field, first, number, obj, text
-from ssk_shipments import ORDER_LONGEST, UNREAD, to_row
+from ssk_shipments import ORDER_LONGEST, UNREAD, combine, to_row
 
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
@@ -312,7 +312,7 @@ def open_shipments(key, client_id, last_rows=()):
     that some shipments are missing (#107).
 
     A shipment without a usable ID is kept as it came: never merged with another, reused or dropped, so the same one
-    may be listed twice (#132).
+    may be listed twice (#132). Copies with the same ID become one row that keeps the doubt of every copy.
 
     A row that is unchanged since `last_rows` is reused, so a refresh doesn't hold every row twice
     (staging has 512 MB)."""
@@ -356,8 +356,8 @@ def open_shipments(key, client_id, last_rows=()):
     for position, (_, row) in enumerate(read):
         if row["ssk_id"] in unclear:  # a new row: the old one may still be in use from an earlier read
             row = {**row, "ssk_id": None, "unread": ("id", *row["unread"])}
-        found[row["ssk_id"] or position] = row  # a position is a number, so it never equals an ID
-    return list(found.values()), truncated, counts, rejected
+        found.setdefault(row["ssk_id"] or position, []).append(row)  # a position is a number, so it never equals an ID
+    return [combine(copies) for copies in found.values()], truncated, counts, rejected
 
 
 def unread_summary(rows):

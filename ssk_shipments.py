@@ -12,6 +12,7 @@ be read: "id", "order", "void", "scans" or "dates".
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from datetime import timedelta
 
 import item_lines
@@ -92,7 +93,9 @@ def to_row(shipment, client_id, now=None):
         created = stamp(shipment.get("createdAt"))
         dates_unread = created is BAD
         labels = [d for d in [_past(created, now)] if d]
-    received = _past(stamp(shipment.get("updatedAt")), now)
+    updated = stamp(shipment.get("updatedAt"))
+    dates_unread = dates_unread or updated is BAD
+    received = _past(updated, now)
     items = {}
     for package in packages:
         lines = _dict(package).get("lineItems")
@@ -147,3 +150,35 @@ def to_row(shipment, client_id, now=None):
         "items_truncated": items_incomplete,
         "items": list(items.values()),  # all of them: a cut list would make a false "items differ"
     }
+
+
+def combine(copies):
+    """One row for one shipment sent more than once in a read. The last copy is not proof that an earlier one was
+    corrected, so whatever any copy leaves unread, or two copies disagree on, stays unread until a new read (#132).
+    The scans and tracking status are the last copy's: they can move on while the pages are being read."""
+    last = copies[-1]
+    if all(row == last for row in copies):
+        return last
+    differ = lambda value: len({value(row) for row in copies}) > 1
+    unread = {kind for row in copies for kind in row["unread"]}
+    unread |= {kind for kind, value in (("order", lambda r: r["order_number"]), ("void", lambda r: r["carrier_status"] == "cancelled"),
+                                        ("dates", lambda r: r["label_created_at"])) if differ(value)}
+    received = [row["last_received_at"] for row in copies]
+    row = {**last, "unread": tuple(kind for kind in UNREAD if kind in unread),
+           "last_received_at": None if None in received else max(received)}
+    if "order" in unread:
+        row["order_number"] = None
+    if "void" in unread:
+        row["carrier_status"] = "unknown"
+    if differ(lambda r: r["label_created_at"]):
+        row["label_created_at"] = None  # either date could leave the shipment out as an old order
+    contents = [Counter((i["sku"], i["name"], i["qty"]) for i in r["items"]) for r in copies]
+    if any(r["items_truncated"] for r in copies) or any(c != contents[0] for c in contents):
+        agreed = contents[0]
+        for other in contents[1:]:
+            agreed = agreed & other
+        doubtful = {(sku, name) for c in contents for sku, name, _ in c - agreed}
+        row["items_truncated"] = True
+        row["items"] = [{"sku": sku, "name": name, "qty": qty} for sku, name, qty in
+                        [*agreed.elements(), *((sku, name, None) for sku, name in sorted(doubtful))]]
+    return row

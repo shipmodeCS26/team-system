@@ -2344,6 +2344,24 @@ shipments = [t.raw(bad), t.raw("s2", order={"name": bad}), t.raw("s3", voidStatu
   assert.match(shown, /Scan text could not be read/);
 });
 
+test("#132 an unreadable last-received date, or a repeat that hides an unreadable value, makes the client partly read", async () => {
+  const cases = [['[t.raw(updatedAt=bad)]', "dates"], ['[t.raw(updatedAt="soon")]', "dates"]];
+  for (const [bad, kind] of [["order={'name': bad}", "order number"], ["voidStatus=bad", "void"]]) cases.push([`[t.raw(${bad}), t.raw()]`, kind], [`[t.raw(), t.raw(${bad})]`, kind]);
+  for (const [shipments, kind] of cases) {
+    const web = await site(served(`bad = {"private_address": t.MARK}\nshipments = ${shipments}`), "muravai");
+    web.show("all");
+    const reason = `1 shipment not fully readable: ${kind}`, file = web.csv();
+    assert.ok(web.line().includes(`Partly read: Muravai (${reason})`), web.line());
+    assert.strictEqual(web.counts().at(-1), "1?");
+    assert.strictEqual(file.length, 2); assert.ok(file[1].at(-1).startsWith(`INCOMPLETE: ${reason}, read at `), file[1].at(-1));
+    assert.doesNotMatch(web.table() + web.line() + web.notice() + JSON.stringify(file), SENTINEL);
+  }
+  for (const shipments of ["[t.raw()]", "[t.raw(), t.raw()]"]) {
+    const web = await site(served(`shipments = ${shipments}`), "muravai");
+    web.show("all"); assert.strictEqual(web.counts().at(-1), "1"); assert.strictEqual(web.line(), "");
+  }
+});
+
 test("#132 a client that could not be fully read shows no count as exact or as a minimum", async () => {
   const web = await site(workspace([full("a", 1, unread(1, "id")), full("b", 1), full("c", 0)], [parcel("a", "watch", { ssk_id: null, unread: ["id"] }), parcel("b", "watch", { unread: [] })]));
   for (const [client, first] of [["all", "2?"], ["a", "1?"], ["b", "1"], ["c", "0"]]) { web.choose(client); assert.strictEqual(web.counts()[0], first, client); }
