@@ -10,6 +10,7 @@ import re
 
 import eod
 
+UNREADABLE = "0x Item that can't be read exactly: "
 LONGEST = 255  # for a name and for a code; anything longer is unknown, never cut
 SHOWN = 120
 
@@ -29,5 +30,7 @@ def line(quantity: int, name, code) -> str:
     text = exact(name, code)
     if text:
         return f"{quantity}x {text}"
+    if not all(part is None or isinstance(part, str) for part in (name, code)):
+        return UNREADABLE + "name or code is not text"  # an object or list could carry private text (#132)
     shown = " ".join(f"{name or ''} {code or ''}".replace(";", " ").split())[:SHOWN]
-    return f"0x Item that can't be read exactly: {shown or 'no name'}"
+    return UNREADABLE + (shown or "no name")

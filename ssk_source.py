@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo
 import requests
 
 import registry
+from source_values import BAD, ambiguous, field, first, number, obj, text
+from ssk_shipments import ORDER_LONGEST, UNREAD, combine, to_row
 
 PRODUCTION = "https://www.shipsidekick.com/api/v1"
 TEST = "https://test.shipsidekick.com/api/v1"
@@ -257,14 +259,17 @@ ORDER_CHECK_DAYS = 60
 _order_dates = {}  # (client_id, order name) -> date placed; it never changes
 
 
-def _norm(value):
-    return str(value or "unknown").strip().lower().replace("_", "-")
+def _tracking_status(raw):
+    """A shipment's tracking status spelled like QUEUE_STATUSES, "unknown" when it has none, or None when the
+    shipment, its tracker or its status isn't in the expected form (#132)."""
+    value = text(field(obj(raw.get("tracker")), "status")) if isinstance(raw, dict) else BAD
+    return None if value is BAD else (value or "unknown").strip().lower().replace("_", "-")
 
 
 def _eastern_day(value):
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York")).date()
-    except ValueError:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York")).date()
+    except (ValueError, OverflowError):
         return None
 
 
@@ -272,11 +277,15 @@ def order_day(key, client_id, name):
     """The day an order was placed, or None when it can't be told for certain. GET only."""
     if (client_id, name) not in _order_dates:
         try:
-            found = [o for o in _get(key, "/orders", {"search": name, "limit": 20, "page": 1})["data"]
-                     if isinstance(o, dict) and o.get("name") == name]
+            orders = _get(key, "/orders", {"search": name, "limit": 20, "page": 1})["data"]
         except SourceError:
             return None  # not remembered: tried again on the next refresh
-        day = _eastern_day(found[0].get("orderDate") or found[0].get("createdAt")) if len(found) == 1 else None
+        names = [number(field(obj(o), "name"), ORDER_LONGEST) if o is not None else BAD for o in orders]
+        found = [o for o, theirs in zip(orders, names) if theirs == name]
+        placed = first(text(found[0].get("orderDate")), text(found[0].get("createdAt"))) if len(found) == 1 else None
+        if BAD in names or placed is BAD:
+            return None  # an unreadable order could be a second match, and an unreadable date is not replaced (#132)
+        day = _eastern_day(placed) if placed else None
         _order_dates[(client_id, name)] = day
     return _order_dates[(client_id, name)]
 
@@ -289,7 +298,8 @@ def before_queue_start(key, client_id, row):
         return False
     if label < QUEUE_START:
         return True
-    placed = order_day(key, client_id, row["order_number"]) if row["order_number"] else None
+    # Never looked up for a shipment without a usable ID, or with an order number that can't be read (#132).
+    placed = order_day(key, client_id, row["order_number"]) if row["order_number"] and row["ssk_id"] else None
     return None if placed is None else placed < QUEUE_START
 
 
@@ -301,23 +311,24 @@ def open_shipments(key, client_id, last_rows=()):
     newest shipments, not the longest-stalled ones. The order is not verified, so the page only says
     that some shipments are missing (#107).
 
+    A shipment without a usable ID is kept as it came: never merged with another, reused or dropped, so the same one
+    may be listed twice (#132). Copies with the same ID become one row that keeps the doubt of every copy.
+
     A row that is unchanged since `last_rows` is reused, so a refresh doesn't hold every row twice
     (staging has 512 MB)."""
-    from ssk_shipments import to_row
-    found, truncated, counts, rejected = {}, False, {}, []
-    known = {row["ssk_id"]: row for row in last_rows}
+    found, read, truncated, counts, rejected = {}, [], False, {}, []
+    known = {row["ssk_id"]: row for row in last_rows if row["ssk_id"]}
 
     def reuse(row):
-        old = known.get(row["ssk_id"])
+        old = known.get(row["ssk_id"])  # never an earlier row without an ID
         return old if old == row else row
 
     def fetch(state):
         def keep(page):
             # If ShipSidekick ignored the filter, other statuses would come back; refuse rather than show a partial queue.
-            if any(_norm((raw.get("tracker") or {}).get("status") if isinstance(raw, dict) else None) != state
-                   for raw in page):
+            if any(_tracking_status(raw) != state for raw in page):
                 raise SourceError("filter_ignored")
-            return [reuse(row) for row in (to_row(raw, client_id) for raw in page) if row]
+            return [(raw.get("id"), reuse(to_row(raw, client_id))) for raw in page]
         try:
             return get_all(key, "/shipments", {"trackingStatus": state, "sortOrder": "asc"}, keep)
         except SourceError as error:
@@ -338,11 +349,26 @@ def open_shipments(key, client_id, last_rows=()):
         rows, cut = result
         counts[state] = len(rows)
         truncated = truncated or cut
-        for row in rows:
-            found[row["ssk_id"] or len(found)] = row
+        read.extend(rows)
     if all(value == "rejected" for value in counts.values()):
         raise SourceError("filter_ignored")
-    return list(found.values()), truncated, counts, rejected
+    unclear = ambiguous(sent for sent, row in read if row["ssk_id"])
+    for position, (_, row) in enumerate(read):
+        if row["ssk_id"] in unclear:  # a new row: the old one may still be in use from an earlier read
+            row = {**row, "ssk_id": None, "unread": ("id", *row["unread"])}
+        found.setdefault(row["ssk_id"] or position, []).append(row)  # a position is a number, so it never equals an ID
+    return [combine(copies) for copies in found.values()], truncated, counts, rejected
+
+
+def unread_summary(rows):
+    """How many of a store's shipments could not be fully read, and what in them. No source text."""
+    kinds = {kind for row in rows for kind in row["unread"]}
+    return {"rows": sum(bool(row["unread"]) for row in rows), "kinds": [kind for kind in UNREAD if kind in kinds]}
+
+
+def contents_proven(store):
+    """False while an unreadable shipment could be another parcel of any order (#132)."""
+    return not {"id", "order", "void"} & set((store.get("unread") or {}).get("kinds", ()))
 
 
 def read_shipments(client_id):
@@ -362,6 +388,7 @@ def read_shipments(client_id):
         _last_counts[client_id] = counts
         log.warning("ssk shipments client=%s counts=%s", client_id, counts)
     result = {"id": client_id, "rows": rows, "truncated": truncated, "skipped_statuses": rejected,
+              "unread": unread_summary(everything),
               "left_out": len(everything) - len(rows), "order_date_unknown": sum(before is None for _, before in checked),
               "environment": "test" if base_url() == TEST else "production",
               "fetched_at": datetime.now(timezone.utc).isoformat()}

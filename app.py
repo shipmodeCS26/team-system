@@ -366,6 +366,7 @@ def workspace():
             records.extend(store["rows"])
             sources.append({"client_id": store["id"], "shipments": len(store["rows"]),
                             "truncated": store["truncated"], "skipped_statuses": store["skipped_statuses"],
+                            "unread": store.get("unread"),  # without it the page calls the client unclear
                             "left_out": store.get("left_out", 0), "order_date_unknown": store.get("order_date_unknown", 0),
                             "environment": store["environment"], "fetched_at": store["fetched_at"]})
         return {"mode": "ssk", "clients": CLIENTS, "sources": sources, "queue_start": ssk_source.QUEUE_START.isoformat(),
@@ -773,12 +774,15 @@ def shopify_order():
         return jsonify(error="That shipment is not (uniquely) in this client's current queue."), 404
     shipment = matches[0]
     name = shipment.get("order_number")
+    if "order" in shipment.get("unread", ()):
+        return jsonify(error="This shipment's order number could not be read, so Shopify was not searched."), 422
     if not name:
         return {"order": None, **order_check.check(client_id, shipment, [], unlinked=True), "writes": "disabled"}
     # A voided label (shown as cancelled) is not a parcel: its replacement is the only shipment.
     key = shopify_source._name_key(name)
-    same_order = sum(shopify_source._name_key(row.get("order_number")) == key
-                     and row.get("carrier_status") != "cancelled" for row in store["rows"])
+    # A shipment without a usable ID may be a repeat, and an unreadable void may be a void: neither proves a split (#132).
+    same_order = sum(shopify_source._name_key(row.get("order_number")) == key and row.get("carrier_status") != "cancelled"
+                     and not {"id", "void"} & set(row.get("unread", ())) for row in store["rows"])
     try:
         found = shopify_source.read_order(client_id, name)
     except shopify_source.SourceError as error:
@@ -789,7 +793,7 @@ def shopify_order():
     except (ValueError, KeyError, json.JSONDecodeError):
         return jsonify(error="Shopify configuration is invalid or incomplete."), 503
     orders = found["orders"]
-    queue_complete = not store.get("truncated") and not store.get("skipped_statuses")
+    queue_complete = not store.get("truncated") and not store.get("skipped_statuses") and ssk_source.contents_proven(store)
     result = order_check.check(client_id, shipment, orders, same_order, complete=found["complete"],
                                queue_complete=queue_complete,
                                search_complete=found["search_complete"])

@@ -22,7 +22,7 @@ FLAG_TEXT = {
     "refunded": "Refunded in Shopify",
     "partially_refunded": "Partially refunded in Shopify",
     "items_differ": "Items differ between the Shopify order and this shipment",
-    "items_unverified": "Items could not be compared (unmapped SKU, incomplete contents, a very long order, or a split shipment)",
+    "items_unverified": "Items could not be compared (unmapped SKU, incomplete contents, a very long order, a split shipment, or a shipment in this client's queue that could not be read)",
     "several_shipments": "More than one shipment for this order (possible reship or split)",
 }
 

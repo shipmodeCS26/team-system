@@ -13,6 +13,9 @@ store's own time zone, and whether `to` is inclusive, windows W=E and W=E+1 toge
 whole Eastern day E, so an ET day counts as covered only when both of its windows were read in
 full. A window that is cut off, refused or returns rows far outside its dates fails the whole
 read: the ledger then withholds the number instead of undercounting usage.
+
+So does a shipment whose ID, order, tracking or void is not in its expected form (#132): voids, repeats and
+overlapping windows could not be told apart. An item that can't be read holds its day instead (#123).
 """
 from __future__ import annotations
 
@@ -26,8 +29,9 @@ from zoneinfo import ZoneInfo
 
 import item_lines
 import ssk_source
+from source_values import BAD, ambiguous, field, first, identity, number, obj, stamp, text
+from ssk_shipments import ORDER_LONGEST, TRACKING_LONGEST, void_state
 from ssk_source import SourceError
-from tracking import parse_date
 
 log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
@@ -44,6 +48,8 @@ ERRORS = {
                       "(it could be incomplete).",
     "window_truncated": "One day had more shipments than a single read returns, so daily usage was not read "
                         "(it would be incomplete).",
+    "shipment_unreadable": "ShipSidekick sent a shipment whose ID, order, tracking or void could not be read, or was sent two "
+                           "different ways, so daily usage was not read (it could be wrong).",
     "too_old": "The count or estimate date is older than the ShipSidekick usage read allows, so usage since "
                "then can't be proven.",
 }
@@ -75,50 +81,71 @@ def max_days() -> int:
         return MAX_DAYS_DEFAULT
 
 
-def _dict(value):
-    return value if isinstance(value, dict) else {}
+CONTENTS_UNREADABLE = item_lines.UNREADABLE + "contents are not in the expected form"
+QUANTITY_UNREADABLE = item_lines.UNREADABLE + "quantity is not a whole number"
+CONTENTS_DIFFER = item_lines.UNREADABLE + "two different contents were sent for one shipment"
+
+
+def _line_text(line) -> str:
+    variant = field(obj(line), "productVariant") if line is not None else BAD
+    product = obj(field(obj(variant), "product"))
+    if obj(variant) is BAD or product is BAD:
+        return CONTENTS_UNREADABLE
+    qty, name = line.get("quantity"), field(product, "name")
+    if name is None or name == "":  # not {} or 0: a malformed name is never replaced by the title (#132)
+        name = field(variant, "title")
+    if name is None or name == "":
+        name = "Unnamed item"
+    if qty is not None and type(qty) is not int:
+        return QUANTITY_UNREADABLE
+    return item_lines.line(qty or 0, name, field(variant, "sku"))  # 0 makes it an unknown item: reviewed, never guessed
 
 
 def items_text(shipment: dict) -> str:
     """'{qty}x {name} ({sku})' per package line, joined with '; ' (the Daily Sales Items format)."""
+    packages = shipment.get("packages")
+    if packages is None:
+        return ""
+    if not isinstance(packages, list):
+        return CONTENTS_UNREADABLE
     parts = []
-    for package in shipment.get("packages") or []:
-        lines = _dict(package).get("lineItems") or []
-        if not lines:
+    for package in packages:
+        lines = field(obj(package), "lineItems") if package is not None else BAD
+        if lines is None or lines == []:
             parts.append("0x Package with no items listed")  # never hidden behind another package's items (#123)
-        for line in lines:
-            line = _dict(line)
-            variant = _dict(line.get("productVariant"))
-            qty = line.get("quantity")
-            name = _dict(variant.get("product")).get("name") or variant.get("title") or "Unnamed item"
-            if not isinstance(qty, int) or isinstance(qty, bool):
-                qty = 0  # 0 makes it an unknown item: reviewed, never guessed
-            parts.append(item_lines.line(qty, name, variant.get("sku")))
+        elif not isinstance(lines, list):
+            parts.append(CONTENTS_UNREADABLE)
+        else:
+            parts.extend(_line_text(line) for line in lines)
     return "; ".join(parts)
 
 
 def created_at(shipment: dict):
-    try:
-        return parse_date(shipment.get("createdAt"))
-    except (TypeError, ValueError):
-        return None
+    when = stamp(shipment.get("createdAt"))
+    return None if when is BAD else when
 
 
 def to_sales_row(shipment, organization: str) -> dict | None:
-    """One Daily Sales row, with only the columns eod.build_eod reads. None if it has no created time."""
+    """One Daily Sales row, with only the columns eod.build_eod reads. None if it has no created time.
+    Raises SourceError when voids or repeats could not be told from it (#132)."""
     if not isinstance(shipment, dict):
         return None
-    stamp = created_at(shipment)
-    if stamp is None:
+    created = created_at(shipment)
+    if created is None:
         return None
-    tracker = _dict(shipment.get("tracker"))
+    tracker = obj(shipment.get("tracker"))
+    order = number(field(obj(shipment.get("order")), "name"), ORDER_LONGEST)
+    code = first(number(shipment.get("trackingCode"), TRACKING_LONGEST), number(field(tracker, "trackingCode"), TRACKING_LONGEST))
+    state, void = text(field(tracker, "status")), void_state(shipment.get("voidStatus"))
+    if any(value is BAD for value in (order, code, state, void)):  # an unreadable tracker makes `state` BAD
+        raise SourceError("shipment_unreadable")
     return {
-        "Tracking Code": str(shipment.get("trackingCode") or tracker.get("trackingCode") or "")[:120],
-        "Created Date": stamp.astimezone(ET).date().isoformat(),
+        "Tracking Code": code or "",
+        "Created Date": created.astimezone(ET).date().isoformat(),
         "Organization": organization,
-        "Order Name": str(_dict(shipment.get("order")).get("name") or "")[:100],
-        "Tracking Status": str(tracker.get("status") or "")[:40],
-        "Voided": "yes" if shipment.get("voidStatus") else "",
+        "Order Name": order or "",
+        "Tracking Status": (state or "")[:40],
+        "Voided": "yes" if void else "",
         "Mission Num": "",
         "Items": items_text(shipment),
         # The origin field is not read (no verified field name); every row reports one origin.
@@ -126,8 +153,19 @@ def to_sales_row(shipment, organization: str) -> dict | None:
     }
 
 
+def _add(found: dict, sid, row: dict, fixed: tuple) -> None:
+    """Add one copy of a shipment. A later copy is not proof that an earlier one was corrected (#132): contents that
+    differ hold the day, and a difference in a `fixed` column refuses the read."""
+    earlier = found.get(sid, row)
+    if any(earlier[column] != row[column] for column in fixed):
+        raise SourceError("shipment_unreadable")
+    if sorted(earlier["Items"].split("; ")) != sorted(row["Items"].split("; ")):
+        row = {**row, "Items": CONTENTS_DIFFER}  # a new row: the window it came from may be cached
+    found[sid] = row
+
+
 def read_window(key: str, day: date, organization: str) -> dict:
-    """All shipments ShipSidekick returns for window `day`, as {shipment id: row}. GET only."""
+    """All shipments ShipSidekick returns for window `day`, as {shipment id exactly as sent: row}. GET only."""
     try:
         raw, truncated = ssk_source.get_all(key, "/shipments", {
             "dateRange[from]": day.isoformat(), "dateRange[to]": (day + timedelta(days=1)).isoformat()})
@@ -141,26 +179,29 @@ def read_window(key: str, day: date, organization: str) -> dict:
     low = datetime.combine(day - timedelta(days=1), datetime.min.time(), timezone.utc)
     high = datetime.combine(day + timedelta(days=3), datetime.min.time(), timezone.utc)
     for shipment in raw:
-        stamp = created_at(shipment) if isinstance(shipment, dict) else None
-        if stamp is not None and not (low <= stamp < high):
+        created = created_at(shipment) if isinstance(shipment, dict) else None
+        if created is not None and not (low <= created < high):
             raise SourceError("window_ignored")  # the date window was not applied: refuse, never guess
         row = to_sales_row(shipment, organization)
         if row is None:
             raise SourceError("read_failed")     # a shipment without a created time can't be placed on a day
-        rows[str(shipment.get("id") or f"{day}-{len(rows)}")] = row
+        if identity(shipment.get("id")) in (None, BAD):
+            raise SourceError("shipment_unreadable")      # it could be a repeat from an overlapping window (#132)
+        _add(rows, shipment["id"], row, ("Created Date", "Order Name", "Tracking Code", "Voided"))
     return rows
 
 
 def _window(client_id, key, day, organization, today_utc):
+    """(when it was read, its rows)"""
     ttl = RECENT_SECONDS if (today_utc - day).days <= RECENT_DAYS else OLD_SECONDS
     with _lock:
         cached = _windows.get((client_id, day))
         if cached and time.monotonic() - cached[0] < ttl:
-            return cached[1]
-    rows = read_window(key, day, organization)
+            return cached
+    read = (time.monotonic(), read_window(key, day, organization))
     with _lock:
-        _windows[(client_id, day)] = (time.monotonic(), rows)
-    return rows
+        _windows[(client_id, day)] = read
+    return read
 
 
 def read_sales(client_id: str, start: date, organization: str, now: datetime | None = None) -> dict:
@@ -173,12 +214,18 @@ def read_sales(client_id: str, start: date, organization: str, now: datetime | N
     today_utc = now.date()
     if start > yesterday:
         return {"rows": [], "covered": [], "read_at": now.isoformat()}
-    found = {}
+    windows, found = [], {}
     day = start
     last_window = max(yesterday + timedelta(days=1), today_utc)
     while day <= last_window:
-        found.update(_window(client_id, key, day, organization, today_utc))
+        windows.append(_window(client_id, key, day, organization, today_utc))
         day += timedelta(days=1)
+    # Oldest read first: a label voided between two reads takes the newer one, whichever day's window that is.
+    for _, rows in sorted(windows, key=lambda window: window[0]):
+        for sid, row in rows.items():
+            _add(found, sid, row, ("Created Date",))
+    if ambiguous(found):
+        raise SourceError("shipment_unreadable")  # 7 and "7" in one read: one shipment or two (#132)
     covered = [start + timedelta(days=i) for i in range((yesterday - start).days + 1)]
     wanted = {d.isoformat() for d in covered}
     rows = [row for row in found.values() if row["Created Date"] in wanted]
