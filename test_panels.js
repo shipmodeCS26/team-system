@@ -2434,3 +2434,72 @@ test("#132 after a refresh or a reorder an old order answer never appears under 
   await answered(web, web.requests.at(-1), "#ONE");
   assert.match(web.cells["order-panel"].innerHTML, /#ONE/);
 });
+
+// ---- #132 part B: badly formed Shopify and stock values, through the real server code with a fake network.
+const answers = python => {
+  const code = `import json, shopify_source, ssk_source, test_shopify_values as t
+bad = {"private_address": t.MARK}
+site = t.Site(); site.setUp()
+card = {"name": "Gift card", "sku": "G", "quantity": 1, "currentQuantity": 1, "requiresShipping": False}
+hose = {**card, "name": "Shower Hose", "sku": "shower hose", "requiresShipping": True}
+row = t.daily.row(1, "1x Shower Hose (shower hose)", order="#1001")
+print(json.dumps(${python}))`;
+  const made = require("node:child_process").spawnSync(process.env.PYTHON || "python3", ["-B", "-c", code], { cwd: __dirname, encoding: "utf8" });
+  assert.strictEqual(made.status, 0, made.stderr);
+  return JSON.parse(made.stdout);
+};
+const clientSite = async () => { const web = await site(liveWith([])); web.state.client = "muravai"; Object.assign(web.state.data, { daily_orders: ["muravai"] }); return web; };
+const fileOf = (web, name) => { const before = web.files.length; web.run(`${name}()`); return web.files.length === before ? "" : web.files.at(-1).text; };
+
+test("#132 a Shopify order that can't be read exactly shows only the reason, and a later good read shows the order", async () => {
+  const list = answers(`[site.order(*pages, **more)[:2] for pages, more in [
+    ([t.page(t.order(name=bad))], {}), ([t.page(t.order(), t.order("#2", id=bad))], {}), ([t.page(t.order(), info={"hasNextPage": True, "endCursor": bad})], {}),
+    ([t.page(t.order())], {"extra": {shopify_source.ORDER_ADDRESS_QUERY: {"data": {"order": {"shippingAddress": {**t.shopify.ADDRESS, "city": bad}}}}}}),
+    ([t.page(t.order())], {"extra": {shopify_source.ORDER_FULFILLMENTS_QUERY: {"data": {"order": {"fulfillments": [bad]}}}}}),
+    ([t.page(t.order())], {})]]`);
+  const web = await site(liveWith([])), row = JSON.stringify({ id: 7, client_id: "a", ssk_id: "s1", items: [] });
+  for (const [i, [status, body]] of list.entries()) {
+    web.run(`state.selected=7;$("detail-dialog").open=true;loadOrder(${row})`);
+    web.requests.at(-1).answer(body, status);
+    await flush(); await flush();
+    const page = web.cells["order-panel"].innerHTML;
+    assert.doesNotMatch(page, SENTINEL);
+    if (i < list.length - 1) { assert.match(page, /^<p class="error">Shopify sent something that could not be read exactly/); assert.doesNotMatch(page, /#1001|Miami|not found|not available/i); }
+    else { assert.match(page, /#1001/); assert.match(page, /Miami/); }
+  }
+});
+
+test("#132 a daily order with an unreadable line shows no amount for it on the page or in the file", async () => {
+  const list = answers(`[site.day(t.page(t.order(lineItems=lines, displayFulfillmentStatus=status), t.order("#1002", lineItems=t.listed(hose), displayFulfillmentStatus="UNFULFILLED")), labels=labels)[1]
+    for status, labels in (("UNFULFILLED", []), ("FULFILLED", [row])) for lines in (t.listed(hose, {**hose, "name": bad}), t.listed(hose, bad), t.listed(hose, {**hose, "requiresShipping": bad}),
+      t.listed({**card, "sku": bad}), {"nodes": [hose], "pageInfo": bad}, bad, t.listed(hose, {**hose, "quantity": bad}))]`);
+  assert.strictEqual(list.length, 14);
+  for (const body of list) {
+    const web = await clientSite();
+    web.state.daily = body; web.run("renderDaily()");
+    const file = fileOf(web, "exportDaily"), page = Object.values(web.cells).map(c => c.innerHTML + c.textContent).join(" ");
+    assert.doesNotMatch(page + file, SENTINEL);
+    const lines = file.split("\r\n").map(line => line.slice(1, -1).split('","'));
+    for (const line of lines.filter(l => l[3] === "#1001")) assert.strictEqual(line[5], "", line.join());
+    assert.ok(lines.some(l => l[3] === "#1001")); assert.ok(lines.some(l => l[3] === "#1002" && l[5] === "MUR004 1"));
+    for (const line of lines.slice(1, 1 + body.result.rows.length)) assert.deepStrictEqual([line[4], line[7], line[8], line[9]], Array(4).fill("withheld"));
+    assert.match(page, /#1001/);
+  }
+});
+
+test("#132 a refused daily read, catalog or stock read shows the reason and no numbers", async () => {
+  const [day, shop, stock, goodStock] = answers(`[site.day(t.page(t.order(), t.order(name=bad)))[1], site.catalog(t.page(t.variant_node("Filtered Showerhead", "SH"), {**t.variant_node("Hose", "H"), "sku": bad}))[0],
+    site.stock([t.level("v2")], [t.level(skuAliases=["A", bad])])[0], site.stock([t.level()])[0]]`);
+  const web = await clientSite();
+  Object.assign(web.state, { daily: day, shopify: [shop], ssk: [stock] });
+  web.run("renderDaily();renderShopify();renderSsk()");
+  const page = () => Object.values(web.cells).map(c => c.innerHTML + c.textContent).join(" ");
+  const files = ["exportDaily", "exportShopify", "exportSsk"].map(name => fileOf(web, name));
+  assert.doesNotMatch(page() + files.join(), SENTINEL);
+  assert.strictEqual(files[0], ""); assert.match(files[1], /NOT LOADED: Shopify sent something that could not be read exactly/); assert.strictEqual(files[1].split("\r\n").length, 2); assert.strictEqual(files[2], "");
+  assert.match(web.cells["shopify-error"].innerHTML, /not loaded.*could not be read exactly/); assert.match(web.cells["ssk-error"].innerHTML, /not loaded.*could not be read exactly/);
+  assert.match(page(), /Shopify sent something that could not be read exactly/);
+  assert.doesNotMatch(web.cells["ssk-rows"].innerHTML + web.cells["shopify-rows"].innerHTML, /Showerhead|SH</);
+  web.state.ssk = [goodStock]; web.run("renderSsk()");
+  assert.match(fileOf(web, "exportSsk"), /"5"/, "a good read shows its numbers");
+});

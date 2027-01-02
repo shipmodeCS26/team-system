@@ -49,7 +49,7 @@ TEXT = {
     "several_orders": "More than one Shopify order has this name",
     "rule_review": "Items need confirmation under the client's kit rules (not compared)",
     "test_order_shipped": "Shopify test order, but a label exists",
-    "items_truncated": "Order has more lines than were read; items not compared",
+    "items_truncated": "Order has more lines than were read, or its lines could not be read; items not compared",
     "shipped_later": "Ordered on this day, shipped on a later day (timing)",
     "ordered_earlier": "Shipped on this day, ordered on an earlier day (timing)",
     "partly_shipped": "Ordered on this day, partly shipped; the rest is not shipped yet (timing)",
@@ -254,7 +254,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     withheld = set(SHIPPED_COLUMNS) if report is not None and report.held else set()
     if withheld:
         notes.append(f"EOD: units withheld, {len(report.held)} shipped item(s) or row(s) could not be identified")
-    unclear_ordered = unclear_timing = 0
+    unclear_ordered = unclear_timing = payment_unknown = 0
 
     def add(kind, name, detail="", units=None):
         counts[kind] += 1
@@ -284,9 +284,10 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         shop = Counter({k: v for k, v in usage.usage.items() if v})
         ordered.update(shop)
         unclear = order_unclear(usage, order)
+        if unclear or order.get("items_truncated"):
+            shop = Counter()  # never listed as this order's units: some are missing or unknown
         if unclear:
             unclear_ordered += 1
-            shop = Counter()  # never listed as this order's units
         elif any(label["unknown"] or label["flags"] for label in labels):
             unclear_timing += 1
         if usage.unknown_items or (unclear and not usage.flags):
@@ -316,6 +317,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
                     timing.subtract(shop)
             continue
         financial = str(order.get("financial") or "").upper()
+        payment_unknown += not financial
         if financial in ("REFUNDED", "PARTIALLY_REFUNDED"):
             add("refunded_after_shipping", name, financial.replace("_", " ").lower())
         on_day = sum((label["usage"] for label in labels if label["day"] == day), Counter())
@@ -386,6 +388,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         if match.get("cancelled_at"):
             add("cancelled_but_shipped", name, when)
             continue
+        payment_unknown += not match.get("financial")
         if str(match.get("financial") or "").upper() in ("REFUNDED", "PARTIALLY_REFUNDED"):
             add("refunded_after_shipping", name, when + ", " + str(match["financial"]).replace("_", " ").lower())
         usage = shopify_usage(rules, match)
@@ -419,6 +422,8 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     if unclear_ordered:
         withheld |= set(SHOPIFY_COLUMNS)
         notes.append(f"Shopify: units withheld, {unclear_ordered} order(s) have items that could not be identified")
+    if payment_unknown:
+        notes.append(f"Shopify: {payment_unknown} shipped order(s) have no payment status, so whether they were refunded is unknown")
     if unclear_timing:
         withheld |= set(TIMING_COLUMNS)
         notes.append(f"Timing and unexplained units withheld: {unclear_timing} related order(s) or label(s) have items "
@@ -427,7 +432,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     sheet_units, sheet_notes = _sheet_column(rules, sheet, day)
     notes += sheet_notes
     if truncated:
-        notes.append("Shopify: an order has more lines than were read, so Shopify totals are not shown")
+        notes.append("Shopify: an order has more lines than were read, or lines that could not be read, so Shopify totals are not shown")
     shop_known = day_complete and not truncated
     rows = []
     for sku in rules.skus:
