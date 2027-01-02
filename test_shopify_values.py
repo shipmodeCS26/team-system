@@ -589,6 +589,29 @@ class StockTests(Site):
                             self.assertEqual((client.get("error_code"), client.get("skus")), ("unreadable", None))
         self.assertEqual(self.stock([named])[0].get("error_code"), None)
 
+    def test_one_id_with_two_descriptions_is_never_given_to_either_product(self):
+        zero = dict.fromkeys(ssk_source.QUANTITIES.values(), 0)
+        def row(n, **variant):
+            return {"productVariant": {"id": "same-id", "sku": None, "title": None, "skuAliases": None, **variant}, **zero, "availableQuantity": n}
+        head, hose = {"name": " ", "title": "Filtered Showerhead"}, {"name": "Shower Hose"}
+        named = {"sku": "K1", "title": "Default", "product": {"name": "Filtered Showerhead"}, "skuAliases": ["A1"]}
+        different = [({"product": head}, {"product": hose}), ({"product": {"name": "Filtered Showerhead"}}, {"product": hose}),
+                     *((named, {**named, key: other}) for key, other in (("sku", "K2"), ("title", "Large"), ("product", hose), ("skuAliases", ["MUR004"]),
+                                                                         ("product", {"name": "Filtered Showerhead", "isBundle": True}))),
+                     # one row says what the product is and the other doesn't: also not proven, in either order
+                     ({"product": head}, {"product": None}), *((named, {**named, key: None}) for key in named)]
+        for one, two in different:
+            for pair in ([row(2, **one), row(90, **two)], [row(90, **two), row(2, **one)]):
+                for pages in ([pair], [[pair[0]], [pair[1]]]):
+                    with self.subTest(one=one, two=two, pages=len(pages)):
+                        client, _ = self.stock(*pages)
+                        self.assertEqual((client.get("error_code"), client.get("skus")), ("unreadable", None))
+        for same, again in (({"product": head}, {"product": head}), ({"product": head}, {"product": {"name": "Filtered Showerhead"}}), (named, named),
+                            (named, {**named, "sku": " k1 ", "skuAliases": [" A1", "A1"]})):
+            for pages in ([[row(2, **same), row(90, **again)]], [[row(90, **again)], [row(2, **same)]]):
+                client, _ = self.stock(*pages)
+                self.assertEqual([r["ssk"]["available"] for r in client["skus"] if r["sku"] == "MUR002"], [92], "one product in two warehouses")
+
     def test_rows_with_only_a_code_are_added_together_only_when_they_describe_one_product(self):
         self.assertEqual([r["available"] for r in self.levels(level(None), level(None, " sh ", 7))], [12])
         for other in ({"product": {"name": "Shower Hose"}}, {"product": None}, {"title": "Large"}, {"skuAliases": ["MUR004"]}, {"product": {"name": "Filtered Showerhead", "isBundle": True}}):

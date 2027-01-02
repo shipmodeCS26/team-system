@@ -50,7 +50,7 @@ ERRORS = {
     "access_denied": "ShipSidekick refused the API key for this store. Check the key is current.",
     "unavailable": "ShipSidekick did not respond. Try again shortly.",
     "read_failed": "The ShipSidekick data could not be read.",
-    "unreadable": "ShipSidekick sent stock without a usable product ID or code, or a value that could not be read exactly, so this store's stock is not shown (it could be wrong).",
+    "unreadable": "ShipSidekick sent stock without a usable product ID or code, with two different descriptions, or with a value that could not be read exactly, so this store's stock is not shown (it could be wrong).",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
 QUANTITIES = {"available": "availableQuantity", "committed": "committedQuantity", "incoming": "incomingQuantity",
@@ -193,9 +193,10 @@ def inventory_levels(key):
         # One variant can sit in several warehouses (summed); two variants sharing a SKU stay separate.
         key_ = ("id", vid) if vid else ("sku", sku.upper())
         bundle = any(isinstance(d, dict) and d.get("isBundle") is True for d in (variant.get("product"), variant, row))
-        # Without an ID only the code says which product this stock is, and codes can be shared: rows are added together
-        # only when they describe one product. Without either, the stock can't be given to any product.
-        if not vid and (not sku or described.setdefault(key_, (title, name, aliases, bundle)) != (title, name, aliases, bundle)):
+        # Rows are added together only when they all describe one product, in any order. Otherwise the stock of one
+        # product could be given to another. A row with neither an ID nor a code can't be given to any product.
+        about = (sku.upper(), title, name, aliases, bundle)
+        if (not vid and not sku) or described.setdefault(key_, about) != about:
             raise SourceError("unreadable")
         item = variants.setdefault(key_, {
             "sku": sku, "title": title, "product": name, "bundle": bundle, "aliases": aliases,
