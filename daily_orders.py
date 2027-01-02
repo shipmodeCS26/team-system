@@ -254,7 +254,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     withheld = set(SHIPPED_COLUMNS) if report is not None and report.held else set()
     if withheld:
         notes.append(f"EOD: units withheld, {len(report.held)} shipped item(s) or row(s) could not be identified")
-    unclear_ordered = unclear_timing = 0
+    unclear_ordered = unclear_timing = payment_unknown = 0
 
     def add(kind, name, detail="", units=None):
         counts[kind] += 1
@@ -317,6 +317,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
                     timing.subtract(shop)
             continue
         financial = str(order.get("financial") or "").upper()
+        payment_unknown += not financial
         if financial in ("REFUNDED", "PARTIALLY_REFUNDED"):
             add("refunded_after_shipping", name, financial.replace("_", " ").lower())
         on_day = sum((label["usage"] for label in labels if label["day"] == day), Counter())
@@ -387,6 +388,7 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
         if match.get("cancelled_at"):
             add("cancelled_but_shipped", name, when)
             continue
+        payment_unknown += not match.get("financial")
         if str(match.get("financial") or "").upper() in ("REFUNDED", "PARTIALLY_REFUNDED"):
             add("refunded_after_shipping", name, when + ", " + str(match["financial"]).replace("_", " ").lower())
         usage = shopify_usage(rules, match)
@@ -420,6 +422,8 @@ def compare(client_id, day, shopify, sales_rows, sheet, lookups=None, today=None
     if unclear_ordered:
         withheld |= set(SHOPIFY_COLUMNS)
         notes.append(f"Shopify: units withheld, {unclear_ordered} order(s) have items that could not be identified")
+    if payment_unknown:
+        notes.append(f"Shopify: {payment_unknown} shipped order(s) have no payment status, so whether they were refunded is unknown")
     if unclear_timing:
         withheld |= set(TIMING_COLUMNS)
         notes.append(f"Timing and unexplained units withheld: {unclear_timing} related order(s) or label(s) have items "

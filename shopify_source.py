@@ -378,7 +378,11 @@ def _order_lines(connection):
         if not isinstance(line, dict):
             incomplete = True
             continue
-        if line.get("requiresShipping") is False:
+        ships = flag(line.get("requiresShipping"))
+        if ships is None or ships is BAD:
+            incomplete = True  # it may or may not have been in the parcel: nothing of it is shown as known
+            continue
+        if not ships:
             continue  # gift cards, digital goods and tips never ship, so they can't be in a parcel
         name, sku, original, current = (line.get(key) for key in ("name", "sku", "quantity", "currentQuantity"))
         known = _whole(original) and _whole(current)
@@ -391,8 +395,14 @@ def _order_lines(connection):
     return items, incomplete
 
 
-def _checked(node, with_id=True):
-    """An order's own fields, checked whether or not it is the one searched for (#132)."""
+# Every value Shopify documents for displayFulfillmentStatus in API_VERSION.
+FULFILLMENT_STATUSES = frozenset({"FULFILLED", "IN_PROGRESS", "ON_HOLD", "OPEN", "PARTIALLY_FULFILLED", "PENDING_FULFILLMENT",
+                                  "REQUEST_DECLINED", "RESTOCKED", "SCHEDULED", "UNFULFILLED"})
+
+
+def _checked(node, with_id=True, counted=False):
+    """An order's own fields, checked whether or not it is the one searched for (#132). `counted`: it goes into daily
+    numbers, which need to know whether it is a test order and whether it was fulfilled."""
     if with_id:
         _required(token(node.get("id"), ORDER_ID_LONGEST))
     _required(number(node.get("name"), ORDER_LONGEST))
@@ -400,19 +410,21 @@ def _checked(node, with_id=True):
         _readable(stamp(when))
         if when is not None and datetime.fromisoformat(when.strip().replace("Z", "+00:00")).tzinfo is None:
             raise SourceError("unreadable")  # without a zone it has no certain day
-    _readable(flag(node.get("test")))
+    test, state = _readable(flag(node.get("test"))), _readable(text(node.get("displayFulfillmentStatus"))) or ""
+    if counted and (test is None or state not in FULFILLMENT_STATUSES):
+        raise SourceError("unreadable")  # not known is never "a real order" or "not shipped yet"
     return {"name": number(node.get("name"), ORDER_LONGEST), "created_at": node.get("createdAt"),
             "cancelled_at": text(node.get("cancelledAt")),
             "financial": _readable(text(node.get("displayFinancialStatus"))) or "",
-            "fulfillment": _readable(text(node.get("displayFulfillmentStatus"))) or ""}
+            "fulfillment": state}
 
 
-def _search(store, order_name, sleep=None):
+def _search(store, order_name, sleep=None, counted=False):
     """([(order fields, lines as sent)] for one exact name, whether every candidate was read)."""
     found, after, used = [], None, set()
     for _ in range(ORDER_SEARCH_PAGES):
         nodes, after = _page(_paced(store, ORDER_QUERY, {"q": _search_term(order_name), "after": after}, sleep), "orders", used)
-        found += [(_checked(node), node) for node in nodes]
+        found += [(_checked(node, counted=counted), node) for node in nodes]
         if after is None:
             break
     return [(order, node) for order, node in found if _name_key(order["name"]) == _name_key(order_name)], after is None
@@ -552,7 +564,7 @@ def read_day_orders(client_id, start, end, progress=None, sleep=None):
     orders, after, used, complete = [], None, set(), False
     for _ in range(DAY_ORDER_PAGES):
         nodes, after = _page(_paced(store, DAY_ORDERS_QUERY, {"q": _window_term(start, end), "after": after}, sleep), "orders", used)
-        orders += [_day_order(_checked(node, with_id=False), node) for node in nodes]
+        orders += [_day_order(_checked(node, with_id=False, counted=True), node) for node in nodes]
         if progress:
             progress(len(orders))
         if after is None:
@@ -583,6 +595,6 @@ def find_orders(client_id, names, sleep=None):
     for name in names:
         if not isinstance(name, str) or not ORDER_NAME.fullmatch(name.strip()):
             continue  # cannot be searched safely; left unchecked
-        matches, search_complete = _search(store, name.strip(), sleep)
+        matches, search_complete = _search(store, name.strip(), sleep, counted=True)
         found[name] = {"orders": [_day_order(order, node) for order, node in matches], "search_complete": search_complete}
     return {"found": found, "all_orders": "read_all_orders" in scopes}

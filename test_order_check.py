@@ -19,7 +19,7 @@ ADDRESS = {"name": "Jane Customer", "address1": "1 Main St", "address2": None, "
 def order_node(name="#1001", cancelled=None, financial="PAID", items=(("Filtered Showerhead", "", 1),), more=False):
     return {"id": "gid://shopify/Order/1", "name": name, "createdAt": "2026-10-01T10:00:00Z",
             "cancelledAt": cancelled, "displayFinancialStatus": financial, "displayFulfillmentStatus": "FULFILLED",
-            "lineItems": {"nodes": [{"name": n, "sku": s, "quantity": q, "currentQuantity": q} for n, s, q in items],
+            "lineItems": {"nodes": [{"name": n, "sku": s, "quantity": q, "currentQuantity": q, "requiresShipping": True} for n, s, q in items],
                           "pageInfo": {"hasNextPage": more}}}
 
 

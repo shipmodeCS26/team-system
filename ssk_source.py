@@ -50,7 +50,7 @@ ERRORS = {
     "access_denied": "ShipSidekick refused the API key for this store. Check the key is current.",
     "unavailable": "ShipSidekick did not respond. Try again shortly.",
     "read_failed": "The ShipSidekick data could not be read.",
-    "unreadable": "ShipSidekick sent a product, code or ID that could not be read exactly, so this store's stock is not shown (it could be wrong).",
+    "unreadable": "ShipSidekick sent stock without a usable product ID or code, or a value that could not be read exactly, so this store's stock is not shown (it could be wrong).",
     "filter_ignored": "ShipSidekick did not apply the tracking-status filter, so the queue was not loaded (it would be incomplete).",
 }
 QUANTITIES = {"available": "availableQuantity", "committed": "committedQuantity", "incoming": "incomingQuantity",
@@ -187,12 +187,16 @@ def inventory_levels(key):
     known = [_stock_row(row) for row in rows]  # every row is checked before any is added up
     if ambiguous(field(row.get("productVariant"), "id") for row in rows):
         raise SourceError("unreadable")  # 7 and "7": one variant or two
-    variants = {}
+    variants, described = {}, {}
     for row, (vid, sku, title, name, aliases) in zip(rows, known):
         variant = row.get("productVariant") or {}
         # One variant can sit in several warehouses (summed); two variants sharing a SKU stay separate.
-        key_ = ("id", vid) if vid else ("sku", sku.upper() or title)
+        key_ = ("id", vid) if vid else ("sku", sku.upper())
         bundle = any(isinstance(d, dict) and d.get("isBundle") is True for d in (variant.get("product"), variant, row))
+        # Without an ID only the code says which product this stock is, and codes can be shared: rows are added together
+        # only when they describe one product. Without either, the stock can't be given to any product.
+        if not vid and (not sku or described.setdefault(key_, (title, name, aliases, bundle)) != (title, name, aliases, bundle)):
+            raise SourceError("unreadable")
         item = variants.setdefault(key_, {
             "sku": sku, "title": title, "product": name, "bundle": bundle, "aliases": aliases,
             **{q: 0 for q in QUANTITIES}, "locations": 0})

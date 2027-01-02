@@ -158,8 +158,8 @@ class Site(unittest.TestCase):
         if reads is not None:
             self.assertEqual([len(fake.asked(q)) for q in (shopify_source.ORDER_QUERY, shopify_source.ORDER_FULFILLMENTS_QUERY, shopify_source.ORDER_ADDRESS_QUERY)], reads)
 
-    def assert_day_refused(self, *pages, reads, **kw):
-        result, body, fake = self.day(*pages, **kw)
+    def assert_day_refused(self, *pages, reads, labels=(), **kw):
+        result, body, fake = self.day(*pages, labels=labels, **kw)
         self.assertEqual((result, body.get("status"), body.get("error")), (None, "failed", UNREADABLE))
         self.assertEqual(len(fake.asked(shopify_source.DAY_ORDERS_QUERY)), reads)
 
@@ -313,6 +313,27 @@ class OrderTests(Site):
         del no_id["id"]
         self.assertEqual(self.day(page(no_id))[0]["counts"]["orders"], 1, "the daily read never asks for an ID")
 
+    def test_an_unreadable_shipping_flag_is_never_shown_as_a_known_item(self):
+        good = ordered("muravai")
+        for bad in (shopify.__name__, None, *BAD_FLAG):
+            line = {**good, "name": "Shower Hose", "sku": "shower hose", "quantity": 7, "currentQuantity": 7, "requiresShipping": bad}
+            if bad == shopify.__name__:
+                del line["requiresShipping"]
+            for lines in ([line], [good, line], [line, good]):
+                with self.subTest(bad=bad, lines=len(lines)):
+                    status, body, _ = self.order(page(order(lineItems=listed(*lines))))
+                    self.assertEqual((status, body["order"]["items_truncated"], body["flags"]), (200, True, ["items_unverified"]))
+                    self.assertEqual([i["name"] for i in body["order"]["items"]], [good["name"]] * (len(lines) - 1))
+                    self.assertNotIn("Shower Hose", json.dumps(body))
+        _, body, _ = self.order(page(order(lineItems=listed(good, {**good, "name": "Gift card", "requiresShipping": False}))))
+        self.assertEqual((len(body["order"]["items"]), body["order"]["items_truncated"]), (1, False), "a real digital line is still left out")
+
+    def test_a_missing_fulfillment_status_never_makes_contents_look_different(self):
+        two = order(lineItems=listed(ordered("muravai", 2)))
+        self.assertEqual(self.order(page(two))[1]["flags"], ["items_differ"])
+        for status in (None, "", "PARTIALLY_FULFILLED"):
+            self.assertEqual(self.order(page({**two, "displayFulfillmentStatus": status}))[1]["flags"], ["items_unverified"], status)
+
     def test_missing_optional_values_behave_as_before(self):
         _, body, _ = self.order(page(order(displayFinancialStatus=None, displayFulfillmentStatus=None)))
         self.assertEqual((body["order"]["financial"], body["order"]["fulfillment"], body["order"]["cancelled_at"]), ("", "", None))
@@ -409,6 +430,47 @@ class DailyLineTests(Site):
                 result, _, _ = self.day(page(order(createdAt="2026-08-31T15:00:00Z", lineItems=lines)), labels=[daily.row(1, "1x Shower Hose (shower hose)", order="#1001")])
                 self.assertEqual((result["totals"]["timing"], result["totals"]["unexplained"], result["counts"]["ordered_earlier"]), (None, None, 0))
                 self.assertFalse(any(self.units(result)))
+
+    def test_a_missing_test_flag_or_fulfillment_status_refuses_the_day(self):
+        shipped = [daily.row(1, "1x Shower Hose (shower hose)", order="#1001")]
+        for field, values in (("test", (None,)), ("displayFulfillmentStatus", (None, "", " ", "SHIPPED", "NOT_FULFILLED"))):
+            for value in ("(missing)", *values):
+                for created in (SEP1, "2026-08-31T15:00:00Z"):
+                    broken = order(createdAt=created, lineItems=listed(self.HOSE), **{field: value})
+                    if value == "(missing)":
+                        del broken[field]
+                    for labels in ([], shipped):
+                        for pages in ((page(broken),), (page(order("#1002"), info=NEXT), page(broken))):
+                            with self.subTest(field=field, value=value, created=created, labels=len(labels), pages=len(pages)):
+                                self.assert_day_refused(*pages, labels=labels, reads=len(pages))
+                    self.assert_lookup_refused(page(broken), reads=1)
+                    self.assert_lookup_refused(page(order(), {**broken, "name": "#2002"}), reads=1)
+
+    def test_a_related_order_looked_up_by_name_without_them_also_refuses_the_day(self):
+        real = Fake.post
+        for field in ("test", "displayFulfillmentStatus"):
+            old = order(createdAt="2026-08-01T15:00:00Z", lineItems=listed(self.HOSE), **{field: None})
+            post = lambda fake, url, json=None, **kw: real(fake, url, json=json, **kw) if json["query"] != shopify_source.ORDER_QUERY \
+                else (fake.calls.append(json) or shopify.Resp({"data": {"orders": page(old)}}))
+            with patch.object(Fake, "post", post):
+                result, body, fake = self.day(page(order("#1002", createdAt="2026-08-31T15:00:00Z")), labels=[daily.row(1, "1x Shower Hose (shower hose)", order="#1001")])
+            self.assertEqual(len(fake.asked(shopify_source.ORDER_QUERY)), 1)
+            self.assertEqual((result, body["error"]), (None, UNREADABLE))
+
+    def test_known_flags_and_statuses_still_count_as_before(self):
+        for status in sorted(daily_orders.SHIPPED_STATUSES) + ["UNFULFILLED", "IN_PROGRESS", "ON_HOLD", "OPEN", "PENDING_FULFILLMENT", "REQUEST_DECLINED", "RESTOCKED", "SCHEDULED"]:
+            result, _, _ = self.day(page(order(lineItems=listed(self.HOSE), displayFulfillmentStatus=status)))
+            shipped = status in daily_orders.SHIPPED_STATUSES
+            self.assertEqual((result["totals"]["timing"], [e["type"] for e in result["exceptions"]]), (0, ["fulfilled_not_in_ssk"]) if shipped else (-1, ["not_in_ssk"]), status)
+        result, _, _ = self.day(page(order(lineItems=listed(self.HOSE), test=True)))
+        self.assertEqual((result["counts"]["test_orders"], result["counts"]["orders"], result["totals"]["shopify_ordered"]), (1, 0, 0))
+
+    def test_a_missing_payment_status_is_said_and_never_read_as_not_refunded(self):
+        shipped = [daily.row(1, "1x Shower Hose (shower hose)", order="#1001")]
+        for created in (SEP1, "2026-08-31T15:00:00Z"):
+            for paid, said in (("PAID", False), (None, True)):
+                result, _, _ = self.day(page(order(createdAt=created, lineItems=listed(self.HOSE), displayFinancialStatus=paid)), labels=shipped)
+                self.assertEqual(any("whether they were refunded is unknown" in note for note in result["notes"]), said)
 
     def test_a_genuinely_longer_order_also_shows_no_partial_units(self):
         for status in ("UNFULFILLED", "FULFILLED"):
@@ -508,11 +570,35 @@ class StockTests(Site):
         self.assertEqual([r["available"] for r in self.levels(level(0, quantity=2), level(None, quantity=3))], [2, 3], "0 is an ID")
 
     def test_an_id_never_equals_another_rows_code(self):
-        self.assertEqual(len(self.levels(level("sku:SH"), level(None))), 2)
+        for vid in ("SH", "sku:SH"):
+            self.assertEqual([r["available"] for r in self.levels(level(vid), level(None, quantity=3))], [5, 3])
+
+    def test_a_row_that_proves_no_identity_is_never_added_to_a_named_product(self):
+        none = {"id": None, "sku": None, "title": None, "skuAliases": None}
+        zero = dict.fromkeys(ssk_source.QUANTITIES.values(), 0)
+        unnamed = {"truly anonymous": {**none, "product": None}, "no variant": None, "name only": {**none, "product": {"name": " ", "title": "Filtered Showerhead"}},
+                   "title only": {**none, "title": "Default Title", "product": None}, "alias only": {**none, "product": None, "skuAliases": ["MUR002"]}, "blank code": {**none, "sku": " ", "product": {"name": "Filtered Showerhead"}}}
+        row = lambda variant, n: {"productVariant": variant, **zero, "availableQuantity": n}
+        named = level("v9", "", 2, row={**zero, "availableQuantity": 2})
+        for name, variant in unnamed.items():
+            for other in (named, row(unnamed["name only"], 2), row(unnamed["truly anonymous"], 90)):
+                for pair in ([other, row(variant, 90)], [row(variant, 90), other]):
+                    for pages in ([pair], [[pair[0]], [pair[1]]]):
+                        with self.subTest(name=name, pages=len(pages)):
+                            client, _ = self.stock(*pages)
+                            self.assertEqual((client.get("error_code"), client.get("skus")), ("unreadable", None))
+        self.assertEqual(self.stock([named])[0].get("error_code"), None)
+
+    def test_rows_with_only_a_code_are_added_together_only_when_they_describe_one_product(self):
+        self.assertEqual([r["available"] for r in self.levels(level(None), level(None, " sh ", 7))], [12])
+        for other in ({"product": {"name": "Shower Hose"}}, {"product": None}, {"title": "Large"}, {"skuAliases": ["MUR004"]}, {"product": {"name": "Filtered Showerhead", "isBundle": True}}):
+            for pair in ([level(None), level(None, **other)], [level(None, **other), level(None)]):
+                for pages in ([pair], [[pair[0]], [pair[1]]]):
+                    self.assertEqual(self.stock(*pages)[0].get("error_code"), "unreadable", other)
 
     def test_ordinary_stock_is_unchanged(self):
         self.assertEqual([r["product"] for r in self.levels(level(product={"title": "Hose"}), level("v2", product={"name": " ", "title": "Hose"}), level("v3", product=None))], ["Hose", "Hose", ""])
-        rows = self.levels(level(), level(quantity=7), level("v2", "SH", None, isBundle=True), level(None, " H ", 1), level(None, "h", 2, skuAliases=None, product={"title": "Hose"}))
+        rows = self.levels(level(), level(quantity=7), level("v2", "SH", None, isBundle=True), level(None, " H ", 1), level(None, "h", 2))
         self.assertEqual([(r["sku"], r["available"], r["locations"], r["bundle"], r["aliases"], r["product"]) for r in rows],
                          [("SH", 12, 2, False, ["A1"], "Filtered Showerhead"), ("SH", None, 1, True, ["A1"], "Filtered Showerhead"), ("H", 3, 2, False, ["A1"], "Filtered Showerhead")])
 

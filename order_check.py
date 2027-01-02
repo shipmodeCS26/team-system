@@ -92,7 +92,8 @@ def check(client_id, shipment, orders, shipments_for_order=1, unlinked=False, co
                 or shipment.get("items_truncated"):
             flags.append("items_unverified")
         elif shopify != shipped:
-            flags.append("items_differ")
+            # Shopify gave no fulfillment status: this parcel may be only part of the order, so no difference is claimed.
+            flags.append("items_unverified" if order.get("fulfillment") == "" else "items_differ")
     # Shopify's own fulfillments also count: a sibling package may already be delivered or older
     # than the No Movement start date, so it is not in the queue.
     if split:
